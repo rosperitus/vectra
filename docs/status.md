@@ -1,0 +1,126 @@
+# Project Status
+
+Living document: what is implemented, what is verified, and what comes next.
+Update it whenever a milestone lands.
+
+- Last updated: 2026-12-12
+- Branch: `main`
+- Recent commits: `a340b97` initial scaffold, `d53e505` npm proxy adapter
+
+## Summary
+
+Vectra is a Rust modular monolith for a package and artifact registry
+(Axum + Tokio + SQLx/SQLite, filesystem content-addressed storage). Phase 1
+core infrastructure is mostly in place and the first protocol adapter
+(read-only npm Proxy) works end to end. PyPI, Go and Cargo routes are still
+HTTP 501 placeholders.
+
+## Implemented
+
+### Core infrastructure
+- [x] Tokio + Axum HTTP server with graceful shutdown (Ctrl-C and SIGTERM)
+- [x] Route tree: `/`, `/health`, `/ready`, `/metrics`, `/api/v1/*`, protocol prefixes
+- [x] SQLite via SQLx with WAL, foreign keys, busy timeout, automatic migrations
+- [x] Migrations `0001_initial`, `0002_blob_references`, `0003_npm_proxy_cache`
+- [x] Prometheus metrics endpoint and structured logging (`RUST_LOG`)
+- [x] Dockerfile and Docker Compose deployment with persistent `/data`
+- [x] Readiness check that pings the database
+
+### Storage Engine
+- [x] Filesystem content-addressed store (`sha256/<2>/<2>/<digest>`)
+- [x] Streaming writes in 256 KiB chunks with incremental SHA-256
+- [x] `fsync` + atomic hard-link publish + read-back verification
+- [x] Deduplication of identical bytes and idempotent blob references
+- [x] Read-only audit: missing, corrupt, orphaned and temporary files
+- [x] No generic unauthenticated blob endpoint (bytes served only by adapters)
+
+### npm Proxy (read-only, exactly one repository)
+- [x] `GET`/`HEAD` metadata and tarballs; other methods return 405
+- [x] Metadata cache with 5-minute TTL, ETag / Last-Modified revalidation
+- [x] Stale-while-error fallback on upstream transport errors and 5xx
+- [x] Per-key request coalescing for concurrent metadata and tarball misses
+- [x] Scoped package names (`@scope%2Fname`)
+- [x] Tarball streaming into the blob store, cached and reused afterwards
+- [x] Absolute tarball URLs built from `Host` and `X-Forwarded-Proto`
+- [x] Path traversal rejection, 16 MiB metadata cap, redirects disabled
+- [x] HTTPS-only upstream with no embedded credentials
+
+### Verification performed
+- `cargo build`, `cargo check`, `cargo test` pass; 6 unit tests green
+- Real upstream `registry.npmjs.org`: metadata 200, `If-None-Match` 304,
+  unknown package 404, `POST` 405, `../etc/passwd` 400, scoped package 200
+- Real `npm install left-pad` and `npm install @isaacs/string-locale-compare`
+  succeed through the proxy; second requests are served from the cache
+- Tarball absolute URL honors `Host` and `X-Forwarded-Proto`
+
+## Known limitations and gaps
+
+| Area | Gap |
+|---|---|
+| Database | SQLite only; the specification targets PostgreSQL for clustered deployments |
+| Auth | No authentication or RBAC; adapters are unauthenticated |
+| Cache | Fixed 5-minute TTL, no configurable policy or size limits |
+| npm | No `Accept` forwarding (full metadata fetched), no DNS pinning/rebinding defense, tarball host check ignores the port |
+| npm | Exactly one npm proxy repository supported; a second one yields 503 |
+| Repositories | No management API; rows must be inserted into SQLite manually |
+| Deletion | No physical deletion or GC; audit is read-only |
+| Protocols | PyPI, Go GOPROXY and Cargo still return 501 |
+| UI | Dashboard is a placeholder; no Admin UI |
+| Tests | No npm CLI integration test in CI; no load/crash-recovery suite |
+| Ops | No backup/restore, retention policy or OpenTelemetry |
+
+## Next steps
+
+### P0 — close the npm MVP loop
+1. Add an automated npm CLI integration test (install and publish flows) to CI.
+2. Repository management API: create, update and delete repositories with
+   config validation, so npm proxies no longer require manual SQL.
+3. Configurable cache policy (TTL, size ceiling, stale window) per repository.
+
+### P1 — reliability and security
+4. Harden upstream fetches: pin resolved addresses against DNS rebinding,
+   include the port in the tarball host policy, forward `Accept`.
+5. Authentication/authorization foundation (tokens, repository-scoped access).
+6. Reference-aware garbage collection with grace period and a crash-safe
+   reconciliation worker covering both `blob_references` and `artifacts`.
+
+### P2 — protocol coverage
+7. PyPI Proxy (metadata + files), then Cargo Sparse Registry/publishing.
+8. Go GOPROXY-compatible proxy.
+9. npm Hosted and Group repositories once publishing and auth exist.
+
+### P3 — management and production
+10. Admin UI (SSR + HTMX), RBAC, audit logs, upstream configuration.
+11. Backup/restore, retention, load tests, benchmark against Nexus/Verdaccio.
+12. PostgreSQL backend and S3-compatible storage for clustered deployments.
+
+## Phase map (from `docs/vectra-technical-specification.md`)
+
+| Phase | Scope | Status |
+|---|---|---|
+| 1 | Core infrastructure (server, router, storage, metrics, logging, Docker) | Mostly done; cache engine, repo abstraction, auth, Admin UI missing |
+| 2 | npm / PyPI / Go / Cargo ecosystems | npm read-only Proxy started; rest pending |
+| 3 | Performance and reliability | Not started (per-key coalescing exists) |
+| 4 | Management and production hardening | Not started |
+| 5 | Maven, OCI, NuGet | Not started |
+| 6 | Enterprise (cluster, S3, OIDC, OTel, k8s) | Not started |
+
+## How to verify
+
+```bash
+cargo check --all-targets
+cargo test
+cargo clippy --all-targets   # style warnings only, not a gate
+```
+
+End-to-end npm check: run the `npm-proxy-smoke` skill
+(`.opencode/skills/npm-proxy-smoke/scripts/smoke.sh`) or follow the manual steps
+in `docs/storage-engine.md` and the npm section of `README.md`.
+
+## Related documents
+
+- `README.md` — run instructions, configuration, npm adapter behavior
+- `docs/architecture.md` — runtime components and database policy
+- `docs/storage-engine.md` — write/read protocol, audit, crash semantics
+- `docs/vectra-technical-specification.md` — full specification and roadmap
+- `.opencode/README.md` — project agents and skills for coding assistants

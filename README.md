@@ -17,6 +17,10 @@ Initial Rust service scaffold for the Vectra package and artifact registry.
 
 **Important:** npm Proxy is an initial read-only implementation, not production-complete. PyPI, Go Modules and Cargo routes still return HTTP 501. Authentication and publish/hosted flows are not implemented. Storage Engine is an internal service; no unauthenticated generic blob HTTP endpoint is exposed.
 
+## Project status
+
+See [docs/status.md](docs/status.md) for what is implemented, verified limitations and prioritized next steps. Project-specific agents and skills for coding assistants live in [.opencode](.opencode/README.md).
+
 ## Database
 
 Vectra uses SQLite by default. No database server or separate container is required.
@@ -67,8 +71,10 @@ The named `vectra_data` volume persists both the SQLite database and artifact st
 
 ```text
 src/{main,config,state,api,data_plane,storage,observability,ui}.rs
-migrations/{0001_initial,0002_blob_references}.sql
+migrations/{0001_initial,0002_blob_references,0003_npm_proxy_cache}.sql
 deployments/compose/docker-compose.yml
+docs/{status,architecture,storage-engine,vectra-technical-specification}.md
+.opencode/{agents,skills}
 ```
 
 ## Next implementation steps
