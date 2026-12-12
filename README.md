@@ -11,10 +11,11 @@ Initial Rust service scaffold for the Vectra package and artifact registry.
 - Filesystem content-addressed blob storage with streaming SHA-256, atomic publish, deduplication and read-back verification
 - SQLite blob catalog and idempotent logical blob references
 - Read-only storage audit: verifies catalogued objects and reports missing, corrupt, orphaned and temporary files
-- Route boundaries for npm, PyPI, Go Modules and Cargo
+- Initial read-only npm Proxy adapter with metadata and tarball caching
+- Route boundaries for PyPI, Go Modules and Cargo (still placeholders)
 - Dockerfile and Docker Compose deployment with persistent `/data` volume
 
-**Important:** protocol routes intentionally return HTTP 501. They are placeholders, not functional registries. Cache engine, authentication and package protocol implementations are not implemented yet. Storage Engine MVP is implemented as an internal service; no unauthenticated generic blob HTTP endpoint is exposed.
+**Important:** npm Proxy is an initial read-only implementation, not production-complete. PyPI, Go Modules and Cargo routes still return HTTP 501. Authentication and publish/hosted flows are not implemented. Storage Engine is an internal service; no unauthenticated generic blob HTTP endpoint is exposed.
 
 ## Database
 
@@ -73,6 +74,16 @@ deployments/compose/docker-compose.yml
 ## Next implementation steps
 1. Reference-aware garbage collection with a grace period and crash-safe deletion.
 2. Repository management API: create, update and delete repositories with SQLite persistence.
-3. Cache interfaces and per-key request coalescing.
+3. Configurable cache policy, DNS-safe upstream resolution and npm CLI integration tests.
 4. Authentication/authorization foundation.
-5. Implement Cargo sparse registry and Go GOPROXY, then npm and PyPI adapters.
+5. Implement Cargo sparse registry and Go GOPROXY, then PyPI adapter.
+
+## npm Proxy (read-only adapter)
+
+The npm endpoint supports package metadata reads and tarball downloads for exactly one configured npm proxy repository. Repository `config` may contain `{"upstream":{"url":"https://registry.npmjs.org"}}` (or `{"upstream_url":"https://registry.npmjs.org"}`). If no upstream is configured, the public npm registry is used. Non-HTTPS upstreams are rejected, redirects are disabled, and tarball URLs must use the configured upstream host.
+
+Metadata is cached for five minutes with upstream `ETag` / `Last-Modified` revalidation. Stale metadata is served when the upstream is unavailable or returns a server error. Concurrent misses for the same metadata or tarball key are coalesced with per-key locks. Client metadata responses include a Vectra-generated `ETag` and support `If-None-Match`. Tarballs are streamed into the content-addressed Storage Engine and reused on subsequent requests. Scoped package names are supported. Only `GET` and `HEAD` are accepted.
+
+Tarball URLs in metadata are rewritten to absolute URLs pointing at Vectra. The origin is taken from the request `Host` header and `X-Forwarded-Proto` (default `http`), so a reverse proxy that terminates TLS must forward both headers.
+
+This is still not production-complete: TTLs are fixed, DNS pinning / rebinding defenses and a complete SSRF policy are not implemented, upstream tarball host policy is intentionally restrictive, and full npm CLI integration tests remain outstanding. Run `cargo check` and `cargo test` in an environment with stable Rust before deployment.

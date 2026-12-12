@@ -1,12 +1,30 @@
 use crate::{config::Config, storage::FilesystemBlobStorage};
 use sqlx::{sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous}, SqlitePool};
-use std::{path::Path, sync::Arc, time::Duration};
+use std::{collections::HashMap, path::Path, sync::{Arc, Mutex as StdMutex, Weak}, time::Duration};
+use tokio::sync::Mutex as AsyncMutex;
 
 #[derive(Clone)]
 pub struct AppState {
     pub config: Arc<Config>,
     pub db: SqlitePool,
     pub storage: FilesystemBlobStorage,
+    pub http: reqwest::Client,
+    cache_locks: Arc<StdMutex<HashMap<String, Weak<AsyncMutex<()>>>>>,
+}
+
+impl AppState {
+    /// Returns a per-key lock used to coalesce concurrent cache misses.
+    /// Weak entries are pruned on access so the map does not grow forever.
+    pub fn cache_lock(&self, key: &str) -> Arc<AsyncMutex<()>> {
+        let mut locks = self.cache_locks.lock().unwrap_or_else(|e| e.into_inner());
+        locks.retain(|_, value| value.strong_count() > 0);
+        if let Some(lock) = locks.get(key).and_then(Weak::upgrade) {
+            return lock;
+        }
+        let lock = Arc::new(AsyncMutex::new(()));
+        locks.insert(key.to_owned(), Arc::downgrade(&lock));
+        lock
+    }
 }
 
 impl AppState {
@@ -35,6 +53,12 @@ impl AppState {
         tracing::info!(database = %config.database_path, "SQLite database connected and migrated");
 
         let storage = FilesystemBlobStorage::new(&config.storage_path, db.clone()).await?;
-        Ok(Self { config: Arc::new(config), db, storage })
+        let http = reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(5))
+            .timeout(Duration::from_secs(60))
+            .redirect(reqwest::redirect::Policy::none())
+            .user_agent(concat!("Vectra/", env!("CARGO_PKG_VERSION")))
+            .build()?;
+        Ok(Self { config: Arc::new(config), db, storage, http, cache_locks: Arc::new(StdMutex::new(HashMap::new())) })
     }
 }
