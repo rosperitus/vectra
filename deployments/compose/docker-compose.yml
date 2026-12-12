@@ -1,0 +1,19 @@
+services:
+  vectra:
+    build:
+      context: ../..
+      dockerfile: Dockerfile
+    ports:
+      - "8080:8080"
+    environment:
+      VECTRA_HOST: 0.0.0.0
+      VECTRA_PORT: 8080
+      VECTRA_STORAGE_PATH: /data/blobs
+      VECTRA_DATABASE_PATH: /data/vectra.db
+      RUST_LOG: info
+    volumes:
+      - vectra_data:/data
+    restart: unless-stopped
+
+volumes:
+  vectra_data:

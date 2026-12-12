@@ -1,0 +1,23 @@
+# Architecture
+
+Vectra is a modular monolith. Control Plane and Data Plane are separate logical modules in one process for the standalone MVP.
+
+## Runtime components
+- HTTP server: Axum on Tokio.
+- Management API: `/api/v1`.
+- Data Plane protocol boundaries: `/npm/*`, `/pypi/*`, `/go/*`, `/cargo/*`.
+- Embedded server-rendered UI: no separate frontend runtime.
+- Metadata database: SQLite through SQLx.
+- Artifact storage: filesystem-backed, content-addressed SHA-256 blobs with streaming writes and atomic publication.
+- Metrics: Prometheus endpoint.
+
+## Database policy
+
+SQLite is the default standalone database. It is initialized on startup and migrations are applied automatically. WAL mode allows readers to proceed alongside a writer, but SQLite still serializes writes. Keep write transactions short and never hold a transaction while downloading or streaming an artifact.
+
+The database stores metadata only. Artifact bytes belong in the content-addressed Blob Storage layer. A clustered deployment must not share a SQLite file between nodes; PostgreSQL is the planned database for that deployment mode.
+
+
+## Storage Engine
+
+The MVP uses a filesystem-backed content-addressed blob store. SHA-256 determines the immutable object key. Uploads stream through a bounded buffer into a private temporary file, then publish atomically and register metadata in SQLite. The database contains metadata and logical references only; package bytes remain on the filesystem. See `storage-engine.md` for write/read protocols and crash semantics.
