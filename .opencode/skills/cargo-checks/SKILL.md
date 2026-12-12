@@ -31,9 +31,9 @@ SQLx. All commands run from the repository root.
 
 - `cargo fmt --check` is **not** a gate: the existing codebase is intentionally
   compact and not rustfmt-normalized.
-- `cargo test` should report 6 passing tests on the current tree: three storage
-  tests and three npm adapter tests (`decode_package_name`,
-  `rewrite_tarball_urls`, traversal rejection).
+- `cargo test` should report 9 passing tests on the current tree: three storage
+  tests, three npm adapter tests (`decode_package_name`,
+  `rewrite_tarball_urls`, traversal rejection) and three repository API tests.
 - If the lockfile changed unexpectedly, check whether the diff only adds
   transitive dependencies from a `Cargo.toml` edit.
 - No `--locked` in normal local builds; use it to prove reproducibility.

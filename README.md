@@ -33,6 +33,32 @@ The database directory is created automatically. SQLx migrations run at startup.
 
 Do not put the SQLite database on a shared network filesystem or use one database file from multiple Vectra nodes. A future clustered deployment should use PostgreSQL with shared object storage.
 
+## Repository management API
+
+`/api/v1/repositories` provides CRUD for repository definitions. Responses are
+JSON; errors use `{"error": "..."}`.
+
+| Method | Path | Result |
+|---|---|---|
+| `GET` | `/api/v1/repositories` | `{items, total}`, sorted by name |
+| `POST` | `/api/v1/repositories` | `201` with the created repository |
+| `GET` | `/api/v1/repositories/{id}` | `200` or `404` |
+| `PATCH` | `/api/v1/repositories/{id}` | partial update: `name`, `format`, `kind`, `config` |
+| `DELETE` | `/api/v1/repositories/{id}` | `204` or `404` |
+
+Creation payload:
+
+```json
+{"name": "npmjs", "format": "npm", "kind": "proxy", "config": {"upstream": {"url": "https://registry.npmjs.org"}}}
+```
+
+Validation returns `422`: names are 1–128 characters of ASCII letters, digits,
+`-`, `_`, `.`; `format` is one of `npm`, `pypi`, `go`, `cargo`; `kind` is one of
+`proxy`, `hosted`, `group`; `config` must be a JSON object. If `upstream.url` or
+`upstream_url` is present, it must be an HTTPS URL without embedded credentials.
+Duplicate names return `409`. Deleting a repository cascades to its npm cache
+rows; orphaned blobs are left for the future garbage collector.
+
 ## Storage Engine
 
 The filesystem backend stores immutable objects under `VECTRA_STORAGE_PATH/sha256/<2>/<2>/<digest>` and incomplete uploads under `.tmp`. Uploads are streamed in 256 KiB chunks, hashed with SHA-256, fsynced, atomically published with a same-filesystem hard link, and verified before catalog registration. SQLite stores blob metadata and logical references, not artifact bytes. See [docs/storage-engine.md](docs/storage-engine.md).
@@ -79,10 +105,9 @@ docs/{status,architecture,storage-engine,vectra-technical-specification}.md
 
 ## Next implementation steps
 1. Reference-aware garbage collection with a grace period and crash-safe deletion.
-2. Repository management API: create, update and delete repositories with SQLite persistence.
-3. Configurable cache policy, DNS-safe upstream resolution and npm CLI integration tests.
-4. Authentication/authorization foundation.
-5. Implement Cargo sparse registry and Go GOPROXY, then PyPI adapter.
+2. Configurable cache policy, DNS-safe upstream resolution and npm CLI integration tests.
+3. Authentication/authorization foundation.
+4. Implement Cargo sparse registry and Go GOPROXY, then PyPI adapter.
 
 ## npm Proxy (read-only adapter)
 
