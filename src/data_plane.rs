@@ -13,17 +13,25 @@ use std::io;
 use sha2::Digest;
 use tokio_util::io::{ReaderStream, StreamReader};
 
-use crate::{state::AppState, storage::StorageError};
+use crate::{cache::{CacheConfig, CachePolicy}, state::AppState, storage::StorageError};
 
 #[derive(Debug, Deserialize)]
 struct RepositoryConfig {
     upstream: Option<UpstreamConfig>,
     upstream_url: Option<String>,
+    #[serde(default)]
+    cache: CacheConfig,
 }
 
 #[derive(Debug, Deserialize)]
 struct UpstreamConfig {
     url: String,
+}
+
+#[derive(Debug)]
+struct RepositorySettings {
+    upstream: reqwest::Url,
+    cache: CachePolicy,
 }
 
 #[derive(Debug, FromRow)]
@@ -85,19 +93,19 @@ async fn npm_dispatch(
             return response(StatusCode::INTERNAL_SERVER_ERROR, "repository lookup failed");
         }
     };
-    let upstream = match parse_upstream(&repository.config) {
-        Ok(url) => url,
+    let settings = match parse_settings(&repository.config) {
+        Ok(settings) => settings,
         Err(error) => {
-            tracing::error!(%error, repository_id = %repository.id, "invalid npm upstream configuration");
-            return response(StatusCode::BAD_GATEWAY, "invalid npm upstream configuration");
+            tracing::error!(%error, repository_id = %repository.id, "invalid npm repository configuration");
+            return response(StatusCode::BAD_GATEWAY, "invalid npm repository configuration");
         }
     };
 
     if let Some(tail) = raw_path.strip_prefix(package_path).and_then(|v| v.strip_prefix("/-/")) {
-        return serve_tarball(&state, &repository, &upstream, &package_name, tail, &method).await;
+        return serve_tarball(&state, &repository, &settings, &package_name, tail, &method).await;
     }
 
-    let metadata = match load_metadata(&state, &repository, &upstream, &package_name).await {
+    let metadata = match load_metadata(&state, &repository, &settings, &package_name).await {
         Ok(value) => value,
         Err(status) => return response(status, "npm upstream request failed"),
     };
@@ -114,16 +122,17 @@ async fn npm_dispatch(
         Err(_) => return response(StatusCode::INTERNAL_SERVER_ERROR, "metadata serialization failed"),
     };
     let etag = format!("\"{}\"", hex::encode(sha2::Sha256::digest(&bytes)));
+    let cache_control = format!("public, max-age={}", settings.cache.client_max_age_seconds);
     if headers.get(header::IF_NONE_MATCH).and_then(|v| v.to_str().ok()).is_some_and(|v| v.split(',').any(|candidate| candidate.trim() == etag || candidate.trim() == "*")) {
         return Response::builder().status(StatusCode::NOT_MODIFIED)
             .header(header::ETAG, etag)
-            .header(header::CACHE_CONTROL, "public, max-age=60")
+            .header(header::CACHE_CONTROL, &cache_control)
             .body(Body::empty()).unwrap_or_else(|_| Response::new(Body::empty()));
     }
     let builder = Response::builder().status(StatusCode::OK)
         .header(header::CONTENT_TYPE, "application/vnd.npm.install-v1+json")
         .header(header::ETAG, etag)
-        .header(header::CACHE_CONTROL, "public, max-age=60")
+        .header(header::CACHE_CONTROL, &cache_control)
         .header(header::CONTENT_LENGTH, bytes.len().to_string());
     builder.body(if method == Method::HEAD { Body::empty() } else { Body::from(bytes) })
         .unwrap_or_else(|_| response(StatusCode::INTERNAL_SERVER_ERROR, "response build failed"))
@@ -137,7 +146,7 @@ async fn find_npm_proxy(state: &AppState) -> Result<Option<ProxyRepository>, sql
     Ok(rows.into_iter().next())
 }
 
-fn parse_upstream(config: &str) -> Result<reqwest::Url, String> {
+fn parse_settings(config: &str) -> Result<RepositorySettings, String> {
     let parsed: RepositoryConfig = serde_json::from_str(config).map_err(|e| e.to_string())?;
     let raw = parsed.upstream.map(|u| u.url).or(parsed.upstream_url)
         .unwrap_or_else(|| "https://registry.npmjs.org".to_owned());
@@ -145,15 +154,18 @@ fn parse_upstream(config: &str) -> Result<reqwest::Url, String> {
     if url.scheme() != "https" || url.host_str().is_none() || !url.username().is_empty() || url.password().is_some() {
         return Err("upstream must be an HTTPS URL without embedded credentials".into());
     }
-    Ok(url)
+    Ok(RepositorySettings { upstream: url, cache: CachePolicy::from_config(&parsed.cache) })
 }
 
 async fn load_metadata(
-    state: &AppState, repo: &ProxyRepository, upstream: &reqwest::Url, package: &str,
+    state: &AppState, repo: &ProxyRepository, settings: &RepositorySettings, package: &str,
 ) -> Result<String, StatusCode> {
     let key = format!("npm:metadata:{}:{}", repo.id, package);
     let lock = state.cache_lock(&key);
     let _guard = lock.lock().await;
+    let policy = settings.cache;
+    let upstream = &settings.upstream;
+    let expires = policy.expires_modifier();
 
     let cached = sqlx::query_as::<_, CachedMetadata>(
         "SELECT metadata_json, etag, last_modified, CASE WHEN expires_at > strftime('%Y-%m-%dT%H:%M:%fZ','now') THEN 1 ELSE 0 END AS fresh FROM npm_package_cache WHERE repository_id = ? AND package_name = ?"
@@ -175,20 +187,24 @@ async fn load_metadata(
         Ok(value) => value,
         Err(error) => {
             tracing::warn!(%error, package, "npm metadata upstream request failed");
-            return cached.map(|v| v.metadata_json).ok_or(StatusCode::BAD_GATEWAY);
+            return if policy.stale_on_error {
+                cached.map(|v| v.metadata_json).ok_or(StatusCode::BAD_GATEWAY)
+            } else {
+                Err(StatusCode::BAD_GATEWAY)
+            };
         }
     };
     if response.status() == StatusCode::NOT_MODIFIED {
         if let Some(value) = cached {
-            sqlx::query("UPDATE npm_package_cache SET expires_at = strftime('%Y-%m-%dT%H:%M:%fZ','now','+5 minutes'), updated_at = strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE repository_id = ? AND package_name = ?")
-                .bind(&repo.id).bind(package).execute(&state.db).await.map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+            sqlx::query("UPDATE npm_package_cache SET expires_at = strftime('%Y-%m-%dT%H:%M:%fZ','now', ?), updated_at = strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE repository_id = ? AND package_name = ?")
+                .bind(&expires).bind(&repo.id).bind(package).execute(&state.db).await.map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
             return Ok(value.metadata_json);
         }
         return Err(StatusCode::BAD_GATEWAY);
     }
     if response.status() == StatusCode::NOT_FOUND { return Err(StatusCode::NOT_FOUND); }
     if !response.status().is_success() {
-        if response.status().is_server_error() {
+        if response.status().is_server_error() && policy.stale_on_error {
             if let Some(value) = cached { return Ok(value.metadata_json); }
         }
         return Err(StatusCode::BAD_GATEWAY);
@@ -196,11 +212,11 @@ async fn load_metadata(
     let etag = response.headers().get(header::ETAG).and_then(|v| v.to_str().ok()).map(str::to_owned);
     let last_modified = response.headers().get(header::LAST_MODIFIED).and_then(|v| v.to_str().ok()).map(str::to_owned);
     let body = response.bytes().await.map_err(|_| StatusCode::BAD_GATEWAY)?;
-    if body.len() > 16 * 1024 * 1024 { return Err(StatusCode::PAYLOAD_TOO_LARGE); }
+    if body.len() > policy.metadata_max_bytes() { return Err(StatusCode::PAYLOAD_TOO_LARGE); }
     let json: Value = serde_json::from_slice(&body).map_err(|_| StatusCode::BAD_GATEWAY)?;
     let raw = serde_json::to_string(&json).map_err(|_| StatusCode::BAD_GATEWAY)?;
-    sqlx::query("INSERT INTO npm_package_cache(repository_id, package_name, metadata_json, etag, last_modified, expires_at) VALUES (?, ?, ?, ?, ?, strftime('%Y-%m-%dT%H:%M:%fZ','now','+5 minutes')) ON CONFLICT(repository_id, package_name) DO UPDATE SET metadata_json=excluded.metadata_json, etag=excluded.etag, last_modified=excluded.last_modified, expires_at=excluded.expires_at, updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')")
-        .bind(&repo.id).bind(package).bind(&raw).bind(etag).bind(last_modified).execute(&state.db).await.map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    sqlx::query("INSERT INTO npm_package_cache(repository_id, package_name, metadata_json, etag, last_modified, expires_at) VALUES (?, ?, ?, ?, ?, strftime('%Y-%m-%dT%H:%M:%fZ','now', ?)) ON CONFLICT(repository_id, package_name) DO UPDATE SET metadata_json=excluded.metadata_json, etag=excluded.etag, last_modified=excluded.last_modified, expires_at=excluded.expires_at, updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')")
+        .bind(&repo.id).bind(package).bind(&raw).bind(etag).bind(last_modified).bind(&expires).execute(&state.db).await.map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     Ok(raw)
 }
 
@@ -236,7 +252,7 @@ fn rewrite_tarball_urls(value: &mut Value, package: &str, base: &str) {
 }
 
 async fn serve_tarball(
-    state: &AppState, repo: &ProxyRepository, upstream: &reqwest::Url,
+    state: &AppState, repo: &ProxyRepository, settings: &RepositorySettings,
     package: &str, filename: &str, method: &Method,
 ) -> Response<Body> {
     if filename.is_empty() || filename.contains('/') || filename.contains('\\') || filename == "." || filename == ".." {
@@ -254,20 +270,20 @@ async fn serve_tarball(
         }
     }
 
-    let raw = match load_metadata(state, repo, upstream, package).await {
+    let raw = match load_metadata(state, repo, settings, package).await {
         Ok(value) => value,
         Err(status) => return response(status, "unable to load package metadata"),
     };
     let json: Value = match serde_json::from_str(&raw) { Ok(v) => v, Err(_) => return response(StatusCode::BAD_GATEWAY, "invalid package metadata") };
     let Some(url) = find_tarball_url(&json, filename) else { return response(StatusCode::NOT_FOUND, "tarball not found in package metadata"); };
     let target = match reqwest::Url::parse(&url) { Ok(v) => v, Err(_) => return response(StatusCode::BAD_GATEWAY, "invalid upstream tarball URL") };
-    if target.scheme() != "https" || target.host_str() != upstream.host_str() {
+    if target.scheme() != "https" || target.host_str() != settings.upstream.host_str() {
         return response(StatusCode::BAD_GATEWAY, "upstream tarball host is not allowed");
     }
     let upstream_response = match state.http.get(target.clone()).send().await { Ok(v) => v, Err(_) => return response(StatusCode::BAD_GATEWAY, "tarball upstream unavailable") };
     if !upstream_response.status().is_success() { return response(StatusCode::BAD_GATEWAY, "tarball upstream returned an error"); }
     let content_type = upstream_response.headers().get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).map(str::to_owned);
-    let stream = upstream_response.bytes_stream().map_err(|e| io::Error::new(io::ErrorKind::Other, e));
+    let stream = upstream_response.bytes_stream().map_err(io::Error::other);
     let reader = StreamReader::new(stream);
     let blob = match state.storage.put(reader, content_type.as_deref()).await {
         Ok(v) => v,
@@ -343,5 +359,30 @@ mod tests {
         let mut metadata = serde_json::json!({"versions":{"1.0.0":{"dist":{"tarball":"https://registry.npmjs.org/pkg/-/pkg-1.0.0.tgz"}}}});
         rewrite_tarball_urls(&mut metadata, "pkg", "http://registry.example:8080");
         assert_eq!(metadata["versions"]["1.0.0"]["dist"]["tarball"], "http://registry.example:8080/npm/pkg/-/pkg-1.0.0.tgz");
+    }
+
+    #[test]
+    fn parses_cache_policy_and_defaults() {
+        let settings = parse_settings(
+            r#"{"cache":{"metadata_ttl_seconds":30,"metadata_max_bytes":2048,"client_max_age_seconds":5,"stale_on_error":false}}"#,
+        )
+        .expect("settings");
+        assert_eq!(settings.upstream.as_str(), "https://registry.npmjs.org/");
+        assert_eq!(settings.cache.metadata_ttl_seconds, 30);
+        assert_eq!(settings.cache.metadata_max_bytes, 2048);
+        assert_eq!(settings.cache.client_max_age_seconds, 5);
+        assert!(!settings.cache.stale_on_error);
+        assert_eq!(settings.cache.expires_modifier(), "+30 seconds");
+
+        let defaults = parse_settings("{}").expect("defaults");
+        assert_eq!(defaults.cache.metadata_ttl_seconds, 300);
+        assert_eq!(defaults.cache.client_max_age_seconds, 60);
+        assert!(defaults.cache.stale_on_error);
+    }
+
+    #[test]
+    fn rejects_insecure_upstream() {
+        assert!(parse_settings(r#"{"upstream":{"url":"http://registry.npmjs.org"}}"#).is_err());
+        assert!(parse_settings(r#"{"upstream_url":"https://user:pass@registry.npmjs.org"}"#).is_err());
     }
 }

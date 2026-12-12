@@ -96,7 +96,7 @@ The named `vectra_data` volume persists both the SQLite database and artifact st
 ## Layout
 
 ```text
-src/{main,config,state,api,data_plane,storage,observability,ui}.rs
+src/{main,config,state,api,data_plane,storage,cache,observability,ui}.rs
 migrations/{0001_initial,0002_blob_references,0003_npm_proxy_cache}.sql
 deployments/compose/docker-compose.yml
 docs/{status,architecture,storage-engine,vectra-technical-specification}.md
@@ -105,7 +105,7 @@ docs/{status,architecture,storage-engine,vectra-technical-specification}.md
 
 ## Next implementation steps
 1. Reference-aware garbage collection with a grace period and crash-safe deletion.
-2. Configurable cache policy, DNS-safe upstream resolution and npm CLI integration tests.
+2. DNS-safe upstream resolution and npm CLI integration tests.
 3. Authentication/authorization foundation.
 4. Implement Cargo sparse registry and Go GOPROXY, then PyPI adapter.
 
@@ -117,4 +117,17 @@ Metadata is cached for five minutes with upstream `ETag` / `Last-Modified` reval
 
 Tarball URLs in metadata are rewritten to absolute URLs pointing at Vectra. The origin is taken from the request `Host` header and `X-Forwarded-Proto` (default `http`), so a reverse proxy that terminates TLS must forward both headers.
 
-This is still not production-complete: TTLs are fixed, DNS pinning / rebinding defenses and a complete SSRF policy are not implemented, upstream tarball host policy is intentionally restrictive, and full npm CLI integration tests remain outstanding. Run `cargo check` and `cargo test` in an environment with stable Rust before deployment.
+### Cache policy
+
+The repository `config.cache` object tunes the metadata cache:
+
+| Field | Default | Bounds |
+|---|---|---|
+| `metadata_ttl_seconds` | `300` | 0–86400 |
+| `metadata_max_bytes` | `16777216` (16 MiB) | 1024–268435456 (256 MiB) |
+| `client_max_age_seconds` | `60` | 0–31536000 |
+| `stale_on_error` | `true` | boolean |
+
+Stale metadata is served after a transport failure or a 5xx response only when `stale_on_error` is enabled. Values are clamped when read from storage and rejected by the repository API when out of range. Tarball responses stay immutable (`max-age=31536000`) because their blob digest cannot change; there is no size-based eviction yet.
+
+This is still not production-complete: size-based eviction is not implemented, DNS pinning / rebinding defenses and a complete SSRF policy are not implemented, upstream tarball host policy is intentionally restrictive, and full npm CLI integration tests remain outstanding. Run `cargo check` and `cargo test` in an environment with stable Rust before deployment.

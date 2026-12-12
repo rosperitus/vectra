@@ -37,18 +37,18 @@ PyPI, Go and Cargo routes are still HTTP 501 placeholders.
 
 ### npm Proxy (read-only, exactly one repository)
 - [x] `GET`/`HEAD` metadata and tarballs; other methods return 405
-- [x] Metadata cache with 5-minute TTL, ETag / Last-Modified revalidation
-- [x] Stale-while-error fallback on upstream transport errors and 5xx
+- [x] Metadata cache with configurable TTL and ETag / Last-Modified revalidation
+- [x] Stale-while-error fallback on upstream transport errors and 5xx (can be disabled)
 - [x] Per-key request coalescing for concurrent metadata and tarball misses
 - [x] Scoped package names (`@scope%2Fname`)
 - [x] Tarball streaming into the blob store, cached and reused afterwards
 - [x] Absolute tarball URLs built from `Host` and `X-Forwarded-Proto`
-- [x] Path traversal rejection, 16 MiB metadata cap, redirects disabled
+- [x] Path traversal rejection, configurable metadata byte cap, redirects disabled
 - [x] HTTPS-only upstream with no embedded credentials
 
 ### Verification performed
-- `cargo build`, `cargo check`, `cargo test` pass; 9 unit tests green
-  (3 storage, 3 npm adapter, 3 repository API)
+- `cargo build`, `cargo check`, `cargo test` pass; 14 unit tests green
+  (3 storage, 5 npm adapter, 3 cache policy, 3 repository API)
 - Real upstream `registry.npmjs.org`: metadata 200, `If-None-Match` 304,
   unknown package 404, `POST` 405, `../etc/passwd` 400, scoped package 200
 - Real `npm install left-pad` and `npm install @isaacs/string-locale-compare`
@@ -57,6 +57,9 @@ PyPI, Go and Cargo routes are still HTTP 501 placeholders.
   invalid format 422; the npm proxy picks up a repository created through the API
   and returns 503 after it is deleted
 - Tarball absolute URL honors `Host` and `X-Forwarded-Proto`
+- Cache policy from repository config: metadata `Cache-Control` honors
+  `client_max_age_seconds`, a 4 KiB cap returns 413, TTL expiry triggers
+  revalidation, and an out-of-range TTL is rejected with 422
 
 ## Known limitations and gaps
 
@@ -64,7 +67,7 @@ PyPI, Go and Cargo routes are still HTTP 501 placeholders.
 |---|---|
 | Database | SQLite only; the specification targets PostgreSQL for clustered deployments |
 | Auth | No authentication or RBAC; adapters are unauthenticated |
-| Cache | Fixed 5-minute TTL, no configurable policy or size limits |
+| Cache | Metadata TTL, byte cap and client max-age are configurable; no size-based eviction or shared cache engine |
 | npm | No `Accept` forwarding (full metadata fetched), no DNS pinning/rebinding defense, tarball host check ignores the port |
 | npm | Exactly one npm proxy repository supported; a second one yields 503 |
 | Deletion | No physical deletion or GC; audit is read-only |
@@ -77,30 +80,29 @@ PyPI, Go and Cargo routes are still HTTP 501 placeholders.
 
 ### P0 — close the npm MVP loop
 1. Add an automated npm CLI integration test (install and publish flows) to CI.
-2. Configurable cache policy (TTL, size ceiling, stale window) per repository.
 
 ### P1 — reliability and security
-3. Harden upstream fetches: pin resolved addresses against DNS rebinding,
+2. Harden upstream fetches: pin resolved addresses against DNS rebinding,
    include the port in the tarball host policy, forward `Accept`.
-4. Authentication/authorization foundation (tokens, repository-scoped access).
-5. Reference-aware garbage collection with grace period and a crash-safe
+3. Authentication/authorization foundation (tokens, repository-scoped access).
+4. Reference-aware garbage collection with grace period and a crash-safe
    reconciliation worker covering both `blob_references` and `artifacts`.
 
 ### P2 — protocol coverage
-6. PyPI Proxy (metadata + files), then Cargo Sparse Registry/publishing.
-7. Go GOPROXY-compatible proxy.
-8. npm Hosted and Group repositories once publishing and auth exist.
+5. PyPI Proxy (metadata + files), then Cargo Sparse Registry/publishing.
+6. Go GOPROXY-compatible proxy.
+7. npm Hosted and Group repositories once publishing and auth exist.
 
 ### P3 — management and production
-9. Admin UI (SSR + HTMX), RBAC, audit logs, upstream configuration.
-10. Backup/restore, retention, load tests, benchmark against Nexus/Verdaccio.
-11. PostgreSQL backend and S3-compatible storage for clustered deployments.
+8. Admin UI (SSR + HTMX), RBAC, audit logs, upstream configuration.
+9. Backup/restore, retention, load tests, benchmark against Nexus/Verdaccio.
+10. PostgreSQL backend and S3-compatible storage for clustered deployments.
 
 ## Phase map (from `docs/vectra-technical-specification.md`)
 
 | Phase | Scope | Status |
 |---|---|---|
-| 1 | Core infrastructure (server, router, storage, repos API, metrics, logging, Docker) | Mostly done; cache engine, auth, Admin UI missing |
+| 1 | Core infrastructure (server, router, storage, repos API, metrics, logging, Docker) | Mostly done; shared cache engine, auth, Admin UI missing |
 | 2 | npm / PyPI / Go / Cargo ecosystems | npm read-only Proxy started; rest pending |
 | 3 | Performance and reliability | Not started (per-key coalescing exists) |
 | 4 | Management and production hardening | Not started |

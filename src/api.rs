@@ -337,6 +337,9 @@ fn validate_config(config: &Value) -> Result<(), String> {
         };
         validate_upstream_url(url)?;
     }
+    if let Some(cache) = object.get("cache") {
+        crate::cache::validate_json(cache)?;
+    }
     Ok(())
 }
 
@@ -467,6 +470,25 @@ mod tests {
             (
                 json!({"name": "x", "format": "npm", "kind": "proxy",
                        "config": {"upstream_url": "https://user:pass@registry.npmjs.org"}}),
+                StatusCode::UNPROCESSABLE_ENTITY,
+            ),
+            (
+                json!({"name": "x", "format": "npm", "kind": "proxy", "config": {"cache": []}}),
+                StatusCode::UNPROCESSABLE_ENTITY,
+            ),
+            (
+                json!({"name": "x", "format": "npm", "kind": "proxy",
+                       "config": {"cache": {"metadata_ttl_seconds": 86_401}}}),
+                StatusCode::UNPROCESSABLE_ENTITY,
+            ),
+            (
+                json!({"name": "x", "format": "npm", "kind": "proxy",
+                       "config": {"cache": {"metadata_max_bytes": 512}}}),
+                StatusCode::UNPROCESSABLE_ENTITY,
+            ),
+            (
+                json!({"name": "x", "format": "npm", "kind": "proxy",
+                       "config": {"cache": {"stale_on_error": "yes"}}}),
                 StatusCode::UNPROCESSABLE_ENTITY,
             ),
         ];
