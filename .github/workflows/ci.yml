@@ -1,0 +1,44 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: Check, test and lint
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Cargo check
+        run: cargo check --all-targets --locked
+      - name: Unit and integration tests
+        run: cargo test --locked
+      - name: Clippy (informational)
+        run: cargo clippy --all-targets --locked
+        continue-on-error: true
+
+  npm-e2e:
+    name: npm CLI end-to-end
+    runs-on: ubuntu-latest
+    needs: test
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Install packages through the npm proxy
+        env:
+          VECTRA_NPM_E2E: "1"
+        run: cargo test --locked --test npm_cli -- --nocapture

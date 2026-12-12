@@ -100,14 +100,28 @@ src/{main,config,state,api,data_plane,storage,cache,observability,ui}.rs
 migrations/{0001_initial,0002_blob_references,0003_npm_proxy_cache}.sql
 deployments/compose/docker-compose.yml
 docs/{status,architecture,storage-engine,vectra-technical-specification}.md
+tests/npm_cli.rs
+.github/workflows/ci.yml
 .opencode/{agents,skills}
 ```
 
 ## Next implementation steps
 1. Reference-aware garbage collection with a grace period and crash-safe deletion.
-2. DNS-safe upstream resolution and npm CLI integration tests.
+2. DNS-safe upstream resolution and `Accept` forwarding.
 3. Authentication/authorization foundation.
 4. Implement Cargo sparse registry and Go GOPROXY, then PyPI adapter.
+
+## Tests
+
+```bash
+cargo test
+VECTRA_NPM_E2E=1 cargo test --test npm_cli -- --nocapture
+```
+
+The first command runs unit tests and skips the gated npm end-to-end test. The
+second needs `npm` and network access to `registry.npmjs.org`; it starts the
+server on a random port, creates a repository through the API, installs
+packages through the proxy and verifies the blob cache. CI runs it on Node 22.
 
 ## npm Proxy (read-only adapter)
 

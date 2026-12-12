@@ -24,6 +24,8 @@ PyPI, Go and Cargo routes are still HTTP 501 placeholders.
 - [x] Migrations `0001_initial`, `0002_blob_references`, `0003_npm_proxy_cache`
 - [x] Prometheus metrics endpoint and structured logging (`RUST_LOG`)
 - [x] Repository management API: list, create, get, update and delete with validation
+- [x] CI workflow: locked check and tests on push/PR, plus an npm end-to-end job
+- [x] Gated npm CLI integration test (`tests/npm_cli.rs`) with real `npm install`
 - [x] Dockerfile and Docker Compose deployment with persistent `/data`
 - [x] Readiness check that pings the database
 
@@ -60,6 +62,9 @@ PyPI, Go and Cargo routes are still HTTP 501 placeholders.
 - Cache policy from repository config: metadata `Cache-Control` honors
   `client_max_age_seconds`, a 4 KiB cap returns 413, TTL expiry triggers
   revalidation, and an out-of-range TTL is rejected with 422
+- npm CLI integration test (`VECTRA_NPM_E2E=1 cargo test --test npm_cli`)
+  installs `left-pad` and a scoped package, validates the 304 ETag path and
+  asserts two cached tarballs and blobs
 
 ## Known limitations and gaps
 
@@ -73,30 +78,27 @@ PyPI, Go and Cargo routes are still HTTP 501 placeholders.
 | Deletion | No physical deletion or GC; audit is read-only |
 | Protocols | PyPI, Go GOPROXY and Cargo still return 501 |
 | UI | Dashboard is a placeholder; no Admin UI |
-| Tests | No npm CLI integration test in CI; no load/crash-recovery suite |
+| Tests | npm CLI e2e requires network and runs in CI; no load or crash-recovery suite |
 | Ops | No backup/restore, retention policy or OpenTelemetry |
 
 ## Next steps
 
-### P0 — close the npm MVP loop
-1. Add an automated npm CLI integration test (install and publish flows) to CI.
-
 ### P1 — reliability and security
-2. Harden upstream fetches: pin resolved addresses against DNS rebinding,
+1. Harden upstream fetches: pin resolved addresses against DNS rebinding,
    include the port in the tarball host policy, forward `Accept`.
-3. Authentication/authorization foundation (tokens, repository-scoped access).
-4. Reference-aware garbage collection with grace period and a crash-safe
+2. Authentication/authorization foundation (tokens, repository-scoped access).
+3. Reference-aware garbage collection with grace period and a crash-safe
    reconciliation worker covering both `blob_references` and `artifacts`.
 
 ### P2 — protocol coverage
-5. PyPI Proxy (metadata + files), then Cargo Sparse Registry/publishing.
-6. Go GOPROXY-compatible proxy.
-7. npm Hosted and Group repositories once publishing and auth exist.
+4. PyPI Proxy (metadata + files), then Cargo Sparse Registry/publishing.
+5. Go GOPROXY-compatible proxy.
+6. npm Hosted and Group repositories once publishing and auth exist.
 
 ### P3 — management and production
-8. Admin UI (SSR + HTMX), RBAC, audit logs, upstream configuration.
-9. Backup/restore, retention, load tests, benchmark against Nexus/Verdaccio.
-10. PostgreSQL backend and S3-compatible storage for clustered deployments.
+7. Admin UI (SSR + HTMX), RBAC, audit logs, upstream configuration.
+8. Backup/restore, retention, load tests, benchmark against Nexus/Verdaccio.
+9. PostgreSQL backend and S3-compatible storage for clustered deployments.
 
 ## Phase map (from `docs/vectra-technical-specification.md`)
 
