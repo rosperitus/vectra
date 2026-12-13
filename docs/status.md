@@ -14,8 +14,8 @@ Update it whenever a milestone lands.
 Vectra is a Rust modular monolith for a package and artifact registry
 (Axum + Tokio + SQLx/SQLite, filesystem content-addressed storage). Phase 1
 core infrastructure is mostly in place: repositories are managed through a JSON
-API and the first protocol adapter (read-only npm Proxy) works end to end.
-PyPI, Go and Cargo routes are still HTTP 501 placeholders.
+API and read-only npm and PyPI proxies work end to end with real clients.
+Go and Cargo routes are still HTTP 501 placeholders.
 
 ## Implemented
 
@@ -24,7 +24,7 @@ PyPI, Go and Cargo routes are still HTTP 501 placeholders.
 - [x] Route tree: `/`, `/health`, `/ready`, `/metrics`, `/api/v1/*`, protocol prefixes
 - [x] SQLite via SQLx with WAL, foreign keys, busy timeout, automatic migrations
 - [x] Migrations `0001_initial`, `0002_blob_references`, `0003_npm_proxy_cache`,
-  `0004_npm_metadata_variants`, `0005_auth_tokens`
+  `0004_npm_metadata_variants`, `0005_auth_tokens`, `0006_pypi_proxy_cache`
 - [x] Prometheus metrics endpoint and structured logging (`RUST_LOG`)
 - [x] Repository management API: list, create, get, update and delete with validation
 - [x] Bearer-token authentication for control and data planes, enabled by
@@ -48,7 +48,7 @@ PyPI, Go and Cargo routes are still HTTP 501 placeholders.
 - [x] `fsync` + atomic hard-link publish + read-back verification
 - [x] Deduplication of identical bytes and idempotent blob references
 - [x] Reference-aware garbage collection with grace period and crash-safe
-  reconciliation of `blob_references`, `artifacts` and `npm_tarball_cache`
+  reconciliation of `blob_references`, `artifacts`, `npm_tarball_cache` and `pypi_file_cache`
 - [x] Background GC worker plus an admin `POST /api/v1/maintenance/gc` trigger
 - [x] Read-only audit (`POST /api/v1/maintenance/audit`): missing, corrupt,
   orphaned and temporary files
@@ -75,17 +75,32 @@ PyPI, Go and Cargo routes are still HTTP 501 placeholders.
 - [x] Bounded retries with exponential backoff and jitter; `Retry-After` honoured
 - [x] Per-`host:port` circuit breaker with a single half-open probe
 - [x] Per-`host:port` concurrency limit shared by metadata and tarball requests
-- [x] Metrics: `vectra_npm_cache_requests_total{kind,result}` and the
+- [x] Metrics: `vectra_proxy_cache_requests_total{format,kind,result}` and the
   `vectra_upstream_request_duration_seconds{upstream,outcome}` histogram
 
+### PyPI Proxy (read-only, exactly one repository)
+- [x] `/pypi/simple/<project>/`: PEP 691 JSON or PEP 503 HTML by `Accept`,
+  PEP 503 name normalization with `301` to the canonical URL
+- [x] Upstream PEP 691 document cached with TTL and ETag / Last-Modified
+  revalidation, stale-on-error, per-project request coalescing
+- [x] `/pypi/files/<project>/<filename>`: streamed into blob storage and cached
+  only when the SHA-256 matches the published hash
+- [x] File host policy: index host and port, or `upstream.file_hosts` on 443
+  (default `files.pythonhosted.org` for `pypi.org`); HTTPS, no credentials
+- [x] Files are GC owners through `pypi_file_cache` and `pypi_file` references
+
 ### Verification performed
-- `cargo build`, `cargo check`, `cargo test` pass; 54 unit tests green
-  (10 storage, GC and repair, 7 upstream resilience, 7 npm adapter,
+- `cargo build`, `cargo check`, `cargo test` pass; 60 unit tests green
+  (11 storage, GC and repair, 7 upstream resilience, 7 npm adapter, 5 PyPI adapter,
   3 cache policy, 3 upstream network policy, 7 authentication, 9 repository,
   token and maintenance API, 1 observability, 7 admin UI) plus one gated npm
   CLI end-to-end test
 - Real upstream `registry.npmjs.org`: metadata 200, `If-None-Match` 304,
   unknown package 404, `POST` 405, `../etc/passwd` 400, scoped package 200
+- Real `pip install requests` (five packages) and `uv pip install attrs`
+  through the PyPI proxy against pypi.org; a second `pip install` served all
+  five files from the cache; GC then deleted nothing and audit verified every
+  object
 - Real `npm install left-pad` and `npm install @isaacs/string-locale-compare`
   succeed through the proxy; second requests are served from the cache
 - Repository API: create 201, list/get 200, patch 200, delete 204, duplicate 409,
@@ -160,9 +175,9 @@ PyPI, Go and Cargo routes are still HTTP 501 placeholders.
 | SSRF | IP-based egress filtering only: no allowlist per upstream, no proxy/egress firewall, and the private-address check can be disabled process-wide |
 | Resilience | Retries, circuits and concurrency limits are per process and keyed by `host:port`; no cross-node coordination, health checks or request hedging |
 | npm | Exactly one npm proxy repository supported; a second one yields 503 |
-| Deletion | Repository deletion cascades metadata; blob bytes become collectable only after the grace period, and generic owner types other than `npm_tarball` are never reference-pruned |
+| Deletion | Repository deletion cascades metadata; blob bytes become collectable only after the grace period, and generic owner types other than `npm_tarball` and `pypi_file` are never reference-pruned |
 | Integrity | Audit/repair cannot restore missing or corrupt bytes: referenced breakage is reported as unrepaired and left in place, and repair has to re-hash every catalogued object |
-| Protocols | PyPI, Go GOPROXY and Cargo still return 501 |
+| Protocols | Go GOPROXY and Cargo still return 501; PyPI is proxy-only: no upload, hosted repository, PEP 658 metadata files or root project list, and the upstream must support PEP 691 JSON |
 | UI | No user accounts or CSRF tokens; the session cookie carries the admin token and HTMX is not used yet |
 | Auth limit | Keyed by the TCP peer and kept per process: behind a reverse proxy all clients share one budget, and a restart resets the counters |
 | Tests | npm CLI e2e requires network and runs in CI; no load or crash-recovery suite |
@@ -174,7 +189,7 @@ PyPI, Go and Cargo routes are still HTTP 501 placeholders.
 Done; see "Known limitations and gaps" for what remains.
 
 ### P2 — protocol coverage
-1. PyPI Proxy (metadata + files), then Cargo Sparse Registry/publishing.
+1. Cargo Sparse Registry/publishing.
 2. Go GOPROXY-compatible proxy.
 3. npm Hosted and Group repositories once publishing and auth exist.
 
@@ -188,7 +203,7 @@ Done; see "Known limitations and gaps" for what remains.
 | Phase | Scope | Status |
 |---|---|---|
 | 1 | Core infrastructure (server, router, storage, repos API, auth, metrics, logging, Docker) | Mostly done; shared cache engine and Admin UI missing |
-| 2 | npm / PyPI / Go / Cargo ecosystems | npm read-only Proxy started; rest pending |
+| 2 | npm / PyPI / Go / Cargo ecosystems | npm and PyPI read-only proxies done; Go and Cargo pending |
 | 3 | Performance and reliability | Not started (per-key coalescing exists) |
 | 4 | Management and production hardening | Not started |
 | 5 | Maven, OCI, NuGet | Not started |

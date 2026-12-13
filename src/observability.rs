@@ -60,10 +60,10 @@ fn registry() -> &'static Metrics {
         .expect("valid repair counter");
         let cache_requests = IntCounterVec::new(
             Opts::new(
-                "vectra_npm_cache_requests_total",
-                "npm cache lookups by kind (metadata, tarball) and result (hit, miss, revalidated, stale)",
+                "vectra_proxy_cache_requests_total",
+                "Proxy cache lookups by format, kind (index or file) and result (hit, miss, revalidated, stale)",
             ),
-            &["kind", "result"],
+            &["format", "kind", "result"],
         )
         .expect("valid cache counter");
         let upstream_duration = HistogramVec::new(
@@ -109,14 +109,14 @@ pub enum CacheResult {
     Stale,
 }
 
-pub fn record_cache(kind: &'static str, result: CacheResult) {
+pub fn record_cache(format: &'static str, kind: &'static str, result: CacheResult) {
     let result = match result {
         CacheResult::Hit => "hit",
         CacheResult::Miss => "miss",
         CacheResult::Revalidated => "revalidated",
         CacheResult::Stale => "stale",
     };
-    registry().cache_requests.with_label_values(&[kind, result]).inc();
+    registry().cache_requests.with_label_values(&[format, kind, result]).inc();
 }
 
 /// `upstream` is the `host:port` circuit key, so cardinality is bounded by the
@@ -211,13 +211,13 @@ mod tests {
         assert!(text.contains("vectra_storage_repair_actions_total"));
         assert!(text.contains(r#"state="missing""#));
 
-        record_cache("metadata", CacheResult::Revalidated);
+        record_cache("npm", "metadata", CacheResult::Revalidated);
         record_upstream("registry.example:443", "2xx", Duration::from_millis(5));
         assert_eq!(upstream_samples("registry.example:443", "2xx"), 1);
         let mut buffer = Vec::new();
         encoder.encode(&prometheus::gather(), &mut buffer).expect("encode metrics");
         let text = String::from_utf8(buffer).expect("utf-8 metrics");
-        assert!(text.contains(r#"vectra_npm_cache_requests_total{kind="metadata",result="revalidated"} 1"#), "{text}");
+        assert!(text.contains(r#"vectra_proxy_cache_requests_total{format="npm",kind="metadata",result="revalidated"} 1"#), "{text}");
         assert!(text.contains("vectra_upstream_request_duration_seconds_bucket"));
     }
 }

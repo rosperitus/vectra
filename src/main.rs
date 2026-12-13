@@ -6,6 +6,7 @@ mod data_plane;
 mod maintenance;
 mod net;
 mod observability;
+mod pypi;
 mod state;
 mod storage;
 mod ui;

@@ -81,9 +81,9 @@ struct RepositorySettings {
 }
 
 #[derive(Debug, FromRow)]
-struct ProxyRepository {
-    id: String,
-    config: String,
+pub(crate) struct ProxyRepository {
+    pub(crate) id: String,
+    pub(crate) config: String,
 }
 
 #[derive(Debug, FromRow)]
@@ -103,7 +103,7 @@ struct CachedTarball {
 
 pub fn router() -> Router<AppState> {
     Router::new().route("/npm", any(npm_dispatch)).route("/npm/{*path}", any(npm_dispatch))
-        .route("/pypi", any(not_implemented)).route("/pypi/{*path}", any(not_implemented))
+        .route("/pypi/{*path}", any(crate::pypi::dispatch))
         .route("/go", any(not_implemented)).route("/go/{*path}", any(not_implemented))
         .route("/cargo", any(not_implemented)).route("/cargo/{*path}", any(not_implemented))
 }
@@ -132,7 +132,7 @@ async fn npm_dispatch(
         None => return response(StatusCode::BAD_REQUEST, "invalid package name"),
     };
 
-    let repository = match find_npm_proxy(&state).await {
+    let repository = match find_single_proxy(&state, "npm").await {
         Ok(Some(repo)) => repo,
         Ok(None) => return response(StatusCode::SERVICE_UNAVAILABLE, "no enabled npm proxy repository configured"),
         Err(error) => {
@@ -172,8 +172,17 @@ async fn npm_dispatch(
         Ok(value) => value,
         Err(_) => return response(StatusCode::INTERNAL_SERVER_ERROR, "metadata serialization failed"),
     };
+    document_response(&headers, &method, variant.content_type(), bytes, settings.cache.client_max_age_seconds)
+}
+
+/// Index document response shared by the protocol adapters: a content ETag,
+/// `304` for a matching `If-None-Match`, and `Vary: Accept` because every
+/// adapter negotiates the representation.
+pub(crate) fn document_response(
+    headers: &HeaderMap, method: &Method, content_type: &'static str, bytes: Vec<u8>, max_age: u64,
+) -> Response<Body> {
     let etag = format!("\"{}\"", hex::encode(sha2::Sha256::digest(&bytes)));
-    let cache_control = format!("public, max-age={}", settings.cache.client_max_age_seconds);
+    let cache_control = format!("public, max-age={max_age}");
     if headers.get(header::IF_NONE_MATCH).and_then(|v| v.to_str().ok()).is_some_and(|v| v.split(',').any(|candidate| candidate.trim() == etag || candidate.trim() == "*")) {
         return Response::builder().status(StatusCode::NOT_MODIFIED)
             .header(header::ETAG, etag)
@@ -182,19 +191,21 @@ async fn npm_dispatch(
             .body(Body::empty()).unwrap_or_else(|_| Response::new(Body::empty()));
     }
     let builder = Response::builder().status(StatusCode::OK)
-        .header(header::CONTENT_TYPE, variant.content_type())
+        .header(header::CONTENT_TYPE, content_type)
         .header(header::ETAG, etag)
         .header(header::CACHE_CONTROL, &cache_control)
         .header(header::VARY, "Accept")
         .header(header::CONTENT_LENGTH, bytes.len().to_string());
-    builder.body(if method == Method::HEAD { Body::empty() } else { Body::from(bytes) })
+    builder.body(if *method == Method::HEAD { Body::empty() } else { Body::from(bytes) })
         .unwrap_or_else(|_| response(StatusCode::INTERNAL_SERVER_ERROR, "response build failed"))
 }
 
-async fn find_npm_proxy(state: &AppState) -> Result<Option<ProxyRepository>, sqlx::Error> {
+/// The proxy repository serving `format`. Adapters route by protocol prefix,
+/// so exactly one proxy per format is supported; zero or several yield `None`.
+pub(crate) async fn find_single_proxy(state: &AppState, format: &str) -> Result<Option<ProxyRepository>, sqlx::Error> {
     let rows = sqlx::query_as::<_, ProxyRepository>(
-        "SELECT id, config FROM repositories WHERE format = 'npm' AND kind = 'proxy' ORDER BY name LIMIT 2"
-    ).fetch_all(&state.db).await?;
+        "SELECT id, config FROM repositories WHERE format = ? AND kind = 'proxy' ORDER BY name LIMIT 2"
+    ).bind(format).fetch_all(&state.db).await?;
     if rows.len() != 1 { return Ok(None); }
     Ok(rows.into_iter().next())
 }
@@ -237,7 +248,7 @@ async fn load_metadata(
         cached
     };
     if let Some(value) = cached.as_ref().filter(|v| v.fresh == 1) {
-        record_cache("metadata", CacheResult::Hit);
+        record_cache("npm", "metadata", CacheResult::Hit);
         return Ok(value.metadata_json.clone());
     }
 
@@ -270,7 +281,7 @@ async fn load_metadata(
             };
             tracing::warn!(%error, package, "npm metadata upstream request failed");
             if policy.stale_on_error && let Some(value) = cached {
-                record_cache("metadata", CacheResult::Stale);
+                record_cache("npm", "metadata", CacheResult::Stale);
                 return Ok(value.metadata_json);
             }
             return Err(status);
@@ -280,7 +291,7 @@ async fn load_metadata(
         if let Some(value) = cached {
             sqlx::query("UPDATE npm_package_cache SET expires_at = strftime('%Y-%m-%dT%H:%M:%fZ','now', ?), updated_at = strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE repository_id = ? AND package_name = ? AND variant = ?")
                 .bind(&expires).bind(&repo.id).bind(package).bind(&value.variant).execute(&state.db).await.map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-            record_cache("metadata", CacheResult::Revalidated);
+            record_cache("npm", "metadata", CacheResult::Revalidated);
             return Ok(value.metadata_json);
         }
         return Err(StatusCode::BAD_GATEWAY);
@@ -290,7 +301,7 @@ async fn load_metadata(
         if response.status().is_server_error() && policy.stale_on_error
             && let Some(value) = cached
         {
-            record_cache("metadata", CacheResult::Stale);
+            record_cache("npm", "metadata", CacheResult::Stale);
             return Ok(value.metadata_json);
         }
         return Err(StatusCode::BAD_GATEWAY);
@@ -303,13 +314,13 @@ async fn load_metadata(
     let raw = serde_json::to_string(&json).map_err(|_| StatusCode::BAD_GATEWAY)?;
     sqlx::query("INSERT INTO npm_package_cache(repository_id, package_name, variant, metadata_json, etag, last_modified, expires_at) VALUES (?, ?, ?, ?, ?, ?, strftime('%Y-%m-%dT%H:%M:%fZ','now', ?)) ON CONFLICT(repository_id, package_name, variant) DO UPDATE SET metadata_json=excluded.metadata_json, etag=excluded.etag, last_modified=excluded.last_modified, expires_at=excluded.expires_at, updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')")
         .bind(&repo.id).bind(package).bind(variant.as_str()).bind(&raw).bind(etag).bind(last_modified).bind(&expires).execute(&state.db).await.map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-    record_cache("metadata", CacheResult::Miss);
+    record_cache("npm", "metadata", CacheResult::Miss);
     Ok(raw)
 }
 
 /// Builds the absolute origin npm clients should use for rewritten tarball URLs.
 /// Reverse proxies terminate TLS, so honor X-Forwarded-Proto when present.
-fn request_base(state: &AppState, headers: &HeaderMap) -> String {
+pub(crate) fn request_base(state: &AppState, headers: &HeaderMap) -> String {
     let scheme = headers.get("x-forwarded-proto").and_then(|v| v.to_str().ok())
         .map(|v| v.split(',').next().unwrap_or(v).trim())
         .filter(|v| *v == "http" || *v == "https")
@@ -353,7 +364,7 @@ async fn serve_tarball(
     if let Ok(Some(cached)) = cached
         && let Ok((metadata, file)) = state.storage.open(&cached.digest).await
     {
-        record_cache("tarball", CacheResult::Hit);
+        record_cache("npm", "tarball", CacheResult::Hit);
         return blob_response(file, metadata.size, cached.content_type.as_deref(), method);
     }
 
@@ -398,7 +409,7 @@ async fn serve_tarball(
     if let Err(error) = state.storage.add_reference(&blob.digest, "npm_tarball", &format!("{}:{}:{}", repo.id, package, filename)).await {
         tracing::error!(%error, "failed to add npm tarball blob reference");
     }
-    record_cache("tarball", CacheResult::Miss);
+    record_cache("npm", "tarball", CacheResult::Miss);
     match state.storage.open(&blob.digest).await {
         Ok((metadata, file)) => blob_response(file, metadata.size, content_type.as_deref(), method),
         Err(_) => response(StatusCode::INTERNAL_SERVER_ERROR, "stored tarball could not be opened"),
@@ -423,7 +434,7 @@ fn find_tarball_url(value: &Value, filename: &str) -> Option<String> {
     })
 }
 
-fn blob_response(file: tokio::fs::File, size: i64, content_type: Option<&str>, method: &Method) -> Response<Body> {
+pub(crate) fn blob_response(file: tokio::fs::File, size: i64, content_type: Option<&str>, method: &Method) -> Response<Body> {
     let mut builder = Response::builder().status(StatusCode::OK)
         .header(header::CONTENT_LENGTH, size.to_string())
         .header(header::CACHE_CONTROL, "public, max-age=31536000, immutable");
@@ -432,7 +443,7 @@ fn blob_response(file: tokio::fs::File, size: i64, content_type: Option<&str>, m
     builder.body(body).unwrap_or_else(|_| response(StatusCode::INTERNAL_SERVER_ERROR, "response build failed"))
 }
 
-fn response(status: StatusCode, message: &'static str) -> Response<Body> {
+pub(crate) fn response(status: StatusCode, message: &'static str) -> Response<Body> {
     Response::builder().status(status).header(header::CONTENT_TYPE, "text/plain; charset=utf-8")
         .body(Body::from(message)).unwrap_or_else(|_| Response::new(Body::empty()))
 }

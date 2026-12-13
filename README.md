@@ -16,10 +16,11 @@ Initial Rust service scaffold for the Vectra package and artifact registry.
 - Initial read-only npm Proxy adapter with metadata and tarball caching
 - Upstream resilience: bounded retries with jitter, per-host circuit breaker and concurrency limits
 - Bearer-token authentication with admin and repository-scoped API tokens
-- Route boundaries for PyPI, Go Modules and Cargo (still placeholders)
+- Read-only PyPI proxy (PEP 503 HTML and PEP 691 JSON) with hash-verified file caching
+- Route boundaries for Go Modules and Cargo (still placeholders)
 - Dockerfile and Docker Compose deployment with persistent `/data` volume
 
-**Important:** npm Proxy is an initial read-only implementation, not production-complete. PyPI, Go Modules and Cargo routes still return HTTP 501. Publish/hosted flows, RBAC and OIDC are not implemented. Storage Engine is an internal service; no unauthenticated generic blob HTTP endpoint is exposed.
+**Important:** npm Proxy is an initial read-only implementation, not production-complete. PyPI is a read-only proxy as well. Go Modules and Cargo routes still return HTTP 501. Publish/hosted flows, RBAC and OIDC are not implemented. Storage Engine is an internal service; no unauthenticated generic blob HTTP endpoint is exposed.
 
 ## Project status
 
@@ -138,16 +139,17 @@ clients share one budget; `X-Forwarded-For` is not trusted.
 
 The filesystem backend stores immutable objects under `VECTRA_STORAGE_PATH/sha256/<2>/<2>/<digest>` and incomplete uploads under `.tmp`. Uploads are streamed in 256 KiB chunks, hashed with SHA-256, fsynced, atomically published with a same-filesystem hard link, and verified before catalog registration. SQLite stores blob metadata and logical references, not artifact bytes. See [docs/storage-engine.md](docs/storage-engine.md).
 
-Blobs stay alive while any `blob_references` row, `artifacts` row or `npm_tarball_cache` row owns them. The background collector runs at startup and then every `VECTRA_GC_INTERVAL_SECONDS`; it removes a blob only when it is unreferenced and older than `VECTRA_GC_GRACE_SECONDS`. The grace window protects a freshly written object whose owner row has not landed yet.
+Blobs stay alive while any `blob_references`, `artifacts`, `npm_tarball_cache` or `pypi_file_cache` row owns them. The background collector runs at startup and then every `VECTRA_GC_INTERVAL_SECONDS`; it removes a blob only when it is unreferenced and older than `VECTRA_GC_GRACE_SECONDS`. The grace window protects a freshly written object whose owner row has not landed yet.
 
-Garbage collection is crash-safe: the blob row is deleted first, then the file, so a crash never leaves a catalogued object that cannot be downloaded. Files that lost their row, leftover `.tmp` uploads and `npm_tarball` references whose cache row vanished are reconciled on the next pass. Admins can trigger a pass synchronously with `POST /api/v1/maintenance/gc`, which returns the counters (pruned references, deleted blobs and objects, swept orphans, removed temporary files, failures).
+Garbage collection is crash-safe: the blob row is deleted first, then the file, so a crash never leaves a catalogued object that cannot be downloaded. Files that lost their row, leftover `.tmp` uploads and `npm_tarball` / `pypi_file` references whose cache row vanished are reconciled on the next pass. Admins can trigger a pass synchronously with `POST /api/v1/maintenance/gc`, which returns the counters (pruned references, deleted blobs and objects, swept orphans, removed temporary files, failures).
 
 Storage integrity is checked with `POST /api/v1/maintenance/audit`, which hashes every catalogued object and returns missing, corrupt, orphaned and temporary files. `POST /api/v1/maintenance/repair` runs the same scan and repairs what is safe: a wrong `storage_key` is repointed when the expected object verifies, and an unreferenced broken blob loses its catalog row and file. Referenced broken blobs are listed in `unrepaired` and left untouched, because deleting them would break caches that still point at them. Orphan files and `.tmp` leftovers are removed only after `VECTRA_GC_GRACE_SECONDS`. Both endpoints are admin-only.
 
 The last audit/repair publishes `vectra_storage_audit_objects{state=...}` (verified, missing, corrupt, orphan, temporary), `vectra_storage_audit_last_run_timestamp_seconds` and the repair counter `vectra_storage_repair_actions_total{action=...}` on `/metrics`.
 
-npm traffic is exported too. `vectra_npm_cache_requests_total{kind,result}`
-counts how metadata and tarball lookups were answered: `hit` (fresh cache),
+Proxy traffic is exported too. `vectra_proxy_cache_requests_total{format,kind,result}`
+counts how index and file lookups (`npm` metadata and tarballs, `pypi` index
+and files) were answered: `hit` (fresh cache),
 `miss` (fetched and stored), `revalidated` (upstream `304`) or `stale` (expired
 entry served after an upstream failure); lookups that end in an error are not
 counted. `vectra_upstream_request_duration_seconds{upstream,outcome}` is a
@@ -196,8 +198,8 @@ The named `vectra_data` volume persists both the SQLite database and artifact st
 ## Layout
 
 ```text
-src/{main,config,state,api,auth,data_plane,net,upstream,storage,maintenance,cache,observability,ui}.rs
-migrations/{0001_initial,0002_blob_references,0003_npm_proxy_cache,0004_npm_metadata_variants,0005_auth_tokens}.sql
+src/{main,config,state,api,auth,data_plane,pypi,net,upstream,storage,maintenance,cache,observability,ui}.rs
+migrations/{0001_initial,0002_blob_references,0003_npm_proxy_cache,0004_npm_metadata_variants,0005_auth_tokens,0006_pypi_proxy_cache}.sql
 deployments/compose/docker-compose.yml
 docs/{status,architecture,storage-engine,vectra-technical-specification}.md
 tests/npm_cli.rs
@@ -206,7 +208,7 @@ tests/npm_cli.rs
 ```
 
 ## Next implementation steps
-1. Implement Cargo sparse registry and Go GOPROXY, then PyPI adapter.
+1. Cargo sparse registry, then Go GOPROXY.
 
 ## Tests
 
@@ -246,6 +248,38 @@ The repository `config.cache` object tunes the metadata cache:
 Stale metadata is served after a transport failure or a 5xx response only when `stale_on_error` is enabled. Values are clamped when read from storage and rejected by the repository API when out of range. Tarball responses stay immutable (`max-age=31536000`) because their blob digest cannot change; there is no size-based eviction yet.
 
 This is still not production-complete: size-based eviction is not implemented, the SSRF policy is IP-based without a per-upstream allowlist, resilience state is per process, and upstream tarball host policy is intentionally restrictive. Run `cargo check` and `cargo test` in an environment with stable Rust before deployment.
+
+## PyPI Proxy (read-only adapter)
+
+`/pypi/simple/<project>/` serves the simple index for exactly one PyPI proxy
+repository, and `/pypi/files/<project>/<filename>` serves distribution files:
+
+```bash
+pip install --index-url http://127.0.0.1:8080/pypi/simple/ requests
+uv pip install --index-url http://127.0.0.1:8080/pypi/simple/ requests
+```
+
+Without configuration the upstream is `https://pypi.org/simple/` with files
+from `files.pythonhosted.org`. For another index set
+`{"upstream":{"url":"https://mirror.example/simple/","file_hosts":["files.mirror.example"]}}`;
+files are accepted from the index host and port or a listed host on port 443,
+over HTTPS and without credentials. The same address policy, resilience layer
+and `config.cache` settings as npm apply.
+
+- The upstream must speak PEP 691 JSON (`application/vnd.pypi.simple.v1+json`);
+  the document is cached as is and revalidated with `ETag` / `Last-Modified`.
+- Clients get PEP 691 JSON when their `Accept` lists it (pip and uv do) and a
+  PEP 503 HTML page otherwise, with `#sha256=` fragments,
+  `data-requires-python` and `data-yanked`. Responses carry `Vary: Accept` and
+  an `ETag`.
+- Names are normalized per PEP 503; any other spelling, or a missing trailing
+  slash, gets `301` to the canonical URL.
+- File URLs point at Vectra. A file is cached only when its SHA-256 matches
+  the hash on the project page; a mismatch returns `502` and the bytes are
+  left for garbage collection.
+- PEP 658 metadata keys are removed, so installers read metadata from the
+  distribution itself. There is no root `/pypi/simple/` listing, no upload and
+  no hosted repository yet.
 
 ## License
 

@@ -593,6 +593,19 @@ fn validate_config(config: &Value, allow_private_upstreams: bool) -> Result<(), 
             Some(_) => return Err("upstream.url must be a string".to_owned()),
             None => return Err("upstream.url is required".to_owned()),
         }
+        if let Some(hosts) = upstream.get("file_hosts") {
+            let Value::Array(hosts) = hosts else {
+                return Err("upstream.file_hosts must be an array of host names".to_owned());
+            };
+            for host in hosts {
+                let Some(host) = host.as_str().filter(|host| {
+                    !host.is_empty() && host.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-'))
+                }) else {
+                    return Err("upstream.file_hosts entries must be bare host names".to_owned());
+                };
+                crate::net::ensure_allowed_host(host, allow_private_upstreams)?;
+            }
+        }
     }
     if let Some(value) = object.get("upstream_url") {
         let Value::String(url) = value else {

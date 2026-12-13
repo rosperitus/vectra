@@ -43,7 +43,7 @@ pub struct StorageAuditReport {
 }
 
 /// Result of a garbage-collection pass. Blobs are only removed when no
-/// `blob_references`, `artifacts` or `npm_tarball_cache` row owns them and they
+/// `blob_references`, `artifacts`, `npm_tarball_cache` or `pypi_file_cache` row owns them and they
 /// are older than the grace period.
 #[derive(Debug, Default, serde::Serialize)]
 pub struct StorageGcReport {
@@ -258,17 +258,20 @@ impl FilesystemBlobStorage {
         let modifier = format!("-{} seconds", grace.as_secs());
         let mut report = StorageGcReport::default();
 
-        // Drop references whose npm tarball cache row disappeared (for example
+        // Drop references whose proxy cache row disappeared (for example
         // because the repository was deleted). Other owner types are opaque and
         // left untouched.
         let pruned = sqlx::query(
-            "DELETE FROM blob_references WHERE owner_type = 'npm_tarball' AND owner_id NOT IN (SELECT repository_id || ':' || package_name || ':' || filename FROM npm_tarball_cache)",
+            "DELETE FROM blob_references WHERE \
+             (owner_type = 'npm_tarball' AND owner_id NOT IN (SELECT repository_id || ':' || package_name || ':' || filename FROM npm_tarball_cache)) \
+             OR (owner_type = 'pypi_file' AND owner_id NOT IN (SELECT repository_id || ':' || project || ':' || filename FROM pypi_file_cache))",
         ).execute(&self.db).await?;
         report.pruned_references = pruned.rows_affected();
 
         let unreferenced = "NOT EXISTS (SELECT 1 FROM blob_references r WHERE r.digest = b.digest) \
             AND NOT EXISTS (SELECT 1 FROM artifacts a WHERE a.digest = b.digest) \
-            AND NOT EXISTS (SELECT 1 FROM npm_tarball_cache t WHERE t.digest = b.digest)";
+            AND NOT EXISTS (SELECT 1 FROM npm_tarball_cache t WHERE t.digest = b.digest) \
+            AND NOT EXISTS (SELECT 1 FROM pypi_file_cache p WHERE p.digest = b.digest)";
 
         let young_sql = format!(
             "SELECT count(*) FROM blobs b WHERE b.created_at > strftime('%Y-%m-%dT%H:%M:%fZ','now', ?) AND {unreferenced}"
@@ -289,7 +292,8 @@ impl FilesystemBlobStorage {
         let delete_sql = "DELETE FROM blobs WHERE digest = ? AND created_at <= strftime('%Y-%m-%dT%H:%M:%fZ','now', ?) \
              AND NOT EXISTS (SELECT 1 FROM blob_references r WHERE r.digest = blobs.digest) \
              AND NOT EXISTS (SELECT 1 FROM artifacts a WHERE a.digest = blobs.digest) \
-             AND NOT EXISTS (SELECT 1 FROM npm_tarball_cache t WHERE t.digest = blobs.digest)";
+             AND NOT EXISTS (SELECT 1 FROM npm_tarball_cache t WHERE t.digest = blobs.digest) \
+             AND NOT EXISTS (SELECT 1 FROM pypi_file_cache p WHERE p.digest = blobs.digest)";
         for (digest, storage_key) in candidates {
             match sqlx::query(delete_sql)
                 .bind(&digest)
@@ -612,14 +616,17 @@ impl FilesystemBlobStorage {
 const UNREFERENCED_BLOB_DELETE: &str = "DELETE FROM blobs WHERE digest = ? \
     AND NOT EXISTS (SELECT 1 FROM blob_references r WHERE r.digest = blobs.digest) \
     AND NOT EXISTS (SELECT 1 FROM artifacts a WHERE a.digest = blobs.digest) \
-    AND NOT EXISTS (SELECT 1 FROM npm_tarball_cache t WHERE t.digest = blobs.digest)";
+    AND NOT EXISTS (SELECT 1 FROM npm_tarball_cache t WHERE t.digest = blobs.digest) \
+    AND NOT EXISTS (SELECT 1 FROM pypi_file_cache p WHERE p.digest = blobs.digest)";
 
 async fn blob_referenced(db: &SqlitePool, digest: &str) -> Result<bool, sqlx::Error> {
     let referenced: i64 = sqlx::query_scalar(
         "SELECT EXISTS (SELECT 1 FROM blob_references WHERE digest = ?) \
             OR EXISTS (SELECT 1 FROM artifacts WHERE digest = ?) \
-            OR EXISTS (SELECT 1 FROM npm_tarball_cache WHERE digest = ?)",
+            OR EXISTS (SELECT 1 FROM npm_tarball_cache WHERE digest = ?) \
+            OR EXISTS (SELECT 1 FROM pypi_file_cache WHERE digest = ?)",
     )
+    .bind(digest)
     .bind(digest)
     .bind(digest)
     .bind(digest)
@@ -697,11 +704,7 @@ mod tests {
         let db_path = dir.path().join("test.db");
         let options = SqliteConnectOptions::new().filename(db_path).create_if_missing(true).foreign_keys(true);
         let db = SqlitePoolOptions::new().max_connections(1).connect_with(options).await.unwrap();
-        sqlx::query("CREATE TABLE blobs (digest TEXT PRIMARY KEY, size INTEGER NOT NULL, storage_key TEXT NOT NULL, content_type TEXT, created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')))").execute(&db).await.unwrap();
-        sqlx::query("CREATE TABLE blob_references (digest TEXT NOT NULL REFERENCES blobs(digest) ON DELETE CASCADE, owner_type TEXT NOT NULL, owner_id TEXT NOT NULL, created_at TEXT NOT NULL DEFAULT 'now', PRIMARY KEY(digest, owner_type, owner_id))").execute(&db).await.unwrap();
-        sqlx::query("CREATE TABLE repositories (id TEXT PRIMARY KEY, name TEXT NOT NULL UNIQUE, format TEXT NOT NULL, kind TEXT NOT NULL, config TEXT NOT NULL DEFAULT '{}', created_at TEXT NOT NULL DEFAULT 'now')").execute(&db).await.unwrap();
-        sqlx::query("CREATE TABLE artifacts (id TEXT PRIMARY KEY, repository_id TEXT NOT NULL REFERENCES repositories(id) ON DELETE CASCADE, package_name TEXT NOT NULL, version TEXT, filename TEXT NOT NULL, digest TEXT NOT NULL REFERENCES blobs(digest), created_at TEXT NOT NULL DEFAULT 'now')").execute(&db).await.unwrap();
-        sqlx::query("CREATE TABLE npm_tarball_cache (repository_id TEXT NOT NULL REFERENCES repositories(id) ON DELETE CASCADE, package_name TEXT NOT NULL, filename TEXT NOT NULL, digest TEXT NOT NULL REFERENCES blobs(digest), upstream_url TEXT NOT NULL, content_type TEXT, PRIMARY KEY (repository_id, package_name, filename))").execute(&db).await.unwrap();
+        sqlx::migrate!().run(&db).await.unwrap();
         let storage = FilesystemBlobStorage::new(dir.path().join("objects"), db).await.unwrap();
         (dir, storage)
     }
@@ -841,6 +844,27 @@ mod tests {
         let references: i64 = sqlx::query_scalar("SELECT count(*) FROM blob_references")
             .fetch_one(&storage.db).await.unwrap();
         assert_eq!(references, 0);
+    }
+
+    #[tokio::test]
+    async fn gc_keeps_cached_pypi_files_until_their_cache_row_goes() {
+        let (_dir, storage) = test_storage().await;
+        add_repository(&storage, "repo", "repo").await;
+        let file = storage.put(&b"wheel bytes"[..], None).await.unwrap();
+        sqlx::query("INSERT INTO pypi_file_cache (repository_id, project, filename, digest, upstream_url) VALUES ('repo', 'demo', 'demo.whl', ?, 'https://files.pythonhosted.org/demo.whl')")
+            .bind(&file.digest).execute(&storage.db).await.unwrap();
+        storage.add_reference(&file.digest, "pypi_file", "repo:demo:demo.whl").await.unwrap();
+
+        let report = storage.collect_garbage(Duration::ZERO).await.unwrap();
+        assert_eq!((report.pruned_references, report.deleted_blobs), (0, 0), "report: {report:?}");
+        assert!(storage.exists(&file.digest).await.unwrap());
+
+        // Deleting the repository cascades to the cache row; the reference is
+        // then stale and the blob becomes collectable.
+        sqlx::query("DELETE FROM repositories WHERE id = 'repo'").execute(&storage.db).await.unwrap();
+        let report = storage.collect_garbage(Duration::ZERO).await.unwrap();
+        assert_eq!((report.pruned_references, report.deleted_blobs), (1, 1), "report: {report:?}");
+        assert!(!storage.exists(&file.digest).await.unwrap());
     }
 
     #[tokio::test]
