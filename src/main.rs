@@ -1,6 +1,7 @@
 mod api;
 mod auth;
 mod cache;
+mod cargo;
 mod config;
 mod data_plane;
 mod maintenance;

@@ -43,7 +43,7 @@ pub struct StorageAuditReport {
 }
 
 /// Result of a garbage-collection pass. Blobs are only removed when no
-/// `blob_references`, `artifacts`, `npm_tarball_cache` or `pypi_file_cache` row owns them and they
+/// row in [`OWNER_TABLES`] owns them and they
 /// are older than the grace period.
 #[derive(Debug, Default, serde::Serialize)]
 pub struct StorageGcReport {
@@ -261,17 +261,19 @@ impl FilesystemBlobStorage {
         // Drop references whose proxy cache row disappeared (for example
         // because the repository was deleted). Other owner types are opaque and
         // left untouched.
-        let pruned = sqlx::query(
-            "DELETE FROM blob_references WHERE \
-             (owner_type = 'npm_tarball' AND owner_id NOT IN (SELECT repository_id || ':' || package_name || ':' || filename FROM npm_tarball_cache)) \
-             OR (owner_type = 'pypi_file' AND owner_id NOT IN (SELECT repository_id || ':' || project || ':' || filename FROM pypi_file_cache))",
-        ).execute(&self.db).await?;
+        let stale = CACHE_REFERENCES
+            .iter()
+            .map(|(owner_type, table, owner_id)| {
+                format!("(owner_type = '{owner_type}' AND owner_id NOT IN (SELECT {owner_id} FROM {table}))")
+            })
+            .collect::<Vec<_>>()
+            .join(" OR ");
+        let pruned = sqlx::query(&format!("DELETE FROM blob_references WHERE {stale}"))
+            .execute(&self.db)
+            .await?;
         report.pruned_references = pruned.rows_affected();
 
-        let unreferenced = "NOT EXISTS (SELECT 1 FROM blob_references r WHERE r.digest = b.digest) \
-            AND NOT EXISTS (SELECT 1 FROM artifacts a WHERE a.digest = b.digest) \
-            AND NOT EXISTS (SELECT 1 FROM npm_tarball_cache t WHERE t.digest = b.digest) \
-            AND NOT EXISTS (SELECT 1 FROM pypi_file_cache p WHERE p.digest = b.digest)";
+        let unreferenced = unowned("b");
 
         let young_sql = format!(
             "SELECT count(*) FROM blobs b WHERE b.created_at > strftime('%Y-%m-%dT%H:%M:%fZ','now', ?) AND {unreferenced}"
@@ -289,13 +291,12 @@ impl FilesystemBlobStorage {
             .fetch_all(&self.db)
             .await?;
 
-        let delete_sql = "DELETE FROM blobs WHERE digest = ? AND created_at <= strftime('%Y-%m-%dT%H:%M:%fZ','now', ?) \
-             AND NOT EXISTS (SELECT 1 FROM blob_references r WHERE r.digest = blobs.digest) \
-             AND NOT EXISTS (SELECT 1 FROM artifacts a WHERE a.digest = blobs.digest) \
-             AND NOT EXISTS (SELECT 1 FROM npm_tarball_cache t WHERE t.digest = blobs.digest) \
-             AND NOT EXISTS (SELECT 1 FROM pypi_file_cache p WHERE p.digest = blobs.digest)";
+        let delete_sql = format!(
+            "DELETE FROM blobs WHERE digest = ? AND created_at <= strftime('%Y-%m-%dT%H:%M:%fZ','now', ?) AND {}",
+            unowned("blobs")
+        );
         for (digest, storage_key) in candidates {
-            match sqlx::query(delete_sql)
+            match sqlx::query(&delete_sql)
                 .bind(&digest)
                 .bind(&modifier)
                 .execute(&self.db)
@@ -580,7 +581,7 @@ impl FilesystemBlobStorage {
         }
 
         // Ownership is re-checked inside DELETE, so a concurrent reference wins.
-        match sqlx::query(UNREFERENCED_BLOB_DELETE)
+        match sqlx::query(&format!("DELETE FROM blobs WHERE digest = ? AND {}", unowned("blobs")))
             .bind(&row.digest)
             .execute(&self.db)
             .await
@@ -613,26 +614,44 @@ impl FilesystemBlobStorage {
     }
 }
 
-const UNREFERENCED_BLOB_DELETE: &str = "DELETE FROM blobs WHERE digest = ? \
-    AND NOT EXISTS (SELECT 1 FROM blob_references r WHERE r.digest = blobs.digest) \
-    AND NOT EXISTS (SELECT 1 FROM artifacts a WHERE a.digest = blobs.digest) \
-    AND NOT EXISTS (SELECT 1 FROM npm_tarball_cache t WHERE t.digest = blobs.digest) \
-    AND NOT EXISTS (SELECT 1 FROM pypi_file_cache p WHERE p.digest = blobs.digest)";
+/// Tables whose rows own a blob through their `digest` column. Every deletion
+/// re-checks all of them inside the `DELETE`, so a concurrent owner wins.
+const OWNER_TABLES: [&str; 5] = [
+    "blob_references",
+    "artifacts",
+    "npm_tarball_cache",
+    "pypi_file_cache",
+    "cargo_crate_cache",
+];
+
+/// Proxy caches that also register a `blob_references` row:
+/// `(owner_type, cache table, owner_id expression over that table)`. Such a
+/// reference is stale once its cache row is gone, for example after the
+/// repository was deleted. Other owner types are opaque and never pruned.
+const CACHE_REFERENCES: [(&str, &str, &str); 3] = [
+    ("npm_tarball", "npm_tarball_cache", "repository_id || ':' || package_name || ':' || filename"),
+    ("pypi_file", "pypi_file_cache", "repository_id || ':' || project || ':' || filename"),
+    ("cargo_crate", "cargo_crate_cache", "repository_id || ':' || name || ':' || version"),
+];
+
+/// SQL condition: no owner row points at `{blob}.digest`.
+fn unowned(blob: &str) -> String {
+    OWNER_TABLES
+        .iter()
+        .map(|table| format!("NOT EXISTS (SELECT 1 FROM {table} o WHERE o.digest = {blob}.digest)"))
+        .collect::<Vec<_>>()
+        .join(" AND ")
+}
 
 async fn blob_referenced(db: &SqlitePool, digest: &str) -> Result<bool, sqlx::Error> {
-    let referenced: i64 = sqlx::query_scalar(
-        "SELECT EXISTS (SELECT 1 FROM blob_references WHERE digest = ?) \
-            OR EXISTS (SELECT 1 FROM artifacts WHERE digest = ?) \
-            OR EXISTS (SELECT 1 FROM npm_tarball_cache WHERE digest = ?) \
-            OR EXISTS (SELECT 1 FROM pypi_file_cache WHERE digest = ?)",
-    )
-    .bind(digest)
-    .bind(digest)
-    .bind(digest)
+    let unowned: i64 = sqlx::query_scalar(&format!(
+        "SELECT EXISTS (SELECT 1 FROM blobs WHERE digest = ? AND {})",
+        unowned("blobs")
+    ))
     .bind(digest)
     .fetch_one(db)
     .await?;
-    Ok(referenced != 0)
+    Ok(unowned == 0)
 }
 
 /// Rejects absolute paths and `..` so a corrupted catalog row can never make
@@ -847,24 +866,29 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn gc_keeps_cached_pypi_files_until_their_cache_row_goes() {
+    async fn gc_keeps_proxy_cache_files_until_their_cache_row_goes() {
         let (_dir, storage) = test_storage().await;
         add_repository(&storage, "repo", "repo").await;
-        let file = storage.put(&b"wheel bytes"[..], None).await.unwrap();
+        let wheel = storage.put(&b"wheel bytes"[..], None).await.unwrap();
         sqlx::query("INSERT INTO pypi_file_cache (repository_id, project, filename, digest, upstream_url) VALUES ('repo', 'demo', 'demo.whl', ?, 'https://files.pythonhosted.org/demo.whl')")
-            .bind(&file.digest).execute(&storage.db).await.unwrap();
-        storage.add_reference(&file.digest, "pypi_file", "repo:demo:demo.whl").await.unwrap();
+            .bind(&wheel.digest).execute(&storage.db).await.unwrap();
+        storage.add_reference(&wheel.digest, "pypi_file", "repo:demo:demo.whl").await.unwrap();
+        let krate = storage.put(&b"crate bytes"[..], None).await.unwrap();
+        sqlx::query("INSERT INTO cargo_crate_cache (repository_id, name, version, digest, upstream_url) VALUES ('repo', 'demo', '1.0.0', ?, 'https://static.crates.io/crates/demo/1.0.0/download')")
+            .bind(&krate.digest).execute(&storage.db).await.unwrap();
+        storage.add_reference(&krate.digest, "cargo_crate", "repo:demo:1.0.0").await.unwrap();
 
         let report = storage.collect_garbage(Duration::ZERO).await.unwrap();
         assert_eq!((report.pruned_references, report.deleted_blobs), (0, 0), "report: {report:?}");
-        assert!(storage.exists(&file.digest).await.unwrap());
 
-        // Deleting the repository cascades to the cache row; the reference is
-        // then stale and the blob becomes collectable.
+        // Deleting the repository cascades to the cache rows; the references
+        // are then stale and the blobs become collectable.
         sqlx::query("DELETE FROM repositories WHERE id = 'repo'").execute(&storage.db).await.unwrap();
         let report = storage.collect_garbage(Duration::ZERO).await.unwrap();
-        assert_eq!((report.pruned_references, report.deleted_blobs), (1, 1), "report: {report:?}");
-        assert!(!storage.exists(&file.digest).await.unwrap());
+        assert_eq!((report.pruned_references, report.deleted_blobs), (2, 2), "report: {report:?}");
+        for blob in [&wheel, &krate] {
+            assert!(!storage.exists(&blob.digest).await.unwrap());
+        }
     }
 
     #[tokio::test]

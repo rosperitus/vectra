@@ -21,7 +21,10 @@ use tokio_util::io::StreamReader;
 
 use crate::{
     cache::{CacheConfig, CachePolicy},
-    data_plane::{blob_response, document_response, find_single_proxy, request_base, response, ProxyRepository},
+    data_plane::{
+        blob_response, document_response, find_single_proxy, load_index, request_base, response, IndexCache,
+        ProxyRepository,
+    },
     net::ensure_allowed_host,
     observability::{record_cache, CacheResult},
     state::AppState,
@@ -57,14 +60,6 @@ struct Settings {
     /// Extra hosts files may be downloaded from, besides the index host.
     file_hosts: Vec<String>,
     cache: CachePolicy,
-}
-
-#[derive(FromRow)]
-struct CachedProject {
-    document_json: String,
-    etag: Option<String>,
-    last_modified: Option<String>,
-    fresh: i64,
 }
 
 #[derive(FromRow)]
@@ -249,104 +244,27 @@ async fn serve_file(
     }
 }
 
-/// Returns the upstream PEP 691 document for `project`, from cache when fresh,
-/// revalidated with the stored validators otherwise.
+/// Returns the upstream PEP 691 document for `project` through the shared
+/// index cache.
 async fn load_project(
     state: &AppState, repo: &ProxyRepository, settings: &Settings, project: &str,
 ) -> Result<String, StatusCode> {
-    let lock = state.cache_lock(&format!("pypi:project:{}:{project}", repo.id));
-    let _guard = lock.lock().await;
-    let policy = settings.cache;
-    let cached = sqlx::query_as::<_, CachedProject>(
-        "SELECT document_json, etag, last_modified, \
-         CASE WHEN expires_at > strftime('%Y-%m-%dT%H:%M:%fZ','now') THEN 1 ELSE 0 END AS fresh \
-         FROM pypi_project_cache WHERE repository_id = ? AND project = ?",
-    )
-    .bind(&repo.id).bind(project)
-    .fetch_optional(&state.db).await
-    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-    if let Some(cached) = cached.as_ref().filter(|cached| cached.fresh == 1) {
-        record_cache("pypi", "index", CacheResult::Hit);
-        return Ok(cached.document_json.clone());
-    }
-
     let url = settings.index.join(&format!("{project}/")).map_err(|_| StatusCode::BAD_REQUEST)?;
-    let etag = cached.as_ref().and_then(|cached| cached.etag.clone());
-    let last_modified = cached.as_ref().and_then(|cached| cached.last_modified.clone());
-    let build = || {
-        let mut request = state.http.get(url.clone()).header(header::ACCEPT, JSON_TYPE);
-        if let Some(etag) = &etag {
-            request = request.header(header::IF_NONE_MATCH, etag);
-        }
-        if let Some(last_modified) = &last_modified {
-            request = request.header(header::IF_MODIFIED_SINCE, last_modified);
-        }
-        request
+    let cache = IndexCache {
+        format: "pypi",
+        table: "pypi_project_cache",
+        key_column: "project",
+        repository_id: &repo.id,
+        key: project,
+        url,
+        accept: Some(JSON_TYPE),
+        policy: settings.cache,
     };
-    let stale = |cached: Option<CachedProject>, status: StatusCode| match cached {
-        Some(cached) if policy.stale_on_error => {
-            record_cache("pypi", "index", CacheResult::Stale);
-            Ok(cached.document_json)
-        }
-        _ => Err(status),
-    };
-    let upstream = match state.upstream.execute(&url, build).await {
-        Ok(upstream) => upstream,
-        Err(error) => {
-            tracing::warn!(%error, project, "PyPI index upstream request failed");
-            let status = match error {
-                UpstreamError::CircuitOpen => StatusCode::SERVICE_UNAVAILABLE,
-                _ => StatusCode::BAD_GATEWAY,
-            };
-            return stale(cached, status);
-        }
-    };
-    let expires = policy.expires_modifier();
-    match upstream.status() {
-        StatusCode::NOT_MODIFIED => {
-            let Some(cached) = cached else { return Err(StatusCode::BAD_GATEWAY) };
-            sqlx::query(
-                "UPDATE pypi_project_cache SET expires_at = strftime('%Y-%m-%dT%H:%M:%fZ','now', ?), \
-                 updated_at = strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE repository_id = ? AND project = ?",
-            )
-            .bind(&expires).bind(&repo.id).bind(project)
-            .execute(&state.db).await
-            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-            record_cache("pypi", "index", CacheResult::Revalidated);
-            return Ok(cached.document_json);
-        }
-        StatusCode::NOT_FOUND => return Err(StatusCode::NOT_FOUND),
-        status if status.is_server_error() => return stale(cached, StatusCode::BAD_GATEWAY),
-        status if !status.is_success() => return Err(StatusCode::BAD_GATEWAY),
-        _ => {}
-    }
-    let header_value = |name| upstream.headers().get(name).and_then(|v| v.to_str().ok()).map(str::to_owned);
-    let etag = header_value(header::ETAG);
-    let last_modified = header_value(header::LAST_MODIFIED);
-    let body = upstream.bytes().await.map_err(|_| StatusCode::BAD_GATEWAY)?;
-    if body.len() > policy.metadata_max_bytes() {
-        return Err(StatusCode::PAYLOAD_TOO_LARGE);
-    }
-    let document: Value = serde_json::from_slice(&body)
-        .ok()
-        .filter(|document: &Value| document.get("files").is_some_and(Value::is_array))
-        .ok_or_else(|| {
-            tracing::warn!(project, "PyPI upstream did not return a PEP 691 JSON project page");
-            StatusCode::BAD_GATEWAY
-        })?;
-    let raw = serde_json::to_string(&document).map_err(|_| StatusCode::BAD_GATEWAY)?;
-    sqlx::query(
-        "INSERT INTO pypi_project_cache (repository_id, project, document_json, etag, last_modified, expires_at) \
-         VALUES (?, ?, ?, ?, ?, strftime('%Y-%m-%dT%H:%M:%fZ','now', ?)) \
-         ON CONFLICT(repository_id, project) DO UPDATE SET document_json = excluded.document_json, \
-         etag = excluded.etag, last_modified = excluded.last_modified, expires_at = excluded.expires_at, \
-         updated_at = strftime('%Y-%m-%dT%H:%M:%fZ','now')",
-    )
-    .bind(&repo.id).bind(project).bind(&raw).bind(etag).bind(last_modified).bind(&expires)
-    .execute(&state.db).await
-    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-    record_cache("pypi", "index", CacheResult::Miss);
-    Ok(raw)
+    load_index(state, &cache, |body| {
+        let document: Value = serde_json::from_slice(body).ok()?;
+        document.get("files").is_some_and(Value::is_array).then(|| serde_json::to_string(&document).ok())?
+    })
+    .await
 }
 
 fn parse_settings(config: &str, allow_private_upstreams: bool) -> Result<Settings, String> {

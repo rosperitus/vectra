@@ -17,10 +17,11 @@ Initial Rust service scaffold for the Vectra package and artifact registry.
 - Upstream resilience: bounded retries with jitter, per-host circuit breaker and concurrency limits
 - Bearer-token authentication with admin and repository-scoped API tokens
 - Read-only PyPI proxy (PEP 503 HTML and PEP 691 JSON) with hash-verified file caching
-- Route boundaries for Go Modules and Cargo (still placeholders)
+- Read-only Cargo sparse registry proxy with checksum-verified crate caching
+- Route boundary for Go Modules (still a placeholder)
 - Dockerfile and Docker Compose deployment with persistent `/data` volume
 
-**Important:** npm Proxy is an initial read-only implementation, not production-complete. PyPI is a read-only proxy as well. Go Modules and Cargo routes still return HTTP 501. Publish/hosted flows, RBAC and OIDC are not implemented. Storage Engine is an internal service; no unauthenticated generic blob HTTP endpoint is exposed.
+**Important:** npm Proxy is an initial read-only implementation, not production-complete. PyPI and Cargo are read-only proxies as well. Go Modules routes still return HTTP 501. Publish/hosted flows, RBAC and OIDC are not implemented. Storage Engine is an internal service; no unauthenticated generic blob HTTP endpoint is exposed.
 
 ## Project status
 
@@ -139,17 +140,17 @@ clients share one budget; `X-Forwarded-For` is not trusted.
 
 The filesystem backend stores immutable objects under `VECTRA_STORAGE_PATH/sha256/<2>/<2>/<digest>` and incomplete uploads under `.tmp`. Uploads are streamed in 256 KiB chunks, hashed with SHA-256, fsynced, atomically published with a same-filesystem hard link, and verified before catalog registration. SQLite stores blob metadata and logical references, not artifact bytes. See [docs/storage-engine.md](docs/storage-engine.md).
 
-Blobs stay alive while any `blob_references`, `artifacts`, `npm_tarball_cache` or `pypi_file_cache` row owns them. The background collector runs at startup and then every `VECTRA_GC_INTERVAL_SECONDS`; it removes a blob only when it is unreferenced and older than `VECTRA_GC_GRACE_SECONDS`. The grace window protects a freshly written object whose owner row has not landed yet.
+Blobs stay alive while any `blob_references`, `artifacts`, `npm_tarball_cache`, `pypi_file_cache` or `cargo_crate_cache` row owns them. The background collector runs at startup and then every `VECTRA_GC_INTERVAL_SECONDS`; it removes a blob only when it is unreferenced and older than `VECTRA_GC_GRACE_SECONDS`. The grace window protects a freshly written object whose owner row has not landed yet.
 
-Garbage collection is crash-safe: the blob row is deleted first, then the file, so a crash never leaves a catalogued object that cannot be downloaded. Files that lost their row, leftover `.tmp` uploads and `npm_tarball` / `pypi_file` references whose cache row vanished are reconciled on the next pass. Admins can trigger a pass synchronously with `POST /api/v1/maintenance/gc`, which returns the counters (pruned references, deleted blobs and objects, swept orphans, removed temporary files, failures).
+Garbage collection is crash-safe: the blob row is deleted first, then the file, so a crash never leaves a catalogued object that cannot be downloaded. Files that lost their row, leftover `.tmp` uploads and `npm_tarball`, `pypi_file` and `cargo_crate` references whose cache row vanished are reconciled on the next pass. Admins can trigger a pass synchronously with `POST /api/v1/maintenance/gc`, which returns the counters (pruned references, deleted blobs and objects, swept orphans, removed temporary files, failures).
 
 Storage integrity is checked with `POST /api/v1/maintenance/audit`, which hashes every catalogued object and returns missing, corrupt, orphaned and temporary files. `POST /api/v1/maintenance/repair` runs the same scan and repairs what is safe: a wrong `storage_key` is repointed when the expected object verifies, and an unreferenced broken blob loses its catalog row and file. Referenced broken blobs are listed in `unrepaired` and left untouched, because deleting them would break caches that still point at them. Orphan files and `.tmp` leftovers are removed only after `VECTRA_GC_GRACE_SECONDS`. Both endpoints are admin-only.
 
 The last audit/repair publishes `vectra_storage_audit_objects{state=...}` (verified, missing, corrupt, orphan, temporary), `vectra_storage_audit_last_run_timestamp_seconds` and the repair counter `vectra_storage_repair_actions_total{action=...}` on `/metrics`.
 
 Proxy traffic is exported too. `vectra_proxy_cache_requests_total{format,kind,result}`
-counts how index and file lookups (`npm` metadata and tarballs, `pypi` index
-and files) were answered: `hit` (fresh cache),
+counts how index and file lookups (`npm` metadata and tarballs, `pypi` and
+`cargo` index and files) were answered: `hit` (fresh cache),
 `miss` (fetched and stored), `revalidated` (upstream `304`) or `stale` (expired
 entry served after an upstream failure); lookups that end in an error are not
 counted. `vectra_upstream_request_duration_seconds{upstream,outcome}` is a
@@ -198,8 +199,8 @@ The named `vectra_data` volume persists both the SQLite database and artifact st
 ## Layout
 
 ```text
-src/{main,config,state,api,auth,data_plane,pypi,net,upstream,storage,maintenance,cache,observability,ui}.rs
-migrations/{0001_initial,0002_blob_references,0003_npm_proxy_cache,0004_npm_metadata_variants,0005_auth_tokens,0006_pypi_proxy_cache}.sql
+src/{main,config,state,api,auth,data_plane,pypi,cargo,net,upstream,storage,maintenance,cache,observability,ui}.rs
+migrations/{0001_initial,0002_blob_references,0003_npm_proxy_cache,0004_npm_metadata_variants,0005_auth_tokens,0006_pypi_proxy_cache,0007_cargo_proxy_cache}.sql
 deployments/compose/docker-compose.yml
 docs/{status,architecture,storage-engine,vectra-technical-specification}.md
 tests/npm_cli.rs
@@ -208,7 +209,8 @@ tests/npm_cli.rs
 ```
 
 ## Next implementation steps
-1. Cargo sparse registry, then Go GOPROXY.
+1. Go GOPROXY proxy.
+2. Publishing and hosted repositories for npm, PyPI and Cargo.
 
 ## Tests
 
@@ -280,6 +282,45 @@ and `config.cache` settings as npm apply.
 - PEP 658 metadata keys are removed, so installers read metadata from the
   distribution itself. There is no root `/pypi/simple/` listing, no upload and
   no hosted repository yet.
+
+## Cargo Proxy (read-only sparse registry)
+
+`/cargo/index/` is a sparse index for exactly one Cargo proxy repository.
+Replace crates.io with it in `~/.cargo/config.toml`:
+
+```toml
+[source.crates-io]
+replace-with = "vectra"
+
+[source.vectra]
+registry = "sparse+http://127.0.0.1:8080/cargo/index/"
+```
+
+When authentication is enabled, `config.json` carries `"auth-required": true`
+and every request needs a repository or admin token. Cargo sends the token
+verbatim, so store it with the scheme, declare the registry under
+`[registries.vectra]` with the same `index` URL, point `replace-with` at it and
+enable `[registry] global-credential-providers = ["cargo:token"]`:
+
+```bash
+CARGO_REGISTRIES_VECTRA_TOKEN="Bearer vct_..." cargo fetch
+```
+
+- Without configuration the upstream is `https://index.crates.io/` with
+  downloads from `https://static.crates.io/crates`. Other registries need
+  `{"upstream":{"url":"https://cargo.example/index/","download_url":"https://cargo.example/dl"}}`;
+  `download_url` is a cargo `dl` template (`{crate}`, `{version}`, `{prefix}`,
+  `{lowerprefix}`, `{sha256-checksum}`) and downloads must stay on its HTTPS
+  host and port. The upstream `config.json` is not read.
+- Index files are cached as the upstream sent them, with TTL and
+  `ETag` / `Last-Modified` revalidation, and served with an `ETag` for cargo's
+  conditional requests. Paths must match the sparse layout for the lowercase
+  name.
+- `config.json` is generated: `dl` points at
+  `/cargo/api/v1/crates/<name>/<version>/download`. A `.crate` is cached only
+  when its SHA-256 matches the index `cksum`; a mismatch returns `502`.
+- Publishing, yanking, owners and search (the `api` endpoints) are not
+  implemented.
 
 ## License
 

@@ -593,6 +593,13 @@ fn validate_config(config: &Value, allow_private_upstreams: bool) -> Result<(), 
             Some(_) => return Err("upstream.url must be a string".to_owned()),
             None => return Err("upstream.url is required".to_owned()),
         }
+        if let Some(download) = upstream.get("download_url") {
+            let Value::String(download) = download else {
+                return Err("upstream.download_url must be a string".to_owned());
+            };
+            // Markers such as `{crate}` only appear after the origin.
+            validate_upstream_url(download.split('{').next().unwrap_or_default(), allow_private_upstreams)?;
+        }
         if let Some(hosts) = upstream.get("file_hosts") {
             let Value::Array(hosts) = hosts else {
                 return Err("upstream.file_hosts must be an array of host names".to_owned());

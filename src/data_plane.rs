@@ -105,7 +105,7 @@ pub fn router() -> Router<AppState> {
     Router::new().route("/npm", any(npm_dispatch)).route("/npm/{*path}", any(npm_dispatch))
         .route("/pypi/{*path}", any(crate::pypi::dispatch))
         .route("/go", any(not_implemented)).route("/go/{*path}", any(not_implemented))
-        .route("/cargo", any(not_implemented)).route("/cargo/{*path}", any(not_implemented))
+        .route("/cargo/{*path}", any(crate::cargo::dispatch))
 }
 
 async fn not_implemented() -> (StatusCode, &'static str) {
@@ -316,6 +316,131 @@ async fn load_metadata(
         .bind(&repo.id).bind(package).bind(variant.as_str()).bind(&raw).bind(etag).bind(last_modified).bind(&expires).execute(&state.db).await.map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     record_cache("npm", "metadata", CacheResult::Miss);
     Ok(raw)
+}
+
+/// An upstream index document cached in `table`, which has the columns
+/// `repository_id`, `key_column`, `document_json`, `etag`, `last_modified`,
+/// `expires_at` and `updated_at`. `format` labels locks and metrics.
+pub(crate) struct IndexCache<'a> {
+    pub(crate) format: &'static str,
+    pub(crate) table: &'static str,
+    pub(crate) key_column: &'static str,
+    pub(crate) repository_id: &'a str,
+    pub(crate) key: &'a str,
+    pub(crate) url: reqwest::Url,
+    pub(crate) accept: Option<&'static str>,
+    pub(crate) policy: CachePolicy,
+}
+
+#[derive(FromRow)]
+struct CachedIndex {
+    document_json: String,
+    etag: Option<String>,
+    last_modified: Option<String>,
+    fresh: i64,
+}
+
+/// Returns the cached document when fresh; otherwise revalidates it with the
+/// stored `ETag` / `Last-Modified`, serving the stale copy on upstream failure
+/// when the policy allows. `accept_body` turns a fresh upstream body into the
+/// stored text, or rejects it with `None` (answered as `502`). Concurrent
+/// misses for one key are coalesced.
+pub(crate) async fn load_index(
+    state: &AppState,
+    cache: &IndexCache<'_>,
+    accept_body: impl Fn(&[u8]) -> Option<String>,
+) -> Result<String, StatusCode> {
+    let IndexCache { format, table, key_column, repository_id, key, ref url, accept, policy } = *cache;
+    let lock = state.cache_lock(&format!("{format}:index:{repository_id}:{key}"));
+    let _guard = lock.lock().await;
+    let cached = sqlx::query_as::<_, CachedIndex>(&format!(
+        "SELECT document_json, etag, last_modified, \
+         CASE WHEN expires_at > strftime('%Y-%m-%dT%H:%M:%fZ','now') THEN 1 ELSE 0 END AS fresh \
+         FROM {table} WHERE repository_id = ? AND {key_column} = ?"
+    ))
+    .bind(repository_id).bind(key)
+    .fetch_optional(&state.db).await
+    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    if let Some(cached) = cached.as_ref().filter(|cached| cached.fresh == 1) {
+        record_cache(format, "index", CacheResult::Hit);
+        return Ok(cached.document_json.clone());
+    }
+
+    let etag = cached.as_ref().and_then(|cached| cached.etag.clone());
+    let last_modified = cached.as_ref().and_then(|cached| cached.last_modified.clone());
+    let build = || {
+        let mut request = state.http.get(url.clone());
+        if let Some(accept) = accept {
+            request = request.header(header::ACCEPT, accept);
+        }
+        if let Some(etag) = &etag {
+            request = request.header(header::IF_NONE_MATCH, etag);
+        }
+        if let Some(last_modified) = &last_modified {
+            request = request.header(header::IF_MODIFIED_SINCE, last_modified);
+        }
+        request
+    };
+    let stale = |cached: Option<CachedIndex>, status: StatusCode| match cached {
+        Some(cached) if policy.stale_on_error => {
+            record_cache(format, "index", CacheResult::Stale);
+            Ok(cached.document_json)
+        }
+        _ => Err(status),
+    };
+    let upstream = match state.upstream.execute(url, build).await {
+        Ok(upstream) => upstream,
+        Err(error) => {
+            tracing::warn!(%error, format, key, "index upstream request failed");
+            let status = match error {
+                UpstreamError::CircuitOpen => StatusCode::SERVICE_UNAVAILABLE,
+                _ => StatusCode::BAD_GATEWAY,
+            };
+            return stale(cached, status);
+        }
+    };
+    let expires = policy.expires_modifier();
+    match upstream.status() {
+        StatusCode::NOT_MODIFIED => {
+            let Some(cached) = cached else { return Err(StatusCode::BAD_GATEWAY) };
+            sqlx::query(&format!(
+                "UPDATE {table} SET expires_at = strftime('%Y-%m-%dT%H:%M:%fZ','now', ?), \
+                 updated_at = strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE repository_id = ? AND {key_column} = ?"
+            ))
+            .bind(&expires).bind(repository_id).bind(key)
+            .execute(&state.db).await
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+            record_cache(format, "index", CacheResult::Revalidated);
+            return Ok(cached.document_json);
+        }
+        StatusCode::NOT_FOUND | StatusCode::GONE => return Err(StatusCode::NOT_FOUND),
+        status if status.is_server_error() => return stale(cached, StatusCode::BAD_GATEWAY),
+        status if !status.is_success() => return Err(StatusCode::BAD_GATEWAY),
+        _ => {}
+    }
+    let header_value = |name| upstream.headers().get(name).and_then(|v| v.to_str().ok()).map(str::to_owned);
+    let etag = header_value(header::ETAG);
+    let last_modified = header_value(header::LAST_MODIFIED);
+    let body = upstream.bytes().await.map_err(|_| StatusCode::BAD_GATEWAY)?;
+    if body.len() > policy.metadata_max_bytes() {
+        return Err(StatusCode::PAYLOAD_TOO_LARGE);
+    }
+    let document = accept_body(&body).ok_or_else(|| {
+        tracing::warn!(format, key, "upstream index document has an unexpected format");
+        StatusCode::BAD_GATEWAY
+    })?;
+    sqlx::query(&format!(
+        "INSERT INTO {table} (repository_id, {key_column}, document_json, etag, last_modified, expires_at) \
+         VALUES (?, ?, ?, ?, ?, strftime('%Y-%m-%dT%H:%M:%fZ','now', ?)) \
+         ON CONFLICT(repository_id, {key_column}) DO UPDATE SET document_json = excluded.document_json, \
+         etag = excluded.etag, last_modified = excluded.last_modified, expires_at = excluded.expires_at, \
+         updated_at = strftime('%Y-%m-%dT%H:%M:%fZ','now')"
+    ))
+    .bind(repository_id).bind(key).bind(&document).bind(etag).bind(last_modified).bind(&expires)
+    .execute(&state.db).await
+    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    record_cache(format, "index", CacheResult::Miss);
+    Ok(document)
 }
 
 /// Builds the absolute origin npm clients should use for rewritten tarball URLs.
