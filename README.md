@@ -119,8 +119,20 @@ The cookie is marked `Secure` when `X-Forwarded-Proto: https` is present.
 
 CSRF protection comes from the SameSite cookie and, also in open mode, from
 rejecting browser `POST`s whose `Sec-Fetch-Site` is not `same-origin`. There
-are no user accounts, CSRF tokens or login rate limiting yet, and the session
-cookie stores the admin token itself.
+are no user accounts or CSRF tokens yet, and the session cookie stores the
+admin token itself. A revoked or expired session gets the sign-in page with
+`401` and the cookie cleared.
+
+### Failed-credential limit
+
+Every request that presents a credential (a bearer header, the admin session
+cookie or the login form) and gets `401` counts as a failure of its client
+address. After `VECTRA_AUTH_FAILURE_LIMIT` failures (default `10`, `0`
+disables) within a minute, that client's credentialed requests get `429` with
+`Retry-After` until the minute ends, even with a valid token. Requests without
+a credential, such as `/health` and `/metrics`, are never refused. IPv6 clients
+are counted per /64. The address is the TCP peer, so behind a reverse proxy all
+clients share one budget; `X-Forwarded-For` is not trusted.
 
 ## Storage Engine
 
@@ -178,6 +190,7 @@ The named `vectra_data` volume persists both the SQLite database and artifact st
 | `VECTRA_UPSTREAM_RETRY_BASE_MS` | `100` | Base delay for exponential retry backoff |
 | `VECTRA_UPSTREAM_CIRCUIT_THRESHOLD` | `5` | Consecutive failed requests before the circuit opens |
 | `VECTRA_UPSTREAM_CIRCUIT_COOLDOWN_SECONDS` | `30` | Open period before one half-open probe is allowed |
+| `VECTRA_AUTH_FAILURE_LIMIT` | `10` | Failed credentials per client per minute before `429`; `0` disables |
 | `RUST_LOG` | `info` | Logging filter |
 
 ## Layout

@@ -1,9 +1,14 @@
-use std::sync::atomic::Ordering;
+use std::{
+    collections::HashMap,
+    net::{IpAddr, Ipv6Addr, SocketAddr},
+    sync::{atomic::Ordering, Mutex as StdMutex},
+    time::{Duration, Instant},
+};
 
 use axum::{
     body::Body,
-    extract::{Request, State},
-    http::{header, HeaderMap, StatusCode},
+    extract::{ConnectInfo, Request, State},
+    http::{header, HeaderMap, Method, StatusCode},
     middleware::Next,
     response::{IntoResponse, Response},
 };
@@ -162,6 +167,107 @@ pub async fn require_admin(State(state): State<AppState>, request: Request, next
     }
 }
 
+/// Counts failed credentials per client in fixed windows. A client that has
+/// presented `limit` bad credentials in the current window is refused until
+/// the window ends, before its next credential is checked. IPv6 clients are
+/// keyed by their /64, which is what one host usually controls.
+pub struct FailureLimiter {
+    limit: u32,
+    window: Duration,
+    clients: StdMutex<HashMap<IpAddr, (Instant, u32)>>,
+}
+
+impl FailureLimiter {
+    pub fn new(limit: u32, window: Duration) -> Self {
+        Self { limit, window, clients: StdMutex::new(HashMap::new()) }
+    }
+
+    /// How long `client` must wait, or `None` when it may try again.
+    fn retry_after(&self, client: IpAddr) -> Option<Duration> {
+        if self.limit == 0 {
+            return None;
+        }
+        let clients = self.clients.lock().unwrap_or_else(|e| e.into_inner());
+        let (start, failures) = clients.get(&client_key(client))?;
+        let elapsed = start.elapsed();
+        (*failures >= self.limit && elapsed < self.window).then(|| self.window - elapsed)
+    }
+
+    fn record_failure(&self, client: IpAddr) {
+        if self.limit == 0 {
+            return;
+        }
+        let now = Instant::now();
+        let mut clients = self.clients.lock().unwrap_or_else(|e| e.into_inner());
+        // Expired windows are dropped here, so the map only holds clients
+        // that failed within the last window.
+        clients.retain(|_, (start, _)| now.duration_since(*start) < self.window);
+        let (_, failures) = clients.entry(client_key(client)).or_insert((now, 0));
+        *failures = failures.saturating_add(1);
+    }
+}
+
+fn client_key(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
+            Some(v4) => IpAddr::V4(v4),
+            None => IpAddr::V6(Ipv6Addr::from(u128::from(v6) & (u128::MAX << 64))),
+        },
+        v4 => v4,
+    }
+}
+
+/// True when the request carries something that gets checked as a credential:
+/// a bearer header, the admin UI session cookie or the login form.
+fn presents_credential(request: &Request) -> bool {
+    let headers = request.headers();
+    headers.contains_key(header::AUTHORIZATION)
+        || headers
+            .get_all(header::COOKIE)
+            .iter()
+            .filter_map(|value| value.to_str().ok())
+            .any(|value| {
+                value.split(';').any(|pair| {
+                    pair.trim_start().split_once('=').is_some_and(|(name, _)| name == crate::ui::ADMIN_COOKIE)
+                })
+            })
+        || (request.method() == Method::POST && request.uri().path() == "/admin/login")
+}
+
+/// Outer layer for the whole application: every `401` given to a request that
+/// presented a credential counts as a failure of the peer address. Requests
+/// without a credential (health checks, metrics scrapes) are never refused.
+/// The peer comes from the socket, so behind a reverse proxy all clients share
+/// one budget.
+// ponytail: socket peer only; add a trusted-proxy setting for X-Forwarded-For when deployed behind one.
+pub async fn limit_failed_auth(State(state): State<AppState>, request: Request, next: Next) -> Response<Body> {
+    let client = request
+        .extensions()
+        .get::<ConnectInfo<SocketAddr>>()
+        .map(|ConnectInfo(address)| address.ip());
+    let Some(client) = client.filter(|_| presents_credential(&request)) else {
+        return next.run(request).await;
+    };
+    if let Some(wait) = state.auth_limiter.retry_after(client) {
+        return too_many_failures(wait);
+    }
+    let response = next.run(request).await;
+    if response.status() == StatusCode::UNAUTHORIZED {
+        state.auth_limiter.record_failure(client);
+    }
+    response
+}
+
+fn too_many_failures(wait: Duration) -> Response<Body> {
+    let seconds = wait.as_secs() + u64::from(wait.subsec_nanos() > 0);
+    (
+        StatusCode::TOO_MANY_REQUESTS,
+        [(header::RETRY_AFTER, seconds.max(1).to_string())],
+        axum::Json(serde_json::json!({ "error": "too many failed authentication attempts" })),
+    )
+        .into_response()
+}
+
 /// Marks authentication as enabled after the first token is created.
 pub fn mark_enabled(state: &AppState) {
     state.auth_enabled.store(true, Ordering::Relaxed);
@@ -198,9 +304,65 @@ mod tests {
             upstream_retry_base_ms: 1,
             upstream_circuit_threshold: 5,
             upstream_circuit_cooldown_seconds: 30,
+            auth_failure_limit: 10,
         };
         let state = AppState::new(config).await.expect("state");
         (dir, state)
+    }
+
+    #[tokio::test]
+    async fn repeated_failures_lock_out_only_that_client() {
+        use axum::{routing::get, Router};
+        use tower::ServiceExt;
+
+        let (_dir, state) = test_state(Some("admin-secret")).await;
+        let app = Router::new()
+            .nest("/api/v1", crate::api::router(&state))
+            .route("/health", get(|| async { "ok" }))
+            .layer(axum::middleware::from_fn_with_state(state.clone(), limit_failed_auth))
+            .with_state(state);
+        let call = |peer: &str, path: &str, token: Option<&str>| {
+            let mut request = Request::builder().uri(path);
+            if let Some(token) = token {
+                request = request.header(header::AUTHORIZATION, format!("Bearer {token}"));
+            }
+            let mut request = request.body(Body::empty()).expect("request");
+            let peer: SocketAddr = peer.parse().expect("peer");
+            request.extensions_mut().insert(ConnectInfo(peer));
+            app.clone().oneshot(request)
+        };
+        let attacker = "[2001:db8::1]:4000";
+
+        for _ in 0..10 {
+            let response = call(attacker, "/api/v1/repositories", Some("guess")).await.unwrap();
+            assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        }
+        // The same /64 is refused even with the right token, and told when to retry.
+        let response = call("[2001:db8::2]:4000", "/api/v1/repositories", Some("admin-secret")).await.unwrap();
+        assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+        let wait: u64 = response.headers()[header::RETRY_AFTER].to_str().unwrap().parse().unwrap();
+        assert!((1..=60).contains(&wait));
+        // Requests without a credential and other clients are unaffected.
+        let response = call(attacker, "/health", None).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let response = call("192.0.2.7:4000", "/api/v1/repositories", Some("admin-secret")).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+    }
+
+    #[test]
+    fn failure_windows_expire_and_zero_disables() {
+        let client: IpAddr = "::ffff:192.0.2.1".parse().unwrap();
+        assert_eq!(client_key(client), "192.0.2.1".parse::<IpAddr>().unwrap());
+
+        let limiter = FailureLimiter::new(1, Duration::from_millis(20));
+        limiter.record_failure(client);
+        assert!(limiter.retry_after(client).is_some());
+        std::thread::sleep(Duration::from_millis(30));
+        assert!(limiter.retry_after(client).is_none());
+
+        let disabled = FailureLimiter::new(0, Duration::from_secs(60));
+        disabled.record_failure(client);
+        assert!(disabled.retry_after(client).is_none());
     }
 
     fn bearer(token: &str) -> HeaderMap {

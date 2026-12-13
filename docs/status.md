@@ -31,6 +31,8 @@ PyPI, Go and Cargo routes are still HTTP 501 placeholders.
   `VECTRA_ADMIN_TOKEN` or the first stored token
 - [x] Admin and repository-scoped API tokens, stored as SHA-256 hashes only
 - [x] Token management API (`GET`/`POST`/`DELETE /api/v1/tokens`)
+- [x] Failed-credential limit per client (IPv6 per /64): `429` with
+  `Retry-After` after `VECTRA_AUTH_FAILURE_LIMIT` failures in a minute
 - [x] Name search and `limit`/`offset` paging for repository and token lists
 - [x] CI workflow: locked check and tests on push/PR, plus an npm end-to-end job
 - [x] Gated npm CLI integration test (`tests/npm_cli.rs`) with real `npm install`
@@ -77,9 +79,9 @@ PyPI, Go and Cargo routes are still HTTP 501 placeholders.
   `vectra_upstream_request_duration_seconds{upstream,outcome}` histogram
 
 ### Verification performed
-- `cargo build`, `cargo check`, `cargo test` pass; 52 unit tests green
+- `cargo build`, `cargo check`, `cargo test` pass; 54 unit tests green
   (10 storage, GC and repair, 7 upstream resilience, 7 npm adapter,
-  3 cache policy, 3 upstream network policy, 5 authentication, 9 repository,
+  3 cache policy, 3 upstream network policy, 7 authentication, 9 repository,
   token and maintenance API, 1 observability, 7 admin UI) plus one gated npm
   CLI end-to-end test
 - Real upstream `registry.npmjs.org`: metadata 200, `If-None-Match` 304,
@@ -123,6 +125,11 @@ PyPI, Go and Cargo routes are still HTTP 501 placeholders.
 - The upstream retry test checks that every attempt lands in the latency
   histogram (two `5xx`, one `2xx`); the observability test checks the cache
   counter and histogram are exported
+- Failed-credential limit tests: ten bad bearer tokens lock out that /64 even
+  for the right token (`429` with `Retry-After`), while credential-free
+  requests and other clients pass; windows expire and `0` disables the limit
+- Live check: with a limit of 3, the fourth bearer attempt, a valid token and
+  the login form all get `429`, `/health` stays `200`
 - Admin UI tests cover login guards, form validation errors, token creation and
   session start, repository-token rejection at the guard and at login,
   cross-site form rejection in open mode, maintenance actions, list paging
@@ -156,24 +163,25 @@ PyPI, Go and Cargo routes are still HTTP 501 placeholders.
 | Deletion | Repository deletion cascades metadata; blob bytes become collectable only after the grace period, and generic owner types other than `npm_tarball` are never reference-pruned |
 | Integrity | Audit/repair cannot restore missing or corrupt bytes: referenced breakage is reported as unrepaired and left in place, and repair has to re-hash every catalogued object |
 | Protocols | PyPI, Go GOPROXY and Cargo still return 501 |
-| UI | No user accounts, CSRF tokens or login rate limiting; the session cookie carries the admin token and HTMX is not used yet |
+| UI | No user accounts or CSRF tokens; the session cookie carries the admin token and HTMX is not used yet |
+| Auth limit | Keyed by the TCP peer and kept per process: behind a reverse proxy all clients share one budget, and a restart resets the counters |
 | Tests | npm CLI e2e requires network and runs in CI; no load or crash-recovery suite |
 | Ops | No backup/restore, retention policy or OpenTelemetry |
 
 ## Next steps
 
 ### P1 — reliability and security
-1. Rate limiting for `/admin/login` and failed bearer-token attempts.
+Done; see "Known limitations and gaps" for what remains.
 
 ### P2 — protocol coverage
-2. PyPI Proxy (metadata + files), then Cargo Sparse Registry/publishing.
-3. Go GOPROXY-compatible proxy.
-4. npm Hosted and Group repositories once publishing and auth exist.
+1. PyPI Proxy (metadata + files), then Cargo Sparse Registry/publishing.
+2. Go GOPROXY-compatible proxy.
+3. npm Hosted and Group repositories once publishing and auth exist.
 
 ### P3 — management and production
-5. RBAC, audit logs and OIDC.
-6. Backup/restore, retention, load tests, benchmark against Nexus/Verdaccio.
-7. PostgreSQL backend and S3-compatible storage for clustered deployments.
+4. RBAC, audit logs and OIDC.
+5. Backup/restore, retention, load tests, benchmark against Nexus/Verdaccio.
+6. PostgreSQL backend and S3-compatible storage for clustered deployments.
 
 ## Phase map (from `docs/vectra-technical-specification.md`)
 

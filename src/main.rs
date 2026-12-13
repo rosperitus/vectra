@@ -33,12 +33,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         .nest("/api/v1", api::router(&state))
         .merge(ui::router(&state))
         .merge(data_plane::router())
+        .layer(axum::middleware::from_fn_with_state(state.clone(), auth::limit_failed_auth))
         .with_state(state);
 
     let addr: SocketAddr = format!("{}:{}", config.host, config.port).parse()?;
     let listener = TcpListener::bind(addr).await?;
     info!(%addr, database = %config.database_path, "Vectra is listening");
-    axum::serve(listener, app).with_graceful_shutdown(shutdown_signal()).await?;
+    axum::serve(listener, app.into_make_service_with_connect_info::<SocketAddr>())
+        .with_graceful_shutdown(shutdown_signal()).await?;
     Ok(())
 }
 

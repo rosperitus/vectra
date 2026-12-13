@@ -1,4 +1,4 @@
-use crate::{config::Config, storage::FilesystemBlobStorage, upstream::{Policy, UpstreamResilience}};
+use crate::{auth::FailureLimiter, config::Config, storage::FilesystemBlobStorage, upstream::{Policy, UpstreamResilience}};
 use sqlx::{sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous}, SqlitePool};
 use std::{collections::HashMap, path::Path, sync::{atomic::AtomicBool, Arc, Mutex as StdMutex, Weak}, time::Duration};
 use tokio::sync::Mutex as AsyncMutex;
@@ -11,6 +11,7 @@ pub struct AppState {
     pub http: reqwest::Client,
     pub auth_enabled: Arc<AtomicBool>,
     pub upstream: Arc<UpstreamResilience>,
+    pub auth_limiter: Arc<FailureLimiter>,
     cache_locks: Arc<StdMutex<HashMap<String, Weak<AsyncMutex<()>>>>>,
 }
 
@@ -74,6 +75,7 @@ impl AppState {
             circuit_threshold: config.upstream_circuit_threshold,
             circuit_cooldown_seconds: config.upstream_circuit_cooldown_seconds,
         });
+        let auth_limiter = FailureLimiter::new(config.auth_failure_limit, Duration::from_secs(60));
         Ok(Self {
             config: Arc::new(config),
             db,
@@ -81,6 +83,7 @@ impl AppState {
             http,
             auth_enabled: Arc::new(AtomicBool::new(auth_enabled)),
             upstream: Arc::new(upstream),
+            auth_limiter: Arc::new(auth_limiter),
             cache_locks: Arc::new(StdMutex::new(HashMap::new())),
         })
     }

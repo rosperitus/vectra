@@ -649,6 +649,7 @@ mod tests {
             upstream_retry_base_ms: 1,
             upstream_circuit_threshold: 5,
             upstream_circuit_cooldown_seconds: 30,
+            auth_failure_limit: 10,
         };
         let state = AppState::new(config).await.expect("state");
         let app = router(&state).with_state(state.clone());

@@ -20,7 +20,7 @@ use std::collections::HashMap;
 
 use crate::{api, auth, state::AppState};
 
-const ADMIN_COOKIE: &str = "vectra_admin";
+pub(crate) const ADMIN_COOKIE: &str = "vectra_admin";
 const SESSION_SECONDS: u64 = 12 * 60 * 60;
 const PAGE_SIZE: u32 = 50;
 
@@ -90,6 +90,12 @@ async fn require_admin_ui(State(state): State<AppState>, request: Request, next:
             StatusCode::FORBIDDEN,
             REPOSITORY_TOKEN_REJECTED,
         ),
+        // A rejected credential answers 401, so the failed-auth limiter sees it.
+        Err(auth::AuthError::Unauthorized) if token.is_some() => html_response(
+            StatusCode::UNAUTHORIZED,
+            layout(&state, "Sign in", login_form(Some("Session expired or token revoked. Sign in again."))),
+            &[clear_session_cookie()],
+        ),
         Err(auth::AuthError::Unauthorized) => redirect("/admin/login", &[]),
         Err(auth::AuthError::Internal) => auth_failure_page(&state),
     }
@@ -149,12 +155,11 @@ async fn login(
 }
 
 async fn logout() -> Response {
-    redirect(
-        "/admin/login",
-        &[format!(
-            "{ADMIN_COOKIE}=; HttpOnly; SameSite=Strict; Path=/admin; Max-Age=0"
-        )],
-    )
+    redirect("/admin/login", &[clear_session_cookie()])
+}
+
+fn clear_session_cookie() -> String {
+    format!("{ADMIN_COOKIE}=; HttpOnly; SameSite=Strict; Path=/admin; Max-Age=0")
 }
 
 async fn dashboard_page(State(state): State<AppState>) -> Response {
@@ -773,6 +778,7 @@ mod tests {
             upstream_retry_base_ms: 1,
             upstream_circuit_threshold: 5,
             upstream_circuit_cooldown_seconds: 30,
+            auth_failure_limit: 10,
         };
         let state = AppState::new(config).await.expect("state");
         let app = crate::api::router(&state)
@@ -837,6 +843,10 @@ mod tests {
 
         let response = send(&app, post_form("/admin/login", "token=wrong", None)).await;
         assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+
+        let response = send(&app, get("/admin", Some("vectra_admin=revoked"))).await;
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        assert!(response.headers()[header::SET_COOKIE].to_str().unwrap().contains("Max-Age=0"));
 
         let response = send(
             &app,

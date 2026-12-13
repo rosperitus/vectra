@@ -15,6 +15,8 @@ pub struct Config {
     pub upstream_retry_base_ms: u64,
     pub upstream_circuit_threshold: u32,
     pub upstream_circuit_cooldown_seconds: u64,
+    /// Failed credentials one client may present per minute; 0 disables the limit.
+    pub auth_failure_limit: u32,
 }
 
 impl Config {
@@ -38,6 +40,7 @@ impl Config {
             upstream_retry_base_ms: env_u64("VECTRA_UPSTREAM_RETRY_BASE_MS", 100),
             upstream_circuit_threshold: env_u64("VECTRA_UPSTREAM_CIRCUIT_THRESHOLD", 5) as u32,
             upstream_circuit_cooldown_seconds: env_u64("VECTRA_UPSTREAM_CIRCUIT_COOLDOWN_SECONDS", 30),
+            auth_failure_limit: env_u64("VECTRA_AUTH_FAILURE_LIMIT", 10).min(u32::MAX.into()) as u32,
         }
     }
 }
