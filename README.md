@@ -27,7 +27,7 @@ Initial Rust service scaffold for the Vectra package and artifact registry.
 
 ## Project status
 
-See [docs/status.md](docs/status.md) for what is implemented, verified limitations and prioritized next steps. Project-specific agents and skills for coding assistants live in [.opencode](.opencode/README.md).
+See [docs/status.md](docs/status.md) for what is implemented and verified limitations, and [docs/next-steps.md](docs/next-steps.md) for the ordered plan of what is left. Project-specific agents and skills for coding assistants live in [.opencode](.opencode/README.md).
 
 ## Database
 
@@ -283,7 +283,9 @@ tests/npm_cli.rs
 ```
 
 ## Next implementation steps
-1. Group repositories (one index over hosted and proxy), then npm publishing.
+
+See [docs/next-steps.md](docs/next-steps.md): backup and restore, group
+repositories, npm publishing, then smaller CI items and production work.
 
 ## Tests
 

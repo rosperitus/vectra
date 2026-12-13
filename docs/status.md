@@ -319,18 +319,10 @@ clients.
 
 ## Next steps
 
-### P1 — reliability and security
-Done; see "Known limitations and gaps" for what remains.
-
-### P2 — protocol coverage
-1. Group repositories: one index over hosted and proxy repositories (also
-   removes the per-host credential problem for uv). Then npm publishing.
-2. npm Hosted and Group repositories once publishing and auth exist.
-
-### P3 — management and production
-3. RBAC, audit logs and OIDC.
-4. Backup/restore, benchmark against Nexus/Verdaccio.
-5. PostgreSQL backend and S3-compatible storage for clustered deployments.
+The ordered plan, with approach, touch points and done criteria for each
+stage, is in [docs/next-steps.md](next-steps.md): backup and restore, group
+repositories, npm publishing, smaller CI items (token expiry, PyPI yank,
+memory of large npm documents, cold-path streaming), then production and scale.
 
 ## Phase map (from `docs/vectra-technical-specification.md`)
 
@@ -370,5 +362,6 @@ in `docs/storage-engine.md` and the npm section of `README.md`.
 - `README.md` — run instructions, configuration, npm adapter behavior
 - `docs/architecture.md` — runtime components and database policy
 - `docs/storage-engine.md` — write/read protocol, audit, crash semantics
+- `docs/next-steps.md` — the ordered plan for the remaining work
 - `docs/vectra-technical-specification.md` — full specification and roadmap
 - `.opencode/README.md` — project agents and skills for coding assistants
