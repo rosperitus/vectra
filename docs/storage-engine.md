@@ -39,6 +39,10 @@ The caller resolves metadata from SQLite, derives the storage path from the vali
 
 The server starts a background worker when `VECTRA_GC_ENABLED` is not false (default `true`): one pass immediately and then every `VECTRA_GC_INTERVAL_SECONDS` (default 3600). The grace window defaults to 3600 seconds. Admins can run a pass synchronously with `POST /api/v1/maintenance/gc`; the response contains per-pass counters and failure messages.
 
+`repair(grace)` and `POST /api/v1/maintenance/repair` run `audit()` first and then apply only safe fixes. A wrong `storage_key` is repointed when the object at the expected key verifies. A missing or corrupt blob is removed, row first and then file, only when no reference owns it; ownership is re-checked inside the `DELETE`, mirroring GC. Referenced breakage is returned in `unrepaired` because the bytes cannot be restored and deleting the row would break the caches that point at them. The sweep skips orphans and `.tmp` files younger than `grace`, and re-reads catalogued keys before deleting so a row repointed (or published) during the scan is not treated as an orphan. `POST /api/v1/maintenance/audit` exposes the same scan without changes.
+
+The most recent audit/repair publishes `vectra_storage_audit_objects{state="verified|missing|corrupt|orphan|temporary"}`, `vectra_storage_audit_last_run_timestamp_seconds` and `vectra_storage_repair_actions_total{action="pruned_catalog_rows|removed_objects|repaired_storage_keys|swept_orphan_objects|removed_temporary_files"}`. Both endpoints are admin-only.
+
 ## Integrity
 
 `verify` re-reads an object and checks both byte count and SHA-256. It is intended for background audits, not every hot-path download. Uploads are always hashed while streaming; no complete object is buffered in memory.

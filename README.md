@@ -12,6 +12,7 @@ Initial Rust service scaffold for the Vectra package and artifact registry.
 - SQLite blob catalog and idempotent logical blob references
 - Reference-aware garbage collection with a grace period, orphan sweep and crash-safe reconciliation
 - Read-only storage audit: verifies catalogued objects and reports missing, corrupt, orphaned and temporary files
+- Admin audit/repair endpoints with Prometheus metrics for storage health
 - Initial read-only npm Proxy adapter with metadata and tarball caching
 - Upstream resilience: bounded retries with jitter, per-host circuit breaker and concurrency limits
 - Bearer-token authentication with admin and repository-scoped API tokens
@@ -107,6 +108,10 @@ Blobs stay alive while any `blob_references` row, `artifacts` row or `npm_tarbal
 
 Garbage collection is crash-safe: the blob row is deleted first, then the file, so a crash never leaves a catalogued object that cannot be downloaded. Files that lost their row, leftover `.tmp` uploads and `npm_tarball` references whose cache row vanished are reconciled on the next pass. Admins can trigger a pass synchronously with `POST /api/v1/maintenance/gc`, which returns the counters (pruned references, deleted blobs and objects, swept orphans, removed temporary files, failures).
 
+Storage integrity is checked with `POST /api/v1/maintenance/audit`, which hashes every catalogued object and returns missing, corrupt, orphaned and temporary files. `POST /api/v1/maintenance/repair` runs the same scan and repairs what is safe: a wrong `storage_key` is repointed when the expected object verifies, and an unreferenced broken blob loses its catalog row and file. Referenced broken blobs are listed in `unrepaired` and left untouched, because deleting them would break caches that still point at them. Orphan files and `.tmp` leftovers are removed only after `VECTRA_GC_GRACE_SECONDS`. Both endpoints are admin-only.
+
+The last audit/repair publishes `vectra_storage_audit_objects{state=...}` (verified, missing, corrupt, orphan, temporary), `vectra_storage_audit_last_run_timestamp_seconds` and the repair counter `vectra_storage_repair_actions_total{action=...}` on `/metrics`.
+
 ## Run locally
 
 Requires stable Rust.
@@ -158,7 +163,7 @@ tests/npm_cli.rs
 ```
 
 ## Next implementation steps
-1. Admin audit/repair endpoint for missing or corrupt objects, with metrics.
+1. Admin UI groundwork: repository, token and maintenance pages.
 2. Implement Cargo sparse registry and Go GOPROXY, then PyPI adapter.
 
 ## Tests

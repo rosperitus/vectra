@@ -42,6 +42,8 @@ pub fn router(state: &AppState) -> Router<AppState> {
         .route("/tokens", get(list_tokens).post(create_token))
         .route("/tokens/{id}", delete(delete_token))
         .route("/maintenance/gc", post(run_gc))
+        .route("/maintenance/audit", post(run_audit))
+        .route("/maintenance/repair", post(run_repair))
         .route_layer(axum::middleware::from_fn_with_state(
             state.clone(),
             crate::auth::require_admin,
@@ -435,10 +437,33 @@ async fn delete_token(
 async fn run_gc(
     State(state): State<AppState>,
 ) -> Result<Json<crate::storage::StorageGcReport>, ApiError> {
-    crate::maintenance::run_once(&state).await.map(Json).map_err(|error| {
-        tracing::error!(%error, "garbage collection failed");
-        api_error(StatusCode::INTERNAL_SERVER_ERROR, "garbage collection failed")
-    })
+    crate::maintenance::run_once(&state)
+        .await
+        .map(Json)
+        .map_err(|error| maintenance_error(error, "garbage collection failed"))
+}
+
+async fn run_audit(
+    State(state): State<AppState>,
+) -> Result<Json<crate::storage::StorageAuditReport>, ApiError> {
+    crate::maintenance::audit_once(&state)
+        .await
+        .map(Json)
+        .map_err(|error| maintenance_error(error, "storage audit failed"))
+}
+
+async fn run_repair(
+    State(state): State<AppState>,
+) -> Result<Json<crate::storage::StorageRepairReport>, ApiError> {
+    crate::maintenance::repair_once(&state)
+        .await
+        .map(Json)
+        .map_err(|error| maintenance_error(error, "storage repair failed"))
+}
+
+fn maintenance_error(error: crate::storage::StorageError, context: &'static str) -> ApiError {
+    tracing::error!(%error, context, "maintenance operation failed");
+    api_error(StatusCode::INTERNAL_SERVER_ERROR, context)
 }
 
 fn validate_name(name: &str) -> Result<(), ApiError> {
@@ -917,6 +942,37 @@ mod tests {
             send_auth(&app, Method::POST, "/maintenance/gc", None, Some(admin)).await;
         assert_eq!(status, StatusCode::OK, "body: {report}");
         assert_eq!(report["deleted_blobs"], 1);
+        assert!(!state.storage.exists(&blob.digest).await.expect("exists"));
+    }
+
+    #[tokio::test]
+    async fn audit_and_repair_endpoints_require_admin_and_reconcile() {
+        let admin = "bootstrap-admin";
+        let (_dir, state, app) = test_app_with(Some(admin), false).await;
+
+        let (status, _) = send(&app, Method::POST, "/maintenance/audit", None).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+        let blob = state.storage.put(&b"broken object"[..], None).await.expect("blob");
+        let key = format!(
+            "sha256/{}/{}/{}",
+            &blob.digest[0..2],
+            &blob.digest[2..4],
+            blob.digest
+        );
+        let path = std::path::Path::new(&state.config.storage_path).join(key);
+        tokio::fs::remove_file(&path).await.expect("remove object");
+
+        let (status, audit) =
+            send_auth(&app, Method::POST, "/maintenance/audit", None, Some(admin)).await;
+        assert_eq!(status, StatusCode::OK, "body: {audit}");
+        assert_eq!(audit["catalog_entries"], 1);
+        assert_eq!(audit["missing_objects"][0], blob.digest);
+
+        let (status, repair) =
+            send_auth(&app, Method::POST, "/maintenance/repair", None, Some(admin)).await;
+        assert_eq!(status, StatusCode::OK, "body: {repair}");
+        assert_eq!(repair["pruned_catalog_rows"], 1);
         assert!(!state.storage.exists(&blob.digest).await.expect("exists"));
     }
 }

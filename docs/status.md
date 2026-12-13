@@ -7,7 +7,7 @@ Update it whenever a milestone lands.
 - Branch: `main`
 - Recent commits: `e7c3406` npm CLI e2e and CI, followed by upstream hardening,
   `Accept`-variant caching, bearer-token authentication, reference-aware garbage
-  collection and upstream resilience
+  collection, upstream resilience and audit/repair tooling
 
 ## Summary
 
@@ -44,7 +44,11 @@ PyPI, Go and Cargo routes are still HTTP 501 placeholders.
 - [x] Reference-aware garbage collection with grace period and crash-safe
   reconciliation of `blob_references`, `artifacts` and `npm_tarball_cache`
 - [x] Background GC worker plus an admin `POST /api/v1/maintenance/gc` trigger
-- [x] Read-only audit: missing, corrupt, orphaned and temporary files
+- [x] Read-only audit (`POST /api/v1/maintenance/audit`): missing, corrupt,
+  orphaned and temporary files
+- [x] Admin `POST /api/v1/maintenance/repair`: repoints a wrong `storage_key`,
+  prunes unreferenced broken blobs and sweeps aged orphans/temporary files
+- [x] Audit and repair exported as Prometheus gauges and counters
 - [x] No generic unauthenticated blob endpoint (bytes served only by adapters)
 
 ### npm Proxy (read-only, exactly one repository)
@@ -67,10 +71,11 @@ PyPI, Go and Cargo routes are still HTTP 501 placeholders.
 - [x] Per-`host:port` concurrency limit shared by metadata and tarball requests
 
 ### Verification performed
-- `cargo build`, `cargo check`, `cargo test` pass; 39 unit tests green
-  (7 storage and GC, 7 upstream resilience, 7 npm adapter, 3 cache policy,
-  3 upstream network policy, 5 authentication, 7 repository, token and
-  maintenance API) plus one gated npm CLI end-to-end test
+- `cargo build`, `cargo check`, `cargo test` pass; 44 unit tests green
+  (10 storage, GC and repair, 7 upstream resilience, 7 npm adapter,
+  3 cache policy, 3 upstream network policy, 5 authentication, 8 repository,
+  token and maintenance API, 1 observability) plus one gated npm CLI
+  end-to-end test
 - Real upstream `registry.npmjs.org`: metadata 200, `If-None-Match` 304,
   unknown package 404, `POST` 405, `../etc/passwd` 400, scoped package 200
 - Real `npm install left-pad` and `npm install @isaacs/string-locale-compare`
@@ -98,6 +103,13 @@ PyPI, Go and Cargo routes are still HTTP 501 placeholders.
   a leftover `.tmp` upload
 - GC unit tests cover references, artifacts and npm cache roots, the grace
   window, missing objects, stale reference pruning and crash recovery
+- Audit/repair runtime: deleting an unreadable cached tarball object makes audit
+  report it as missing; with live cache/reference rows repair leaves the row and
+  lists it under `unrepaired`; after removing the owners it prunes the row and
+  increments `vectra_storage_repair_actions_total`
+- Repair unit tests cover pruning unreferenced missing/corrupt blobs, keeping
+  referenced breakage, repointing a wrong `storage_key`, and grace-gated orphan
+  and temporary-file sweeps; `/metrics` exposes the audit gauges and counters
 - Full and abbreviated metadata are cached under separate variants and returned
   with the matching `Content-Type`, `Vary: Accept` and a variant `ETag`
 - An upstream URL pointing at a literal private address is rejected with 422;
@@ -124,6 +136,7 @@ PyPI, Go and Cargo routes are still HTTP 501 placeholders.
 | Resilience | Retries, circuits and concurrency limits are per process and keyed by `host:port`; no cross-node coordination, health checks or request hedging |
 | npm | Exactly one npm proxy repository supported; a second one yields 503 |
 | Deletion | Repository deletion cascades metadata; blob bytes become collectable only after the grace period, and generic owner types other than `npm_tarball` are never reference-pruned |
+| Integrity | Audit/repair cannot restore missing or corrupt bytes: referenced breakage is reported as unrepaired and left in place, and repair has to re-hash every catalogued object |
 | Protocols | PyPI, Go GOPROXY and Cargo still return 501 |
 | UI | Dashboard is a placeholder; no Admin UI |
 | Tests | npm CLI e2e requires network and runs in CI; no load or crash-recovery suite |
@@ -132,8 +145,8 @@ PyPI, Go and Cargo routes are still HTTP 501 placeholders.
 ## Next steps
 
 ### P1 — reliability and security
-1. Audit/repair endpoint for missing or corrupt objects, with metrics.
-2. Admin UI groundwork: repository and token management pages.
+1. Admin UI groundwork: repository, token and maintenance pages.
+2. Metrics for npm cache hit/miss and upstream latency.
 
 ### P2 — protocol coverage
 3. PyPI Proxy (metadata + files), then Cargo Sparse Registry/publishing.

@@ -68,6 +68,21 @@ impl StorageGcReport {
     }
 }
 
+/// Result of an audit-and-repair pass. `audit` is the state observed before any
+/// repair, so the action counters and `unrepaired` describe what changed.
+#[derive(Debug, Default, serde::Serialize)]
+pub struct StorageRepairReport {
+    pub audit: StorageAuditReport,
+    pub pruned_catalog_rows: u64,
+    pub removed_objects: u64,
+    pub repaired_storage_keys: u64,
+    pub swept_orphan_objects: u64,
+    pub removed_temporary_files: u64,
+    pub skipped_young_objects: u64,
+    pub unrepaired: Vec<String>,
+    pub failures: Vec<String>,
+}
+
 #[derive(Debug, Error)]
 pub enum StorageError {
     #[error("invalid SHA-256 digest")]
@@ -430,6 +445,220 @@ impl FilesystemBlobStorage {
         report.temporary_files.sort();
         Ok(report)
     }
+
+    /// Audits the catalog and repairs what can be repaired safely.
+    ///
+    /// A blob whose catalog row no longer matches the filesystem is deleted,
+    /// together with its object file, only when nothing references it.
+    /// Referenced breakage is reported in `unrepaired` because the bytes cannot
+    /// be restored and deleting them would break protocol caches. A wrong
+    /// `storage_key` is repointed when the expected object verifies. Orphan
+    /// objects and `.tmp` leftovers are removed only after `grace`.
+    pub async fn repair(&self, grace: Duration) -> Result<StorageRepairReport, StorageError> {
+        let audit = self.audit().await?;
+        let mut report = StorageRepairReport { audit, ..Default::default() };
+
+        let broken: Vec<String> = report
+            .audit
+            .missing_objects
+            .iter()
+            .chain(&report.audit.corrupt_objects)
+            .cloned()
+            .collect();
+        for digest in broken {
+            self.repair_blob(&digest, &mut report).await;
+        }
+
+        // A repointed row (or a concurrent publish) can make an entry from the
+        // audit snapshot live again, so re-read the catalog before sweeping.
+        let catalogued: HashSet<String> =
+            sqlx::query_scalar::<_, String>("SELECT storage_key FROM blobs")
+                .fetch_all(&self.db)
+                .await?
+                .into_iter()
+                .collect();
+        for relative in report.audit.orphan_objects.clone() {
+            if catalogued.contains(&relative) {
+                continue;
+            }
+            let path = self.root.join(&relative);
+            if !old_enough(&path, grace, &mut report).await {
+                continue;
+            }
+            match fs::remove_file(&path).await {
+                Ok(()) => report.swept_orphan_objects += 1,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => report
+                    .failures
+                    .push(format!("failed to remove orphan {relative}: {error}")),
+            }
+        }
+
+        for name in report.audit.temporary_files.clone() {
+            let path = self.root.join(".tmp").join(&name);
+            if !old_enough(&path, grace, &mut report).await {
+                continue;
+            }
+            match fs::remove_file(&path).await {
+                Ok(()) => report.removed_temporary_files += 1,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => report
+                    .failures
+                    .push(format!("failed to remove temporary file {name}: {error}")),
+            }
+        }
+
+        Ok(report)
+    }
+
+    async fn repair_blob(&self, digest: &str, report: &mut StorageRepairReport) {
+        let row = match sqlx::query_as::<_, BlobMetadata>(
+            "SELECT digest, size, storage_key, content_type, created_at FROM blobs WHERE digest = ?",
+        )
+        .bind(digest)
+        .fetch_optional(&self.db)
+        .await
+        {
+            Ok(Some(row)) => row,
+            Ok(None) => return,
+            Err(error) => {
+                report
+                    .failures
+                    .push(format!("failed to load blob {digest}: {error}"));
+                return;
+            }
+        };
+
+        let parsed = match Digest::parse(&row.digest) {
+            Ok(value) => value,
+            Err(_) => {
+                report.unrepaired.push(row.digest);
+                return;
+            }
+        };
+        let expected_key = storage_key_for(parsed.as_str());
+        if row.storage_key != expected_key {
+            let expected_path = self.root.join(&expected_key);
+            if let Ok((actual, size)) = hash_file(&expected_path).await
+                && actual == parsed.as_str()
+                && row.size >= 0
+                && size == row.size as u64
+            {
+                match sqlx::query("UPDATE blobs SET storage_key = ? WHERE digest = ?")
+                    .bind(&expected_key)
+                    .bind(&row.digest)
+                    .execute(&self.db)
+                    .await
+                {
+                    Ok(_) => report.repaired_storage_keys += 1,
+                    Err(error) => report.failures.push(format!(
+                        "failed to repoint storage key for {}: {error}",
+                        row.digest
+                    )),
+                }
+                return;
+            }
+        }
+
+        match blob_referenced(&self.db, &row.digest).await {
+            Ok(true) => {
+                report.unrepaired.push(row.digest);
+                return;
+            }
+            Ok(false) => {}
+            Err(error) => {
+                report.failures.push(format!(
+                    "failed to check owners of {}: {error}",
+                    row.digest
+                ));
+                return;
+            }
+        }
+
+        // Ownership is re-checked inside DELETE, so a concurrent reference wins.
+        match sqlx::query(UNREFERENCED_BLOB_DELETE)
+            .bind(&row.digest)
+            .execute(&self.db)
+            .await
+        {
+            Ok(result) if result.rows_affected() == 0 => return,
+            Ok(_) => report.pruned_catalog_rows += 1,
+            Err(error) => {
+                report.failures.push(format!(
+                    "failed to prune catalog row {}: {error}",
+                    row.digest
+                ));
+                return;
+            }
+        }
+
+        let Some(path) = safe_storage_path(&self.root, &row.storage_key) else {
+            report.failures.push(format!(
+                "refusing to delete unsafe storage key for {}",
+                row.digest
+            ));
+            return;
+        };
+        match fs::remove_file(path).await {
+            Ok(()) => report.removed_objects += 1,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => report
+                .failures
+                .push(format!("failed to remove object {}: {error}", row.storage_key)),
+        }
+    }
+}
+
+const UNREFERENCED_BLOB_DELETE: &str = "DELETE FROM blobs WHERE digest = ? \
+    AND NOT EXISTS (SELECT 1 FROM blob_references r WHERE r.digest = blobs.digest) \
+    AND NOT EXISTS (SELECT 1 FROM artifacts a WHERE a.digest = blobs.digest) \
+    AND NOT EXISTS (SELECT 1 FROM npm_tarball_cache t WHERE t.digest = blobs.digest)";
+
+async fn blob_referenced(db: &SqlitePool, digest: &str) -> Result<bool, sqlx::Error> {
+    let referenced: i64 = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM blob_references WHERE digest = ?) \
+            OR EXISTS (SELECT 1 FROM artifacts WHERE digest = ?) \
+            OR EXISTS (SELECT 1 FROM npm_tarball_cache WHERE digest = ?)",
+    )
+    .bind(digest)
+    .bind(digest)
+    .bind(digest)
+    .fetch_one(db)
+    .await?;
+    Ok(referenced != 0)
+}
+
+/// Rejects absolute paths and `..` so a corrupted catalog row can never make
+/// maintenance delete outside the storage root.
+fn safe_storage_path(root: &Path, key: &str) -> Option<PathBuf> {
+    let relative = Path::new(key);
+    if relative.is_absolute()
+        || relative
+            .components()
+            .any(|component| !matches!(component, std::path::Component::Normal(_)))
+    {
+        return None;
+    }
+    Some(root.join(relative))
+}
+
+/// Age check used by repair sweeps; counts skipped young files instead of
+/// failing the whole pass.
+async fn old_enough(path: &Path, grace: Duration, report: &mut StorageRepairReport) -> bool {
+    match expired(path, grace).await {
+        Ok(true) => true,
+        Ok(false) => {
+            report.skipped_young_objects += 1;
+            false
+        }
+        Err(error) if matches!(&error, StorageError::Io(io_error) if io_error.kind() == io::ErrorKind::NotFound) => false,
+        Err(error) => {
+            report
+                .failures
+                .push(format!("failed to inspect {}: {error}", path.display()));
+            false
+        }
+    }
 }
 
 fn storage_key_for(digest: &str) -> String {
@@ -628,5 +857,103 @@ mod tests {
         let report = storage.collect_garbage(Duration::ZERO).await.unwrap();
         assert_eq!(report.swept_orphan_objects, 1);
         assert!(!path.exists());
+    }
+
+    #[tokio::test]
+    async fn repair_prunes_unreferenced_missing_and_corrupt_blobs() {
+        let (_dir, storage) = test_storage().await;
+
+        let missing = storage.put(&b"missing object"[..], None).await.unwrap();
+        fs::remove_file(storage.root.join(storage_key_for(&missing.digest)))
+            .await
+            .unwrap();
+
+        let corrupt = storage.put(&b"corrupt object"[..], None).await.unwrap();
+        fs::write(storage.root.join(storage_key_for(&corrupt.digest)), b"tampered")
+            .await
+            .unwrap();
+
+        let referenced = storage.put(&b"referenced object"[..], None).await.unwrap();
+        storage
+            .add_reference(&referenced.digest, "test", "owner")
+            .await
+            .unwrap();
+        fs::remove_file(storage.root.join(storage_key_for(&referenced.digest)))
+            .await
+            .unwrap();
+
+        let report = storage.repair(Duration::ZERO).await.unwrap();
+        assert_eq!(report.pruned_catalog_rows, 2, "report: {report:?}");
+        assert_eq!(report.removed_objects, 1);
+        assert_eq!(report.audit.missing_objects.len(), 2);
+        assert_eq!(report.audit.corrupt_objects, vec![corrupt.digest.clone()]);
+        assert_eq!(report.unrepaired, vec![referenced.digest.clone()]);
+        assert!(report.failures.is_empty(), "report: {report:?}");
+        for digest in [&missing.digest, &corrupt.digest] {
+            let rows: i64 = sqlx::query_scalar("SELECT count(*) FROM blobs WHERE digest = ?")
+                .bind(digest)
+                .fetch_one(&storage.db)
+                .await
+                .unwrap();
+            assert_eq!(rows, 0, "pruned row for {digest}");
+        }
+        let kept: i64 = sqlx::query_scalar("SELECT count(*) FROM blobs WHERE digest = ?")
+            .bind(&referenced.digest)
+            .fetch_one(&storage.db)
+            .await
+            .unwrap();
+        assert_eq!(kept, 1, "referenced blob must keep its catalog row");
+    }
+
+    #[tokio::test]
+    async fn repair_repoints_a_wrong_storage_key() {
+        let (_dir, storage) = test_storage().await;
+        let blob = storage.put(&b"moved object"[..], None).await.unwrap();
+        let expected = storage_key_for(&blob.digest);
+        let wrong = format!("sha256/ff/ff/{}", blob.digest);
+        sqlx::query("UPDATE blobs SET storage_key = ? WHERE digest = ?")
+            .bind(&wrong)
+            .bind(&blob.digest)
+            .execute(&storage.db)
+            .await
+            .unwrap();
+
+        let report = storage.repair(Duration::ZERO).await.unwrap();
+        assert_eq!(report.repaired_storage_keys, 1, "report: {report:?}");
+        assert_eq!(report.audit.corrupt_objects, vec![blob.digest.clone()]);
+        assert_eq!(report.pruned_catalog_rows, 0);
+        assert!(report.failures.is_empty(), "report: {report:?}");
+        let key: String = sqlx::query_scalar("SELECT storage_key FROM blobs WHERE digest = ?")
+            .bind(&blob.digest)
+            .fetch_one(&storage.db)
+            .await
+            .unwrap();
+        assert_eq!(key, expected);
+        assert!(storage.exists(&blob.digest).await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn repair_sweeps_orphans_and_temporary_files_only_after_grace() {
+        let (_dir, storage) = test_storage().await;
+        let orphan = storage
+            .root
+            .join(storage_key_for("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"));
+        fs::create_dir_all(orphan.parent().unwrap()).await.unwrap();
+        fs::write(&orphan, b"orphan").await.unwrap();
+        let temporary = storage.root.join(".tmp").join("incomplete.part");
+        fs::write(&temporary, b"partial").await.unwrap();
+
+        let report = storage.repair(Duration::from_secs(3600)).await.unwrap();
+        assert_eq!(report.swept_orphan_objects, 0);
+        assert_eq!(report.removed_temporary_files, 0);
+        assert_eq!(report.skipped_young_objects, 2, "report: {report:?}");
+        assert!(orphan.exists());
+        assert!(temporary.exists());
+
+        let report = storage.repair(Duration::ZERO).await.unwrap();
+        assert_eq!(report.swept_orphan_objects, 1);
+        assert_eq!(report.removed_temporary_files, 1);
+        assert!(!orphan.exists());
+        assert!(!temporary.exists());
     }
 }
