@@ -4,6 +4,7 @@ mod cache;
 mod cargo;
 mod config;
 mod data_plane;
+mod go;
 mod maintenance;
 mod net;
 mod observability;

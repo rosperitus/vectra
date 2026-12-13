@@ -11,24 +11,19 @@ use axum::{
     extract::State,
     http::{HeaderMap, Method, Response, StatusCode, Uri},
 };
-use futures_util::TryStreamExt;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use sqlx::FromRow;
-use std::io;
-use tokio_util::io::StreamReader;
 
 use crate::{
     cache::{CacheConfig, CachePolicy},
     data_plane::{
-        blob_response, document_response, find_single_proxy, load_index, request_base, response, IndexCache,
-        ProxyRepository,
+        blob_response, document_response, fetch_to_blob, find_single_proxy, load_index, request_base, response,
+        IndexCache, ProxyRepository,
     },
     net::ensure_allowed_host,
     observability::{record_cache, CacheResult},
     state::AppState,
-    storage::StorageError,
-    upstream::UpstreamError,
 };
 
 const DEFAULT_INDEX: &str = "https://index.crates.io/";
@@ -198,33 +193,10 @@ async fn serve_crate(
         return response(StatusCode::BAD_GATEWAY, "upstream download host is not allowed");
     }
 
-    let upstream = match state.upstream.execute(&target, || state.http.get(target.clone())).await {
-        Ok(upstream) => upstream,
-        Err(UpstreamError::CircuitOpen) => {
-            return response(StatusCode::SERVICE_UNAVAILABLE, "crate upstream temporarily unavailable");
-        }
-        Err(error) => {
-            tracing::warn!(%error, name, version, "Cargo crate upstream request failed");
-            return response(StatusCode::BAD_GATEWAY, "crate upstream unavailable");
-        }
+    let blob = match fetch_to_blob(state, &target, Some(&checksum)).await {
+        Ok((blob, _)) => blob,
+        Err(response) => return response,
     };
-    if !upstream.status().is_success() {
-        return response(StatusCode::BAD_GATEWAY, "crate upstream returned an error");
-    }
-    let reader = StreamReader::new(upstream.bytes_stream().map_err(io::Error::other));
-    let blob = match state.storage.put(reader, Some(CRATE_CONTENT_TYPE)).await {
-        Ok(blob) => blob,
-        Err(StorageError::Io(_)) => return response(StatusCode::BAD_GATEWAY, "crate stream failed"),
-        Err(error) => {
-            tracing::error!(%error, "failed to store crate");
-            return response(StatusCode::INTERNAL_SERVER_ERROR, "crate storage failed");
-        }
-    };
-    // The stored blob stays unreferenced on a mismatch, so GC reclaims it.
-    if !checksum.eq_ignore_ascii_case(&blob.digest) {
-        tracing::error!(name, version, expected = %checksum, actual = %blob.digest, "crate checksum mismatch");
-        return response(StatusCode::BAD_GATEWAY, "upstream crate does not match the index checksum");
-    }
     if let Err(error) = sqlx::query(
         "INSERT INTO cargo_crate_cache (repository_id, name, version, digest, upstream_url) VALUES (?, ?, ?, ?, ?) \
          ON CONFLICT(repository_id, name, version) DO UPDATE SET digest = excluded.digest, upstream_url = excluded.upstream_url",

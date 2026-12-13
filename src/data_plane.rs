@@ -104,12 +104,8 @@ struct CachedTarball {
 pub fn router() -> Router<AppState> {
     Router::new().route("/npm", any(npm_dispatch)).route("/npm/{*path}", any(npm_dispatch))
         .route("/pypi/{*path}", any(crate::pypi::dispatch))
-        .route("/go", any(not_implemented)).route("/go/{*path}", any(not_implemented))
+        .route("/go/{*path}", any(crate::go::dispatch))
         .route("/cargo/{*path}", any(crate::cargo::dispatch))
-}
-
-async fn not_implemented() -> (StatusCode, &'static str) {
-    (StatusCode::NOT_IMPLEMENTED, "protocol adapter not implemented yet")
 }
 
 async fn npm_dispatch(
@@ -441,6 +437,50 @@ pub(crate) async fn load_index(
     .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     record_cache(format, "index", CacheResult::Miss);
     Ok(document)
+}
+
+/// Downloads `target` through the resilience layer into blob storage and
+/// returns the blob with the upstream `Content-Type`. With `expected_sha256`
+/// a download whose digest differs is refused; its blob stays unreferenced,
+/// so GC reclaims it. Upstream `404`/`410` become `404`, so clients that try
+/// several proxies move on.
+pub(crate) async fn fetch_to_blob(
+    state: &AppState,
+    target: &reqwest::Url,
+    expected_sha256: Option<&str>,
+) -> Result<(crate::storage::BlobMetadata, Option<String>), Response<Body>> {
+    let upstream = match state.upstream.execute(target, || state.http.get(target.clone())).await {
+        Ok(upstream) => upstream,
+        Err(UpstreamError::CircuitOpen) => {
+            return Err(response(StatusCode::SERVICE_UNAVAILABLE, "upstream temporarily unavailable"));
+        }
+        Err(error) => {
+            tracing::warn!(%error, url = %target, "upstream download failed");
+            return Err(response(StatusCode::BAD_GATEWAY, "upstream unavailable"));
+        }
+    };
+    match upstream.status() {
+        StatusCode::NOT_FOUND | StatusCode::GONE => return Err(response(StatusCode::NOT_FOUND, "not found upstream")),
+        status if !status.is_success() => return Err(response(StatusCode::BAD_GATEWAY, "upstream returned an error")),
+        _ => {}
+    }
+    let content_type = upstream.headers().get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).map(str::to_owned);
+    let reader = StreamReader::new(upstream.bytes_stream().map_err(io::Error::other));
+    let blob = match state.storage.put(reader, content_type.as_deref()).await {
+        Ok(blob) => blob,
+        Err(StorageError::Io(_)) => return Err(response(StatusCode::BAD_GATEWAY, "upstream download was interrupted")),
+        Err(error) => {
+            tracing::error!(%error, url = %target, "failed to store upstream download");
+            return Err(response(StatusCode::INTERNAL_SERVER_ERROR, "storage failed"));
+        }
+    };
+    if let Some(expected) = expected_sha256
+        && !expected.eq_ignore_ascii_case(&blob.digest)
+    {
+        tracing::error!(url = %target, expected, actual = %blob.digest, "upstream download does not match its published SHA-256");
+        return Err(response(StatusCode::BAD_GATEWAY, "upstream download does not match the published checksum"));
+    }
+    Ok((blob, content_type))
 }
 
 /// Builds the absolute origin npm clients should use for rewritten tarball URLs.

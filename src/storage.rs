@@ -616,22 +616,24 @@ impl FilesystemBlobStorage {
 
 /// Tables whose rows own a blob through their `digest` column. Every deletion
 /// re-checks all of them inside the `DELETE`, so a concurrent owner wins.
-const OWNER_TABLES: [&str; 5] = [
+const OWNER_TABLES: [&str; 6] = [
     "blob_references",
     "artifacts",
     "npm_tarball_cache",
     "pypi_file_cache",
     "cargo_crate_cache",
+    "go_file_cache",
 ];
 
 /// Proxy caches that also register a `blob_references` row:
 /// `(owner_type, cache table, owner_id expression over that table)`. Such a
 /// reference is stale once its cache row is gone, for example after the
 /// repository was deleted. Other owner types are opaque and never pruned.
-const CACHE_REFERENCES: [(&str, &str, &str); 3] = [
+const CACHE_REFERENCES: [(&str, &str, &str); 4] = [
     ("npm_tarball", "npm_tarball_cache", "repository_id || ':' || package_name || ':' || filename"),
     ("pypi_file", "pypi_file_cache", "repository_id || ':' || project || ':' || filename"),
     ("cargo_crate", "cargo_crate_cache", "repository_id || ':' || name || ':' || version"),
+    ("go_file", "go_file_cache", "repository_id || ':' || path"),
 ];
 
 /// SQL condition: no owner row points at `{blob}.digest`.

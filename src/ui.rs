@@ -79,9 +79,7 @@ pub async fn dashboard(State(state): State<AppState>) -> Html<String> {
 
 async fn require_admin_ui(State(state): State<AppState>, request: Request, next: Next) -> Response {
     let headers = request.headers();
-    let token = auth::token_from_headers(headers)
-        .map(str::to_owned)
-        .or_else(|| cookie_token(headers));
+    let token = auth::token_from_headers(headers).or_else(|| cookie_token(headers));
     match auth::authorize_token(&state, token.as_deref(), None).await {
         Ok(auth::Principal::Admin) => next.run(request).await,
         Ok(auth::Principal::Repository(_)) | Err(auth::AuthError::Forbidden) => message_page(
@@ -714,7 +712,7 @@ fn encode_uri_component(value: &str) -> String {
     encoded
 }
 
-fn decode_uri_component(value: &str) -> String {
+pub(crate) fn decode_uri_component(value: &str) -> String {
     let bytes = value.as_bytes();
     let mut decoded = Vec::with_capacity(bytes.len());
     let mut index = 0;

@@ -78,11 +78,45 @@ pub fn enabled(state: &AppState) -> bool {
     state.config.admin_token.is_some() || state.auth_enabled.load(Ordering::Relaxed)
 }
 
-pub fn token_from_headers(headers: &HeaderMap) -> Option<&str> {
+/// The token from `Authorization: Bearer <token>`, or the password of
+/// `Authorization: Basic` (the user name is ignored). Basic is what the go
+/// command sends from `.netrc` and pip from credentials in an index URL.
+pub fn token_from_headers(headers: &HeaderMap) -> Option<String> {
     let value = headers.get(header::AUTHORIZATION)?.to_str().ok()?;
-    let token = value.strip_prefix("Bearer ").or_else(|| value.strip_prefix("bearer "))?;
-    let token = token.trim();
-    if token.is_empty() { None } else { Some(token) }
+    let (scheme, credentials) = value.trim().split_once(' ')?;
+    let token = if scheme.eq_ignore_ascii_case("bearer") {
+        credentials.trim().to_owned()
+    } else if scheme.eq_ignore_ascii_case("basic") {
+        let decoded = String::from_utf8(base64_decode(credentials.trim())?).ok()?;
+        decoded.split_once(':')?.1.to_owned()
+    } else {
+        return None;
+    };
+    (!token.is_empty()).then_some(token)
+}
+
+/// Standard base64 with optional padding; `None` on any other character.
+fn base64_decode(input: &str) -> Option<Vec<u8>> {
+    let mut out = Vec::with_capacity(input.len() / 4 * 3);
+    let (mut buffer, mut bits) = (0u32, 0u32);
+    for byte in input.trim_end_matches('=').bytes() {
+        let value = match byte {
+            b'A'..=b'Z' => byte - b'A',
+            b'a'..=b'z' => byte - b'a' + 26,
+            b'0'..=b'9' => byte - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            _ => return None,
+        };
+        buffer = (buffer << 6) | u32::from(value);
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((buffer >> bits) as u8);
+            buffer &= (1 << bits) - 1;
+        }
+    }
+    Some(out)
 }
 
 pub fn token_hash(token: &str) -> String {
@@ -109,7 +143,7 @@ pub async fn authorize(
     headers: &HeaderMap,
     repository: Option<&str>,
 ) -> Result<Principal, AuthError> {
-    authorize_token(state, token_from_headers(headers), repository).await
+    authorize_token(state, token_from_headers(headers).as_deref(), repository).await
 }
 
 /// Same as [`authorize`] for a token that did not arrive in an
@@ -308,6 +342,23 @@ mod tests {
         };
         let state = AppState::new(config).await.expect("state");
         (dir, state)
+    }
+
+    #[test]
+    fn reads_bearer_and_basic_credentials() {
+        let with = |value: &str| {
+            let mut headers = HeaderMap::new();
+            headers.insert(header::AUTHORIZATION, value.parse().unwrap());
+            token_from_headers(&headers)
+        };
+        assert_eq!(with("Bearer vct_abc").as_deref(), Some("vct_abc"));
+        assert_eq!(with("bearer  vct_abc ").as_deref(), Some("vct_abc"));
+        // "user:vct_abc" and "go:vct_a:b" (the password may contain colons).
+        assert_eq!(with("Basic dXNlcjp2Y3RfYWJj").as_deref(), Some("vct_abc"));
+        assert_eq!(with("Basic Z286dmN0X2E6Yg==").as_deref(), Some("vct_a:b"));
+        for value in ["Basic dXNlcjo=", "Basic !!!", "Basic dXNlcg==", "Digest abc", "Bearer "] {
+            assert_eq!(with(value), None, "{value}");
+        }
     }
 
     #[tokio::test]

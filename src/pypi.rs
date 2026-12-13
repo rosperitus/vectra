@@ -12,24 +12,19 @@ use axum::{
     extract::State,
     http::{header, HeaderMap, Method, Response, StatusCode, Uri},
 };
-use futures_util::TryStreamExt;
 use serde::Deserialize;
 use serde_json::Value;
 use sqlx::FromRow;
-use std::io;
-use tokio_util::io::StreamReader;
 
 use crate::{
     cache::{CacheConfig, CachePolicy},
     data_plane::{
-        blob_response, document_response, find_single_proxy, load_index, request_base, response, IndexCache,
-        ProxyRepository,
+        blob_response, document_response, fetch_to_blob, find_single_proxy, load_index, request_base, response,
+        IndexCache, ProxyRepository,
     },
     net::ensure_allowed_host,
     observability::{record_cache, CacheResult},
     state::AppState,
-    storage::StorageError,
-    upstream::UpstreamError,
 };
 
 const JSON_TYPE: &str = "application/vnd.pypi.simple.v1+json";
@@ -188,40 +183,10 @@ async fn serve_file(
         return response(StatusCode::BAD_GATEWAY, "upstream file host is not allowed");
     }
 
-    let upstream = match state.upstream.execute(&target, || state.http.get(target.clone())).await {
-        Ok(upstream) => upstream,
-        Err(UpstreamError::CircuitOpen) => {
-            return response(StatusCode::SERVICE_UNAVAILABLE, "file upstream temporarily unavailable");
-        }
-        Err(error) => {
-            tracing::warn!(%error, project, filename, "PyPI file upstream request failed");
-            return response(StatusCode::BAD_GATEWAY, "file upstream unavailable");
-        }
+    let (blob, content_type) = match fetch_to_blob(state, &target, expected_sha256.as_deref()).await {
+        Ok(fetched) => fetched,
+        Err(response) => return response,
     };
-    if !upstream.status().is_success() {
-        return response(StatusCode::BAD_GATEWAY, "file upstream returned an error");
-    }
-    let content_type = upstream
-        .headers()
-        .get(header::CONTENT_TYPE)
-        .and_then(|value| value.to_str().ok())
-        .map(str::to_owned);
-    let reader = StreamReader::new(upstream.bytes_stream().map_err(io::Error::other));
-    let blob = match state.storage.put(reader, content_type.as_deref()).await {
-        Ok(blob) => blob,
-        Err(StorageError::Io(_)) => return response(StatusCode::BAD_GATEWAY, "file stream failed"),
-        Err(error) => {
-            tracing::error!(%error, "failed to store PyPI file");
-            return response(StatusCode::INTERNAL_SERVER_ERROR, "file storage failed");
-        }
-    };
-    // The stored blob stays unreferenced on a mismatch, so GC reclaims it.
-    if let Some(expected) = &expected_sha256
-        && !expected.eq_ignore_ascii_case(&blob.digest)
-    {
-        tracing::error!(project, filename, expected, actual = %blob.digest, "PyPI file hash mismatch");
-        return response(StatusCode::BAD_GATEWAY, "upstream file does not match the published hash");
-    }
     if let Err(error) = sqlx::query(
         "INSERT INTO pypi_file_cache (repository_id, project, filename, digest, upstream_url, content_type) \
          VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(repository_id, project, filename) DO UPDATE SET \

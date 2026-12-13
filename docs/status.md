@@ -14,8 +14,8 @@ Update it whenever a milestone lands.
 Vectra is a Rust modular monolith for a package and artifact registry
 (Axum + Tokio + SQLx/SQLite, filesystem content-addressed storage). Phase 1
 core infrastructure is mostly in place: repositories are managed through a JSON
-API and read-only npm, PyPI and Cargo proxies work end to end with real
-clients. Go routes are still HTTP 501 placeholders.
+API and read-only npm, PyPI, Cargo and Go proxies work end to end with real
+clients.
 
 ## Implemented
 
@@ -25,7 +25,7 @@ clients. Go routes are still HTTP 501 placeholders.
 - [x] SQLite via SQLx with WAL, foreign keys, busy timeout, automatic migrations
 - [x] Migrations `0001_initial`, `0002_blob_references`, `0003_npm_proxy_cache`,
   `0004_npm_metadata_variants`, `0005_auth_tokens`, `0006_pypi_proxy_cache`,
-  `0007_cargo_proxy_cache`
+  `0007_cargo_proxy_cache`, `0008_go_proxy_cache`
 - [x] Prometheus metrics endpoint and structured logging (`RUST_LOG`)
 - [x] Repository management API: list, create, get, update and delete with validation
 - [x] Bearer-token authentication for control and data planes, enabled by
@@ -50,7 +50,7 @@ clients. Go routes are still HTTP 501 placeholders.
 - [x] Deduplication of identical bytes and idempotent blob references
 - [x] Reference-aware garbage collection with grace period and crash-safe
   reconciliation of `blob_references`, `artifacts` and the proxy file caches
-  (`npm_tarball_cache`, `pypi_file_cache`, `cargo_crate_cache`)
+  (`npm_tarball_cache`, `pypi_file_cache`, `cargo_crate_cache`, `go_file_cache`)
 - [x] Background GC worker plus an admin `POST /api/v1/maintenance/gc` trigger
 - [x] Read-only audit (`POST /api/v1/maintenance/audit`): missing, corrupt,
   orphaned and temporary files
@@ -100,10 +100,23 @@ clients. Go routes are still HTTP 501 placeholders.
 - [x] Upstream defaults to crates.io; other registries set `download_url`
   (cargo `dl` template) and downloads stay on its host and port
 
+### Go Proxy (read-only GOPROXY, exactly one repository)
+- [x] `@v/list`, `@latest`, `.info`, `.mod`, `.zip` forwarded with the go
+  command's case escaping, percent-encoded `!` included
+- [x] Mutable answers (`list`, `@latest`, branch `.info`) in the shared index
+  cache; canonical-version files cached as blobs
+- [x] Upstream `404`/`410` answered as `404`; `sumdb` paths `404` so the go
+  command uses the checksum database directly
+
+### Shared data plane
+- [x] `Authorization: Basic` with the token as password, for pip and go
+- [x] One index cache (`load_index`) and one upstream-to-blob download with
+  optional SHA-256 check (`fetch_to_blob`) shared by PyPI, Cargo and Go
+
 ### Verification performed
-- `cargo build`, `cargo check`, `cargo test` pass; 64 unit tests green
-  (11 storage, GC and repair, 7 upstream resilience, 7 npm adapter, 5 PyPI adapter, 4 Cargo adapter,
-  3 cache policy, 3 upstream network policy, 7 authentication, 9 repository,
+- `cargo build`, `cargo check`, `cargo test` pass; 68 unit tests green
+  (11 storage, GC and repair, 7 upstream resilience, 7 npm adapter, 5 PyPI adapter, 4 Cargo adapter, 3 Go adapter,
+  3 cache policy, 3 upstream network policy, 8 authentication, 9 repository,
   token and maintenance API, 1 observability, 7 admin UI) plus one gated npm
   CLI end-to-end test
 - Real upstream `registry.npmjs.org`: metadata 200, `If-None-Match` 304,
@@ -117,6 +130,15 @@ clients. Go routes are still HTTP 501 placeholders.
   entirely from Vectra's cache. With auth on, `cargo fetch` succeeds with
   `CARGO_REGISTRIES_VECTRA_TOKEN="Bearer <repository token>"` and gets 401 with
   a wrong token
+- Real `go get` and `go run` of a module depending on
+  `github.com/BurntSushi/toml` (case escaping) and `golang.org/x/text` with
+  `GOPROXY` pointing at Vectra; after `go clean -modcache` everything was served
+  from Vectra's cache. The live run found that the go command percent-encodes
+  `!`, now covered by a test
+- Basic credentials: `pip install` with a repository token in the index URL
+  succeeds under auth; the same scheme with another repository's token gets
+  403. The go command refuses credentials over plain HTTP (its own policy), so
+  authenticated Go access was not run end to end
 - Real `npm install left-pad` and `npm install @isaacs/string-locale-compare`
   succeed through the proxy; second requests are served from the cache
 - Repository API: create 201, list/get 200, patch 200, delete 204, duplicate 409,
@@ -191,9 +213,9 @@ clients. Go routes are still HTTP 501 placeholders.
 | SSRF | IP-based egress filtering only: no allowlist per upstream, no proxy/egress firewall, and the private-address check can be disabled process-wide |
 | Resilience | Retries, circuits and concurrency limits are per process and keyed by `host:port`; no cross-node coordination, health checks or request hedging |
 | npm | Exactly one npm proxy repository supported; a second one yields 503 |
-| Deletion | Repository deletion cascades metadata; blob bytes become collectable only after the grace period, and generic owner types other than `npm_tarball`, `pypi_file` and `cargo_crate` are never reference-pruned |
+| Deletion | Repository deletion cascades metadata; blob bytes become collectable only after the grace period, and generic owner types other than `npm_tarball`, `pypi_file`, `cargo_crate` and `go_file` are never reference-pruned |
 | Integrity | Audit/repair cannot restore missing or corrupt bytes: referenced breakage is reported as unrepaired and left in place, and repair has to re-hash every catalogued object |
-| Protocols | Go GOPROXY still returns 501; Cargo is proxy-only (no publish, yank, owners or search API, upstream `config.json` not read); PyPI is proxy-only: no upload, hosted repository, PEP 658 metadata files or root project list, and the upstream must support PEP 691 JSON |
+| Protocols | Go is proxy-only, does not proxy the checksum database and needs HTTPS for authenticated clients; Cargo is proxy-only (no publish, yank, owners or search API, upstream `config.json` not read); PyPI is proxy-only: no upload, hosted repository, PEP 658 metadata files or root project list, and the upstream must support PEP 691 JSON |
 | UI | No user accounts or CSRF tokens; the session cookie carries the admin token and HTMX is not used yet |
 | Auth limit | Keyed by the TCP peer and kept per process: behind a reverse proxy all clients share one budget, and a restart resets the counters |
 | Tests | npm CLI e2e requires network and runs in CI; no load or crash-recovery suite |
@@ -205,21 +227,20 @@ clients. Go routes are still HTTP 501 placeholders.
 Done; see "Known limitations and gaps" for what remains.
 
 ### P2 — protocol coverage
-1. Go GOPROXY-compatible proxy.
-2. Cargo and PyPI publishing (hosted repositories).
-3. npm Hosted and Group repositories once publishing and auth exist.
+1. Cargo and PyPI publishing (hosted repositories).
+2. npm Hosted and Group repositories once publishing and auth exist.
 
 ### P3 — management and production
-4. RBAC, audit logs and OIDC.
-5. Backup/restore, retention, load tests, benchmark against Nexus/Verdaccio.
-6. PostgreSQL backend and S3-compatible storage for clustered deployments.
+3. RBAC, audit logs and OIDC.
+4. Backup/restore, retention, load tests, benchmark against Nexus/Verdaccio.
+5. PostgreSQL backend and S3-compatible storage for clustered deployments.
 
 ## Phase map (from `docs/vectra-technical-specification.md`)
 
 | Phase | Scope | Status |
 |---|---|---|
 | 1 | Core infrastructure (server, router, storage, repos API, auth, metrics, logging, Docker) | Mostly done; shared cache engine and Admin UI missing |
-| 2 | npm / PyPI / Go / Cargo ecosystems | npm, PyPI and Cargo read-only proxies done; Go pending |
+| 2 | npm / PyPI / Go / Cargo ecosystems | Read-only proxies for all four done; publishing and hosted repositories pending |
 | 3 | Performance and reliability | Not started (per-key coalescing exists) |
 | 4 | Management and production hardening | Not started |
 | 5 | Maven, OCI, NuGet | Not started |
