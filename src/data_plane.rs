@@ -13,7 +13,7 @@ use std::io;
 use sha2::Digest;
 use tokio_util::io::{ReaderStream, StreamReader};
 
-use crate::{cache::{CacheConfig, CachePolicy}, net::ensure_allowed_host, state::AppState, storage::StorageError};
+use crate::{cache::{CacheConfig, CachePolicy}, net::ensure_allowed_host, state::AppState, storage::StorageError, upstream::UpstreamError};
 
 #[derive(Debug, Deserialize)]
 struct RepositoryConfig {
@@ -243,22 +243,35 @@ async fn load_metadata(
     // npm expects scoped package names as one escaped path segment.
     let upstream_path = package.replace('/', "%2F");
     let url = upstream.join(&upstream_path).map_err(|_| StatusCode::BAD_REQUEST)?;
-    let mut request = state.http.get(url);
-    if let Some(accept) = variant.upstream_accept() {
-        request = request.header(header::ACCEPT, accept);
-    }
-    if let Some(value) = &cached {
-        if let Some(etag) = &value.etag { request = request.header(header::IF_NONE_MATCH, etag); }
-        if let Some(last_modified) = &value.last_modified { request = request.header(header::IF_MODIFIED_SINCE, last_modified); }
-    }
-    let response = match request.send().await {
+    let accept = variant.upstream_accept();
+    let etag = cached.as_ref().and_then(|value| value.etag.clone());
+    let last_modified = cached.as_ref().and_then(|value| value.last_modified.clone());
+    let build = || {
+        let mut request = state.http.get(url.clone());
+        if let Some(accept) = accept {
+            request = request.header(header::ACCEPT, accept);
+        }
+        if let Some(etag) = &etag {
+            request = request.header(header::IF_NONE_MATCH, etag);
+        }
+        if let Some(last_modified) = &last_modified {
+            request = request.header(header::IF_MODIFIED_SINCE, last_modified);
+        }
+        request
+    };
+    let response = match state.upstream.execute(&url, build).await {
         Ok(value) => value,
         Err(error) => {
+            let status = if matches!(error, UpstreamError::CircuitOpen) {
+                StatusCode::SERVICE_UNAVAILABLE
+            } else {
+                StatusCode::BAD_GATEWAY
+            };
             tracing::warn!(%error, package, "npm metadata upstream request failed");
             return if policy.stale_on_error {
-                cached.map(|v| v.metadata_json).ok_or(StatusCode::BAD_GATEWAY)
+                cached.map(|v| v.metadata_json).ok_or(status)
             } else {
-                Err(StatusCode::BAD_GATEWAY)
+                Err(status)
             };
         }
     };
@@ -349,7 +362,20 @@ async fn serve_tarball(
     if !tarball_url_allowed(&settings.upstream, &target) {
         return response(StatusCode::BAD_GATEWAY, "upstream tarball host is not allowed");
     }
-    let upstream_response = match state.http.get(target.clone()).send().await { Ok(v) => v, Err(_) => return response(StatusCode::BAD_GATEWAY, "tarball upstream unavailable") };
+    let upstream_response = match state
+        .upstream
+        .execute(&target, || state.http.get(target.clone()))
+        .await
+    {
+        Ok(value) => value,
+        Err(UpstreamError::CircuitOpen) => {
+            return response(StatusCode::SERVICE_UNAVAILABLE, "tarball upstream temporarily unavailable");
+        }
+        Err(error) => {
+            tracing::warn!(%error, "npm tarball upstream request failed");
+            return response(StatusCode::BAD_GATEWAY, "tarball upstream unavailable");
+        }
+    };
     if !upstream_response.status().is_success() { return response(StatusCode::BAD_GATEWAY, "tarball upstream returned an error"); }
     let content_type = upstream_response.headers().get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).map(str::to_owned);
     let stream = upstream_response.bytes_stream().map_err(io::Error::other);

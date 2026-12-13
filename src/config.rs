@@ -10,6 +10,11 @@ pub struct Config {
     pub gc_enabled: bool,
     pub gc_grace_seconds: u64,
     pub gc_interval_seconds: u64,
+    pub upstream_concurrency: usize,
+    pub upstream_retries: usize,
+    pub upstream_retry_base_ms: u64,
+    pub upstream_circuit_threshold: u32,
+    pub upstream_circuit_cooldown_seconds: u64,
 }
 
 impl Config {
@@ -28,6 +33,11 @@ impl Config {
             gc_enabled: env_flag_or("VECTRA_GC_ENABLED", true),
             gc_grace_seconds: env_u64("VECTRA_GC_GRACE_SECONDS", 3600),
             gc_interval_seconds: env_u64("VECTRA_GC_INTERVAL_SECONDS", 3600),
+            upstream_concurrency: env_u64("VECTRA_UPSTREAM_CONCURRENCY", 32) as usize,
+            upstream_retries: env_u64("VECTRA_UPSTREAM_RETRIES", 2) as usize,
+            upstream_retry_base_ms: env_u64("VECTRA_UPSTREAM_RETRY_BASE_MS", 100),
+            upstream_circuit_threshold: env_u64("VECTRA_UPSTREAM_CIRCUIT_THRESHOLD", 5) as u32,
+            upstream_circuit_cooldown_seconds: env_u64("VECTRA_UPSTREAM_CIRCUIT_COOLDOWN_SECONDS", 30),
         }
     }
 }

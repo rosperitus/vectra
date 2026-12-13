@@ -13,6 +13,7 @@ Initial Rust service scaffold for the Vectra package and artifact registry.
 - Reference-aware garbage collection with a grace period, orphan sweep and crash-safe reconciliation
 - Read-only storage audit: verifies catalogued objects and reports missing, corrupt, orphaned and temporary files
 - Initial read-only npm Proxy adapter with metadata and tarball caching
+- Upstream resilience: bounded retries with jitter, per-host circuit breaker and concurrency limits
 - Bearer-token authentication with admin and repository-scoped API tokens
 - Route boundaries for PyPI, Go Modules and Cargo (still placeholders)
 - Dockerfile and Docker Compose deployment with persistent `/data` volume
@@ -137,12 +138,17 @@ The named `vectra_data` volume persists both the SQLite database and artifact st
 | `VECTRA_GC_ENABLED` | `true` | Run the background garbage-collection worker |
 | `VECTRA_GC_GRACE_SECONDS` | `3600` | Age before an unreferenced object may be deleted |
 | `VECTRA_GC_INTERVAL_SECONDS` | `3600` | Delay between background collection passes |
+| `VECTRA_UPSTREAM_CONCURRENCY` | `32` | Concurrent requests per upstream `host:port` |
+| `VECTRA_UPSTREAM_RETRIES` | `2` | Extra attempts for transient upstream failures |
+| `VECTRA_UPSTREAM_RETRY_BASE_MS` | `100` | Base delay for exponential retry backoff |
+| `VECTRA_UPSTREAM_CIRCUIT_THRESHOLD` | `5` | Consecutive failed requests before the circuit opens |
+| `VECTRA_UPSTREAM_CIRCUIT_COOLDOWN_SECONDS` | `30` | Open period before one half-open probe is allowed |
 | `RUST_LOG` | `info` | Logging filter |
 
 ## Layout
 
 ```text
-src/{main,config,state,api,auth,data_plane,net,storage,maintenance,cache,observability,ui}.rs
+src/{main,config,state,api,auth,data_plane,net,upstream,storage,maintenance,cache,observability,ui}.rs
 migrations/{0001_initial,0002_blob_references,0003_npm_proxy_cache,0004_npm_metadata_variants,0005_auth_tokens}.sql
 deployments/compose/docker-compose.yml
 docs/{status,architecture,storage-engine,vectra-technical-specification}.md
@@ -152,7 +158,7 @@ tests/npm_cli.rs
 ```
 
 ## Next implementation steps
-1. Upstream resilience: retries, circuit breaking, per-upstream concurrency limits.
+1. Admin audit/repair endpoint for missing or corrupt objects, with metrics.
 2. Implement Cargo sparse registry and Go GOPROXY, then PyPI adapter.
 
 ## Tests
@@ -175,6 +181,8 @@ Metadata is cached per `Accept` representation (default, full, abbreviated) with
 
 Upstream requests go through a dedicated DNS resolver that drops private, loopback, link-local, multicast and documentation addresses, and validates the addresses returned to the connector, which blocks DNS rebinding. Tarball URLs from metadata are accepted only when they use HTTPS, the configured upstream host and port, and no embedded credentials. Set `VECTRA_ALLOW_PRIVATE_UPSTREAMS=1` to relax the address policy when proxying an internal registry.
 
+Every outbound request (metadata and tarball) is wrapped by the resilience layer. Transient transport errors and `408`, `429`, `500`, `502`, `503` and `504` responses are retried with exponential backoff and jitter; `Retry-After` is honoured up to 10 seconds. A `host:port` gets one circuit breaker: after `VECTRA_UPSTREAM_CIRCUIT_THRESHOLD` consecutive failed requests the circuit opens for the cooldown, requests fail fast, and a single half-open probe decides whether to close it again. Concurrency is bounded per `host:port` with `VECTRA_UPSTREAM_CONCURRENCY` permits. While a circuit is open, metadata and tarball requests return `503` (or stale cached metadata when enabled) instead of hammering the upstream.
+
 Tarball URLs in metadata are rewritten to absolute URLs pointing at Vectra. The origin is taken from the request `Host` header and `X-Forwarded-Proto` (default `http`), so a reverse proxy that terminates TLS must forward both headers.
 
 ### Cache policy
@@ -190,4 +198,4 @@ The repository `config.cache` object tunes the metadata cache:
 
 Stale metadata is served after a transport failure or a 5xx response only when `stale_on_error` is enabled. Values are clamped when read from storage and rejected by the repository API when out of range. Tarball responses stay immutable (`max-age=31536000`) because their blob digest cannot change; there is no size-based eviction yet.
 
-This is still not production-complete: size-based eviction is not implemented, the SSRF policy is IP-based without a per-upstream allowlist, upstream retries and circuit breaking are missing, and upstream tarball host policy is intentionally restrictive. Run `cargo check` and `cargo test` in an environment with stable Rust before deployment.
+This is still not production-complete: size-based eviction is not implemented, the SSRF policy is IP-based without a per-upstream allowlist, resilience state is per process, and upstream tarball host policy is intentionally restrictive. Run `cargo check` and `cargo test` in an environment with stable Rust before deployment.

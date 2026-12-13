@@ -540,6 +540,11 @@ mod tests {
             gc_enabled: false,
             gc_grace_seconds: 0,
             gc_interval_seconds: 3600,
+            upstream_concurrency: 8,
+            upstream_retries: 0,
+            upstream_retry_base_ms: 1,
+            upstream_circuit_threshold: 5,
+            upstream_circuit_cooldown_seconds: 30,
         };
         let state = AppState::new(config).await.expect("state");
         let app = router(&state).with_state(state.clone());

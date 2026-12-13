@@ -9,6 +9,7 @@ mod observability;
 mod state;
 mod storage;
 mod ui;
+mod upstream;
 
 use axum::{routing::get, Router};
 use std::net::SocketAddr;

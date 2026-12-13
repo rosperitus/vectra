@@ -6,7 +6,8 @@ Update it whenever a milestone lands.
 - Last updated: 2026-12-13
 - Branch: `main`
 - Recent commits: `e7c3406` npm CLI e2e and CI, followed by upstream hardening,
-  `Accept`-variant caching and the bearer-token authentication foundation
+  `Accept`-variant caching, bearer-token authentication, reference-aware garbage
+  collection and upstream resilience
 
 ## Summary
 
@@ -61,12 +62,15 @@ PyPI, Go and Cargo routes are still HTTP 501 placeholders.
 - [x] DNS resolver rejects private, loopback, link-local and special-use addresses
 - [x] Tarball URL policy checks scheme, host, port and credentials
 - [x] `VECTRA_ALLOW_PRIVATE_UPSTREAMS` escape hatch for internal registries
+- [x] Bounded retries with exponential backoff and jitter; `Retry-After` honoured
+- [x] Per-`host:port` circuit breaker with a single half-open probe
+- [x] Per-`host:port` concurrency limit shared by metadata and tarball requests
 
 ### Verification performed
-- `cargo build`, `cargo check`, `cargo test` pass; 32 unit tests green
-  (7 storage and GC, 7 npm adapter, 3 cache policy, 3 upstream network policy,
-  5 authentication, 7 repository, token and maintenance API) plus one gated
-  npm CLI end-to-end test
+- `cargo build`, `cargo check`, `cargo test` pass; 39 unit tests green
+  (7 storage and GC, 7 upstream resilience, 7 npm adapter, 3 cache policy,
+  3 upstream network policy, 5 authentication, 7 repository, token and
+  maintenance API) plus one gated npm CLI end-to-end test
 - Real upstream `registry.npmjs.org`: metadata 200, `If-None-Match` 304,
   unknown package 404, `POST` 405, `../etc/passwd` 400, scoped package 200
 - Real `npm install left-pad` and `npm install @isaacs/string-locale-compare`
@@ -101,6 +105,13 @@ PyPI, Go and Cargo routes are still HTTP 501 placeholders.
   `VECTRA_ALLOW_PRIVATE_UPSTREAMS=1` accepts it again
 - A tarball URL that changes host, port or carries credentials is rejected with
   502 instead of being fetched
+- Resilience runtime with an unreachable upstream and 2 retries: the first two
+  requests take ~140–180 ms (attempts plus backoff) and return 502, while the
+  request after the circuit opens returns 503 in ~10 ms; after the cooldown a
+  half-open probe reaches the upstream again, fails, and reopens the circuit
+- Resilience unit tests cover retrying transient 5xx, opening the circuit,
+  half-open single-probe semantics, bounded backoff, status classification and
+  the concurrency semaphore
 
 ## Known limitations and gaps
 
@@ -110,6 +121,7 @@ PyPI, Go and Cargo routes are still HTTP 501 placeholders.
 | Auth | Bearer tokens only: no user accounts, RBAC, OIDC, token expiry or rotation; repository tokens are read-only |
 | Cache | Metadata TTL, byte cap and client max-age are configurable; no size-based eviction or shared cache engine |
 | SSRF | IP-based egress filtering only: no allowlist per upstream, no proxy/egress firewall, and the private-address check can be disabled process-wide |
+| Resilience | Retries, circuits and concurrency limits are per process and keyed by `host:port`; no cross-node coordination, health checks or request hedging |
 | npm | Exactly one npm proxy repository supported; a second one yields 503 |
 | Deletion | Repository deletion cascades metadata; blob bytes become collectable only after the grace period, and generic owner types other than `npm_tarball` are never reference-pruned |
 | Protocols | PyPI, Go GOPROXY and Cargo still return 501 |
@@ -120,9 +132,8 @@ PyPI, Go and Cargo routes are still HTTP 501 placeholders.
 ## Next steps
 
 ### P1 — reliability and security
-1. Upstream resilience: retries with jitter, circuit breaking and per-upstream
-   concurrency limits.
-2. Audit/repair endpoint for missing or corrupt objects, with metrics.
+1. Audit/repair endpoint for missing or corrupt objects, with metrics.
+2. Admin UI groundwork: repository and token management pages.
 
 ### P2 — protocol coverage
 3. PyPI Proxy (metadata + files), then Cargo Sparse Registry/publishing.
@@ -130,7 +141,7 @@ PyPI, Go and Cargo routes are still HTTP 501 placeholders.
 5. npm Hosted and Group repositories once publishing and auth exist.
 
 ### P3 — management and production
-6. Admin UI (SSR + HTMX), RBAC, audit logs, upstream configuration.
+6. RBAC, audit logs and OIDC.
 7. Backup/restore, retention, load tests, benchmark against Nexus/Verdaccio.
 8. PostgreSQL backend and S3-compatible storage for clustered deployments.
 

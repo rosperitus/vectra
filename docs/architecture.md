@@ -10,6 +10,7 @@ Vectra is a modular monolith. Control Plane and Data Plane are separate logical 
 - Metadata database: SQLite through SQLx.
 - Artifact storage: filesystem-backed, content-addressed SHA-256 blobs with streaming writes and atomic publication.
 - Metrics: Prometheus endpoint.
+- Upstream resilience: bounded retries, per-host circuit breaker and concurrency limits.
 
 ## Database policy
 
