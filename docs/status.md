@@ -40,6 +40,9 @@ PyPI, Go and Cargo routes are still HTTP 501 placeholders.
 - [x] Streaming writes in 256 KiB chunks with incremental SHA-256
 - [x] `fsync` + atomic hard-link publish + read-back verification
 - [x] Deduplication of identical bytes and idempotent blob references
+- [x] Reference-aware garbage collection with grace period and crash-safe
+  reconciliation of `blob_references`, `artifacts` and `npm_tarball_cache`
+- [x] Background GC worker plus an admin `POST /api/v1/maintenance/gc` trigger
 - [x] Read-only audit: missing, corrupt, orphaned and temporary files
 - [x] No generic unauthenticated blob endpoint (bytes served only by adapters)
 
@@ -60,10 +63,10 @@ PyPI, Go and Cargo routes are still HTTP 501 placeholders.
 - [x] `VECTRA_ALLOW_PRIVATE_UPSTREAMS` escape hatch for internal registries
 
 ### Verification performed
-- `cargo build`, `cargo check`, `cargo test` pass; 27 unit tests green
-  (3 storage, 7 npm adapter, 3 cache policy, 3 upstream network policy,
-  5 authentication, 6 repository and token API) plus one gated npm CLI
-  end-to-end test
+- `cargo build`, `cargo check`, `cargo test` pass; 32 unit tests green
+  (7 storage and GC, 7 npm adapter, 3 cache policy, 3 upstream network policy,
+  5 authentication, 7 repository, token and maintenance API) plus one gated
+  npm CLI end-to-end test
 - Real upstream `registry.npmjs.org`: metadata 200, `If-None-Match` 304,
   unknown package 404, `POST` 405, `../etc/passwd` 400, scoped package 200
 - Real `npm install left-pad` and `npm install @isaacs/string-locale-compare`
@@ -85,6 +88,12 @@ PyPI, Go and Cargo routes are still HTTP 501 placeholders.
   and differs from the plaintext token
 - Restarting without `VECTRA_ADMIN_TOKEN` but with stored tokens keeps
   enforcement on, and the environment token stops working
+- GC runtime: after deleting the npm repository, a pass with the default
+  3600 s grace pruned the orphaned reference but kept the young blob; a restart
+  with grace 0 and a 1 s interval deleted the blob, an uncatalogued object and
+  a leftover `.tmp` upload
+- GC unit tests cover references, artifacts and npm cache roots, the grace
+  window, missing objects, stale reference pruning and crash recovery
 - Full and abbreviated metadata are cached under separate variants and returned
   with the matching `Content-Type`, `Vary: Accept` and a variant `ETag`
 - An upstream URL pointing at a literal private address is rejected with 422;
@@ -102,7 +111,7 @@ PyPI, Go and Cargo routes are still HTTP 501 placeholders.
 | Cache | Metadata TTL, byte cap and client max-age are configurable; no size-based eviction or shared cache engine |
 | SSRF | IP-based egress filtering only: no allowlist per upstream, no proxy/egress firewall, and the private-address check can be disabled process-wide |
 | npm | Exactly one npm proxy repository supported; a second one yields 503 |
-| Deletion | No physical deletion or GC; audit is read-only |
+| Deletion | Repository deletion cascades metadata; blob bytes become collectable only after the grace period, and generic owner types other than `npm_tarball` are never reference-pruned |
 | Protocols | PyPI, Go GOPROXY and Cargo still return 501 |
 | UI | Dashboard is a placeholder; no Admin UI |
 | Tests | npm CLI e2e requires network and runs in CI; no load or crash-recovery suite |
@@ -111,10 +120,9 @@ PyPI, Go and Cargo routes are still HTTP 501 placeholders.
 ## Next steps
 
 ### P1 — reliability and security
-1. Reference-aware garbage collection with grace period and a crash-safe
-   reconciliation worker covering both `blob_references` and `artifacts`.
-2. Upstream resilience: retries with jitter, circuit breaking and per-upstream
+1. Upstream resilience: retries with jitter, circuit breaking and per-upstream
    concurrency limits.
+2. Audit/repair endpoint for missing or corrupt objects, with metrics.
 
 ### P2 — protocol coverage
 3. PyPI Proxy (metadata + files), then Cargo Sparse Registry/publishing.

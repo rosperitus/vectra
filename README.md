@@ -10,6 +10,7 @@ Initial Rust service scaffold for the Vectra package and artifact registry.
 - SQLite metadata database using SQLx, WAL mode, foreign keys and automatic migrations
 - Filesystem content-addressed blob storage with streaming SHA-256, atomic publish, deduplication and read-back verification
 - SQLite blob catalog and idempotent logical blob references
+- Reference-aware garbage collection with a grace period, orphan sweep and crash-safe reconciliation
 - Read-only storage audit: verifies catalogued objects and reports missing, corrupt, orphaned and temporary files
 - Initial read-only npm Proxy adapter with metadata and tarball caching
 - Bearer-token authentication with admin and repository-scoped API tokens
@@ -101,7 +102,9 @@ stored tokens and unset `VECTRA_ADMIN_TOKEN` to return to open mode.
 
 The filesystem backend stores immutable objects under `VECTRA_STORAGE_PATH/sha256/<2>/<2>/<digest>` and incomplete uploads under `.tmp`. Uploads are streamed in 256 KiB chunks, hashed with SHA-256, fsynced, atomically published with a same-filesystem hard link, and verified before catalog registration. SQLite stores blob metadata and logical references, not artifact bytes. See [docs/storage-engine.md](docs/storage-engine.md).
 
-Physical deletion and orphan cleanup are deliberately deferred until a reference-aware garbage collector and crash-recovery reconciliation worker are implemented.
+Blobs stay alive while any `blob_references` row, `artifacts` row or `npm_tarball_cache` row owns them. The background collector runs at startup and then every `VECTRA_GC_INTERVAL_SECONDS`; it removes a blob only when it is unreferenced and older than `VECTRA_GC_GRACE_SECONDS`. The grace window protects a freshly written object whose owner row has not landed yet.
+
+Garbage collection is crash-safe: the blob row is deleted first, then the file, so a crash never leaves a catalogued object that cannot be downloaded. Files that lost their row, leftover `.tmp` uploads and `npm_tarball` references whose cache row vanished are reconciled on the next pass. Admins can trigger a pass synchronously with `POST /api/v1/maintenance/gc`, which returns the counters (pruned references, deleted blobs and objects, swept orphans, removed temporary files, failures).
 
 ## Run locally
 
@@ -131,12 +134,15 @@ The named `vectra_data` volume persists both the SQLite database and artifact st
 | `VECTRA_DATABASE_PATH` | `./data/vectra.db` | SQLite database file |
 | `VECTRA_ALLOW_PRIVATE_UPSTREAMS` | unset | Allow upstreams on private/loopback addresses (internal registries only) |
 | `VECTRA_ADMIN_TOKEN` | unset | Bootstrap admin bearer token; enables authentication when set |
+| `VECTRA_GC_ENABLED` | `true` | Run the background garbage-collection worker |
+| `VECTRA_GC_GRACE_SECONDS` | `3600` | Age before an unreferenced object may be deleted |
+| `VECTRA_GC_INTERVAL_SECONDS` | `3600` | Delay between background collection passes |
 | `RUST_LOG` | `info` | Logging filter |
 
 ## Layout
 
 ```text
-src/{main,config,state,api,auth,data_plane,net,storage,cache,observability,ui}.rs
+src/{main,config,state,api,auth,data_plane,net,storage,maintenance,cache,observability,ui}.rs
 migrations/{0001_initial,0002_blob_references,0003_npm_proxy_cache,0004_npm_metadata_variants,0005_auth_tokens}.sql
 deployments/compose/docker-compose.yml
 docs/{status,architecture,storage-engine,vectra-technical-specification}.md
@@ -146,9 +152,8 @@ tests/npm_cli.rs
 ```
 
 ## Next implementation steps
-1. Reference-aware garbage collection with a grace period and crash-safe deletion.
-2. Upstream resilience: retries, circuit breaking, per-upstream concurrency limits.
-3. Implement Cargo sparse registry and Go GOPROXY, then PyPI adapter.
+1. Upstream resilience: retries, circuit breaking, per-upstream concurrency limits.
+2. Implement Cargo sparse registry and Go GOPROXY, then PyPI adapter.
 
 ## Tests
 

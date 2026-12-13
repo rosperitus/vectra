@@ -1,7 +1,7 @@
 use axum::{
     extract::{Path, State},
     http::StatusCode,
-    routing::{delete, get},
+    routing::{delete, get, post},
     Json, Router,
 };
 use serde::{Deserialize, Serialize};
@@ -41,6 +41,7 @@ pub fn router(state: &AppState) -> Router<AppState> {
         )
         .route("/tokens", get(list_tokens).post(create_token))
         .route("/tokens/{id}", delete(delete_token))
+        .route("/maintenance/gc", post(run_gc))
         .route_layer(axum::middleware::from_fn_with_state(
             state.clone(),
             crate::auth::require_admin,
@@ -431,6 +432,15 @@ async fn delete_token(
     Ok(StatusCode::NO_CONTENT)
 }
 
+async fn run_gc(
+    State(state): State<AppState>,
+) -> Result<Json<crate::storage::StorageGcReport>, ApiError> {
+    crate::maintenance::run_once(&state).await.map(Json).map_err(|error| {
+        tracing::error!(%error, "garbage collection failed");
+        api_error(StatusCode::INTERNAL_SERVER_ERROR, "garbage collection failed")
+    })
+}
+
 fn validate_name(name: &str) -> Result<(), ApiError> {
     if name.is_empty() {
         return Err(unprocessable("name must not be empty".to_owned()));
@@ -527,6 +537,9 @@ mod tests {
             database_path: dir.path().join("vectra.db").to_string_lossy().into_owned(),
             allow_private_upstreams,
             admin_token: admin_token.map(str::to_owned),
+            gc_enabled: false,
+            gc_grace_seconds: 0,
+            gc_interval_seconds: 3600,
         };
         let state = AppState::new(config).await.expect("state");
         let app = router(&state).with_state(state.clone());
@@ -884,5 +897,21 @@ mod tests {
                 "payload: {payload}, body: {body}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn garbage_collection_endpoint_requires_admin_and_collects() {
+        let admin = "bootstrap-admin";
+        let (_dir, state, app) = test_app_with(Some(admin), false).await;
+        let blob = state.storage.put(&b"unreferenced object"[..], None).await.expect("blob");
+
+        let (status, _) = send(&app, Method::POST, "/maintenance/gc", None).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+        let (status, report) =
+            send_auth(&app, Method::POST, "/maintenance/gc", None, Some(admin)).await;
+        assert_eq!(status, StatusCode::OK, "body: {report}");
+        assert_eq!(report["deleted_blobs"], 1);
+        assert!(!state.storage.exists(&blob.digest).await.expect("exists"));
     }
 }

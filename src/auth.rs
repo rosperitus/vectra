@@ -180,6 +180,9 @@ mod tests {
             database_path: dir.path().join("vectra.db").to_string_lossy().into_owned(),
             allow_private_upstreams: false,
             admin_token: admin_token.map(str::to_owned),
+            gc_enabled: false,
+            gc_grace_seconds: 0,
+            gc_interval_seconds: 3600,
         };
         let state = AppState::new(config).await.expect("state");
         (dir, state)

@@ -3,6 +3,7 @@ mod auth;
 mod cache;
 mod config;
 mod data_plane;
+mod maintenance;
 mod net;
 mod observability;
 mod state;
@@ -20,6 +21,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     observability::init(&config.log_level);
 
     let state = state::AppState::new(config.clone()).await?;
+    if config.gc_enabled {
+        tokio::spawn(maintenance::worker(state.clone()));
+    }
     let app = Router::new()
         .route("/", get(ui::dashboard))
         .route("/health", get(api::health))

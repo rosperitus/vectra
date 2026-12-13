@@ -7,6 +7,9 @@ pub struct Config {
     pub database_path: String,
     pub allow_private_upstreams: bool,
     pub admin_token: Option<String>,
+    pub gc_enabled: bool,
+    pub gc_grace_seconds: u64,
+    pub gc_interval_seconds: u64,
 }
 
 impl Config {
@@ -22,6 +25,9 @@ impl Config {
             database_path: env_or("VECTRA_DATABASE_PATH", "./data/vectra.db"),
             allow_private_upstreams: env_flag("VECTRA_ALLOW_PRIVATE_UPSTREAMS"),
             admin_token: env_optional("VECTRA_ADMIN_TOKEN"),
+            gc_enabled: env_flag_or("VECTRA_GC_ENABLED", true),
+            gc_grace_seconds: env_u64("VECTRA_GC_GRACE_SECONDS", 3600),
+            gc_interval_seconds: env_u64("VECTRA_GC_INTERVAL_SECONDS", 3600),
         }
     }
 }
@@ -38,7 +44,23 @@ fn env_optional(key: &str) -> Option<String> {
 }
 
 fn env_flag(key: &str) -> bool {
+    env_flag_or(key, false)
+}
+
+fn env_flag_or(key: &str, default: bool) -> bool {
     std::env::var(key)
-        .map(|value| matches!(value.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"))
-        .unwrap_or(false)
+        .map(|value| {
+            matches!(
+                value.trim().to_ascii_lowercase().as_str(),
+                "1" | "true" | "yes" | "on"
+            )
+        })
+        .unwrap_or(default)
+}
+
+fn env_u64(key: &str, default: u64) -> u64 {
+    std::env::var(key)
+        .ok()
+        .and_then(|value| value.trim().parse().ok())
+        .unwrap_or(default)
 }

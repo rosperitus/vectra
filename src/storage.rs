@@ -1,6 +1,6 @@
 use sha2::{Digest as _, Sha256};
 use sqlx::SqlitePool;
-use std::{collections::HashSet, io, path::{Path, PathBuf}};
+use std::{collections::HashSet, io, path::{Path, PathBuf}, time::Duration};
 use thiserror::Error;
 use tokio::{fs, io::{AsyncRead, AsyncReadExt, AsyncWriteExt}};
 use uuid::Uuid;
@@ -40,6 +40,32 @@ pub struct StorageAuditReport {
     pub corrupt_objects: Vec<String>,
     pub orphan_objects: Vec<String>,
     pub temporary_files: Vec<String>,
+}
+
+/// Result of a garbage-collection pass. Blobs are only removed when no
+/// `blob_references`, `artifacts` or `npm_tarball_cache` row owns them and they
+/// are older than the grace period.
+#[derive(Debug, Default, serde::Serialize)]
+pub struct StorageGcReport {
+    pub pruned_references: u64,
+    pub deleted_blobs: u64,
+    pub deleted_objects: u64,
+    pub skipped_young_objects: u64,
+    pub skipped_missing_objects: u64,
+    pub swept_orphan_objects: u64,
+    pub removed_temporary_files: u64,
+    pub failures: Vec<String>,
+}
+
+impl StorageGcReport {
+    pub fn changed(&self) -> bool {
+        self.pruned_references > 0
+            || self.deleted_blobs > 0
+            || self.deleted_objects > 0
+            || self.swept_orphan_objects > 0
+            || self.removed_temporary_files > 0
+            || !self.failures.is_empty()
+    }
 }
 
 #[derive(Debug, Error)]
@@ -206,6 +232,135 @@ impl FilesystemBlobStorage {
         Ok(())
     }
 
+    /// Deletes blobs that no owner references and that are older than `grace`,
+    /// then sweeps filesystem objects and temporary files that lost their
+    /// catalog row. The blob row is the commit point: deleting files first
+    /// would leave downloadable rows pointing at nothing, so rows are removed
+    /// first and any leftover file is reclaimed by the orphan sweep on a later
+    /// pass. Every deletion re-checks ownership inside the same statement, so a
+    /// concurrent owner insert wins.
+    pub async fn collect_garbage(&self, grace: Duration) -> Result<StorageGcReport, StorageError> {
+        let modifier = format!("-{} seconds", grace.as_secs());
+        let mut report = StorageGcReport::default();
+
+        // Drop references whose npm tarball cache row disappeared (for example
+        // because the repository was deleted). Other owner types are opaque and
+        // left untouched.
+        let pruned = sqlx::query(
+            "DELETE FROM blob_references WHERE owner_type = 'npm_tarball' AND owner_id NOT IN (SELECT repository_id || ':' || package_name || ':' || filename FROM npm_tarball_cache)",
+        ).execute(&self.db).await?;
+        report.pruned_references = pruned.rows_affected();
+
+        let unreferenced = "NOT EXISTS (SELECT 1 FROM blob_references r WHERE r.digest = b.digest) \
+            AND NOT EXISTS (SELECT 1 FROM artifacts a WHERE a.digest = b.digest) \
+            AND NOT EXISTS (SELECT 1 FROM npm_tarball_cache t WHERE t.digest = b.digest)";
+
+        let young_sql = format!(
+            "SELECT count(*) FROM blobs b WHERE b.created_at > strftime('%Y-%m-%dT%H:%M:%fZ','now', ?) AND {unreferenced}"
+        );
+        report.skipped_young_objects = sqlx::query_scalar::<_, i64>(&young_sql)
+            .bind(&modifier)
+            .fetch_one(&self.db)
+            .await? as u64;
+
+        let candidates_sql = format!(
+            "SELECT b.digest, b.storage_key FROM blobs b WHERE b.created_at <= strftime('%Y-%m-%dT%H:%M:%fZ','now', ?) AND {unreferenced}"
+        );
+        let candidates = sqlx::query_as::<_, (String, String)>(&candidates_sql)
+            .bind(&modifier)
+            .fetch_all(&self.db)
+            .await?;
+
+        let delete_sql = "DELETE FROM blobs WHERE digest = ? AND created_at <= strftime('%Y-%m-%dT%H:%M:%fZ','now', ?) \
+             AND NOT EXISTS (SELECT 1 FROM blob_references r WHERE r.digest = blobs.digest) \
+             AND NOT EXISTS (SELECT 1 FROM artifacts a WHERE a.digest = blobs.digest) \
+             AND NOT EXISTS (SELECT 1 FROM npm_tarball_cache t WHERE t.digest = blobs.digest)";
+        for (digest, storage_key) in candidates {
+            match sqlx::query(delete_sql)
+                .bind(&digest)
+                .bind(&modifier)
+                .execute(&self.db)
+                .await
+            {
+                Ok(result) if result.rows_affected() == 0 => continue,
+                Ok(_) => report.deleted_blobs += 1,
+                Err(error) => {
+                    report.failures.push(format!("failed to delete blob {digest}: {error}"));
+                    continue;
+                }
+            }
+            match fs::remove_file(self.root.join(&storage_key)).await {
+                Ok(()) => report.deleted_objects += 1,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                    report.skipped_missing_objects += 1;
+                }
+                Err(error) => {
+                    // The row is gone, so the next orphan sweep retries the file.
+                    report.failures.push(format!("failed to remove object {storage_key}: {error}"));
+                }
+            }
+        }
+
+        let catalogued: HashSet<String> = sqlx::query_scalar::<_, String>("SELECT storage_key FROM blobs")
+            .fetch_all(&self.db)
+            .await?
+            .into_iter()
+            .collect();
+
+        let mut pending = vec![self.root.join("sha256")];
+        while let Some(directory) = pending.pop() {
+            let mut entries = match fs::read_dir(&directory).await {
+                Ok(entries) => entries,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+                Err(error) => return Err(StorageError::Io(error)),
+            };
+            while let Some(entry) = entries.next_entry().await? {
+                let file_type = entry.file_type().await?;
+                if file_type.is_dir() {
+                    pending.push(entry.path());
+                    continue;
+                }
+                if !file_type.is_file() {
+                    continue;
+                }
+                let relative = entry.path().strip_prefix(&self.root)
+                    .map_err(|error| StorageError::Inconsistent(error.to_string()))?
+                    .to_string_lossy().replace('\\', "/");
+                if catalogued.contains(&relative) {
+                    continue;
+                }
+                if !expired(&entry.path(), grace).await? {
+                    continue;
+                }
+                match fs::remove_file(entry.path()).await {
+                    Ok(()) => report.swept_orphan_objects += 1,
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                    Err(error) => report.failures.push(format!("failed to remove orphan {relative}: {error}")),
+                }
+            }
+        }
+
+        let mut temporary = fs::read_dir(self.root.join(".tmp")).await?;
+        while let Some(entry) = temporary.next_entry().await? {
+            if !entry.file_type().await?.is_file() {
+                continue;
+            }
+            if !expired(&entry.path(), grace).await? {
+                continue;
+            }
+            match fs::remove_file(entry.path()).await {
+                Ok(()) => report.removed_temporary_files += 1,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => report.failures.push(format!(
+                    "failed to remove temporary file {}: {error}",
+                    entry.file_name().to_string_lossy()
+                )),
+            }
+        }
+
+        Ok(report)
+    }
+
     /// Audits the catalog against the filesystem without deleting anything.
     /// The operation reads every catalogued object and is intended for startup
     /// maintenance or an explicit administrative job, not the download path.
@@ -281,6 +436,13 @@ fn storage_key_for(digest: &str) -> String {
     format!("sha256/{}/{}/{}", &digest[0..2], &digest[2..4], digest)
 }
 
+/// True when the file is at least `grace` old, so a just-written object that
+/// has not been catalogued yet is never swept.
+async fn expired(path: &Path, grace: Duration) -> Result<bool, StorageError> {
+    let modified = fs::metadata(path).await?.modified()?;
+    Ok(modified.elapsed().map(|elapsed| elapsed >= grace).unwrap_or(false))
+}
+
 async fn hash_file(path: &Path) -> Result<(String, u64), StorageError> {
     let mut file = fs::File::open(path).await?;
     let mut hasher = Sha256::new();
@@ -306,8 +468,11 @@ mod tests {
         let db_path = dir.path().join("test.db");
         let options = SqliteConnectOptions::new().filename(db_path).create_if_missing(true).foreign_keys(true);
         let db = SqlitePoolOptions::new().max_connections(1).connect_with(options).await.unwrap();
-        sqlx::query("CREATE TABLE blobs (digest TEXT PRIMARY KEY, size INTEGER NOT NULL, storage_key TEXT NOT NULL, content_type TEXT, created_at TEXT NOT NULL DEFAULT 'now')").execute(&db).await.unwrap();
+        sqlx::query("CREATE TABLE blobs (digest TEXT PRIMARY KEY, size INTEGER NOT NULL, storage_key TEXT NOT NULL, content_type TEXT, created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')))").execute(&db).await.unwrap();
         sqlx::query("CREATE TABLE blob_references (digest TEXT NOT NULL REFERENCES blobs(digest) ON DELETE CASCADE, owner_type TEXT NOT NULL, owner_id TEXT NOT NULL, created_at TEXT NOT NULL DEFAULT 'now', PRIMARY KEY(digest, owner_type, owner_id))").execute(&db).await.unwrap();
+        sqlx::query("CREATE TABLE repositories (id TEXT PRIMARY KEY, name TEXT NOT NULL UNIQUE, format TEXT NOT NULL, kind TEXT NOT NULL, config TEXT NOT NULL DEFAULT '{}', created_at TEXT NOT NULL DEFAULT 'now')").execute(&db).await.unwrap();
+        sqlx::query("CREATE TABLE artifacts (id TEXT PRIMARY KEY, repository_id TEXT NOT NULL REFERENCES repositories(id) ON DELETE CASCADE, package_name TEXT NOT NULL, version TEXT, filename TEXT NOT NULL, digest TEXT NOT NULL REFERENCES blobs(digest), created_at TEXT NOT NULL DEFAULT 'now')").execute(&db).await.unwrap();
+        sqlx::query("CREATE TABLE npm_tarball_cache (repository_id TEXT NOT NULL REFERENCES repositories(id) ON DELETE CASCADE, package_name TEXT NOT NULL, filename TEXT NOT NULL, digest TEXT NOT NULL REFERENCES blobs(digest), upstream_url TEXT NOT NULL, content_type TEXT, PRIMARY KEY (repository_id, package_name, filename))").execute(&db).await.unwrap();
         let storage = FilesystemBlobStorage::new(dir.path().join("objects"), db).await.unwrap();
         (dir, storage)
     }
@@ -352,5 +517,116 @@ mod tests {
         let report = storage.audit().await.unwrap();
         assert_eq!(report.missing_objects, vec![blob.digest]);
         assert!(orphan_path.exists());
+    }
+
+    async fn add_repository(storage: &FilesystemBlobStorage, id: &str, name: &str) {
+        sqlx::query("INSERT INTO repositories (id, name, format, kind) VALUES (?, ?, 'npm', 'proxy')")
+            .bind(id).bind(name)
+            .execute(&storage.db).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn gc_keeps_owned_blobs_and_removes_unreferenced_ones() {
+        let (_dir, storage) = test_storage().await;
+        add_repository(&storage, "repo", "repo").await;
+
+        let referenced = storage.put(&b"referenced object"[..], None).await.unwrap();
+        storage.add_reference(&referenced.digest, "test", "owner").await.unwrap();
+
+        let artifact = storage.put(&b"artifact object"[..], None).await.unwrap();
+        sqlx::query("INSERT INTO artifacts (id, repository_id, package_name, filename, digest) VALUES ('a1', 'repo', 'pkg', 'pkg.tgz', ?)")
+            .bind(&artifact.digest).execute(&storage.db).await.unwrap();
+
+        let cached = storage.put(&b"npm cached object"[..], None).await.unwrap();
+        sqlx::query("INSERT INTO npm_tarball_cache (repository_id, package_name, filename, digest, upstream_url) VALUES ('repo', 'pkg', 'pkg.tgz', ?, 'https://registry.npmjs.org/pkg/-/pkg.tgz')")
+            .bind(&cached.digest).execute(&storage.db).await.unwrap();
+        storage.add_reference(&cached.digest, "npm_tarball", "repo:pkg:pkg.tgz").await.unwrap();
+
+        let garbage = storage.put(&b"garbage object"[..], None).await.unwrap();
+        let garbage_path = storage.root.join(storage_key_for(&garbage.digest));
+        assert!(garbage_path.exists());
+
+        let report = storage.collect_garbage(Duration::ZERO).await.unwrap();
+        assert_eq!(report.deleted_blobs, 1, "report: {report:?}");
+        assert_eq!(report.deleted_objects, 1);
+        assert!(!garbage_path.exists());
+        assert!(!storage.exists(&garbage.digest).await.unwrap());
+        for kept in [&referenced, &artifact, &cached] {
+            assert!(storage.exists(&kept.digest).await.unwrap(), "missing {}", kept.digest);
+        }
+        assert!(storage.audit().await.unwrap().orphan_objects.is_empty());
+    }
+
+    #[tokio::test]
+    async fn gc_respects_the_grace_period() {
+        let (_dir, storage) = test_storage().await;
+        let young = storage.put(&b"young object"[..], None).await.unwrap();
+        storage.add_reference(&young.digest, "test", "owner").await.unwrap();
+        let young_garbage = storage.put(&b"young garbage object"[..], None).await.unwrap();
+        let young_garbage_path = storage.root.join(storage_key_for(&young_garbage.digest));
+        let orphan_path = storage.root.join(storage_key_for("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"));
+        fs::create_dir_all(orphan_path.parent().unwrap()).await.unwrap();
+        fs::write(&orphan_path, b"orphan").await.unwrap();
+        let temporary = storage.root.join(".tmp").join("incomplete.part");
+        fs::write(&temporary, b"partial").await.unwrap();
+
+        let report = storage.collect_garbage(Duration::from_secs(3600)).await.unwrap();
+        assert_eq!(report.deleted_blobs, 0);
+        assert_eq!(report.skipped_young_objects, 1);
+        assert_eq!(report.swept_orphan_objects, 0);
+        assert_eq!(report.removed_temporary_files, 0);
+        assert!(young_garbage_path.exists());
+        assert!(orphan_path.exists());
+        assert!(temporary.exists());
+
+        let report = storage.collect_garbage(Duration::ZERO).await.unwrap();
+        assert_eq!(report.deleted_blobs, 1);
+        assert_eq!(report.deleted_objects, 1);
+        assert_eq!(report.swept_orphan_objects, 1);
+        assert_eq!(report.removed_temporary_files, 1);
+        assert!(!young_garbage_path.exists());
+        assert!(!orphan_path.exists());
+        assert!(!temporary.exists());
+    }
+
+    #[tokio::test]
+    async fn gc_prunes_stale_npm_references_and_missing_objects() {
+        let (_dir, storage) = test_storage().await;
+        add_repository(&storage, "repo", "repo").await;
+
+        let orphaned = storage.put(&b"orphaned reference"[..], None).await.unwrap();
+        storage.add_reference(&orphaned.digest, "npm_tarball", "repo:gone:gone.tgz").await.unwrap();
+
+        let missing_digest = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        sqlx::query("INSERT INTO blobs (digest, size, storage_key) VALUES (?, 1, ?)")
+            .bind(missing_digest)
+            .bind(storage_key_for(missing_digest))
+            .execute(&storage.db).await.unwrap();
+
+        let report = storage.collect_garbage(Duration::ZERO).await.unwrap();
+        assert_eq!(report.pruned_references, 1, "report: {report:?}");
+        assert_eq!(report.deleted_blobs, 2);
+        assert_eq!(report.deleted_objects, 1);
+        assert_eq!(report.skipped_missing_objects, 1);
+        assert!(!storage.exists(&orphaned.digest).await.unwrap());
+        let references: i64 = sqlx::query_scalar("SELECT count(*) FROM blob_references")
+            .fetch_one(&storage.db).await.unwrap();
+        assert_eq!(references, 0);
+    }
+
+    #[tokio::test]
+    async fn gc_reclaims_objects_after_a_crash_between_row_and_file_deletion() {
+        let (_dir, storage) = test_storage().await;
+        let blob = storage.put(&b"crashed object"[..], None).await.unwrap();
+        let path = storage.root.join(storage_key_for(&blob.digest));
+        // Simulate a crash after the blob row was committed but before the file
+        // was unlinked: the next pass must remove the catalogueless file.
+        sqlx::query("DELETE FROM blobs WHERE digest = ?").bind(&blob.digest)
+            .execute(&storage.db).await.unwrap();
+        assert!(path.exists());
+
+        let report = storage.collect_garbage(Duration::ZERO).await.unwrap();
+        assert_eq!(report.swept_orphan_objects, 1);
+        assert!(!path.exists());
     }
 }
