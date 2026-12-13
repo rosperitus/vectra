@@ -784,12 +784,18 @@ fn find_tarball_url(value: &Value, filename: &str) -> Option<String> {
     })
 }
 
+/// Bytes read from a blob file per chunk when serving it. Memory per
+/// download in flight is about this much.
+const BLOB_READ_CHUNK: usize = 64 * 1024;
+
 pub(crate) fn blob_response(file: tokio::fs::File, size: i64, content_type: Option<&str>, method: &Method) -> Response<Body> {
     let mut builder = Response::builder().status(StatusCode::OK)
         .header(header::CONTENT_LENGTH, size.to_string())
         .header(header::CACHE_CONTROL, "public, max-age=31536000, immutable");
     if let Some(value) = content_type && let Ok(value) = HeaderValue::from_str(value) { builder = builder.header(header::CONTENT_TYPE, value); }
-    let body = if *method == Method::HEAD { Body::empty() } else { Body::from_stream(ReaderStream::new(file)) };
+    // Each read is a trip to tokio's blocking pool; the 4 KiB default made
+    // serving cost about six cores per GB/s.
+    let body = if *method == Method::HEAD { Body::empty() } else { Body::from_stream(ReaderStream::with_capacity(file, BLOB_READ_CHUNK)) };
     builder.body(body).unwrap_or_else(|_| response(StatusCode::INTERNAL_SERVER_ERROR, "response build failed"))
 }
 

@@ -200,6 +200,17 @@ clients.
   depending on it from the hosted registry, with crates.io replaced by the
   Vectra proxy, built and ran. `cargo yank` and `cargo yank --undo` updated the
   index; GC then deleted nothing and audit verified every object
+- Load test (`examples/load.rs`, release build, the `next` + `react` lock file:
+  30 tarballs and 140 MB per install, warm cache, client and server on one
+  16-core machine). Tarballs, 50 concurrent runners with 16 requests each:
+  ~2.9 GB/s, 624 req/s, every install done within 2.4 s, server ~4.3 cores and
+  219 MiB peak, no errors. Serving blobs in 4 KiB chunks (the `ReaderStream`
+  default) had capped this at ~1 GB/s with 6.4 cores and 7 s installs; 64 KiB
+  chunks fixed it. Metadata, 50 runners: 2716 req/s, 0.5 s per install, 0.48 s
+  of server CPU for 1500 requests (prepared documents). Preparing `next`'s
+  26 MB document peaks memory at ~470 MiB because the parsed JSON tree is
+  several times the document. SQLite (5 connections) was not a bottleneck.
+  Three real `npm ci` in parallel took 3.7 s each, against 3.4 s alone
 - Behind a simulated proxy (`VECTRA_TRUSTED_PROXIES=127.0.0.1`, limit 3):
   runner A got 401 three times and then 429, also with the right token and
   with a forged leftmost `X-Forwarded-For`, while runner B through the same
@@ -294,7 +305,7 @@ clients.
 |---|---|
 | Database | SQLite only; the specification targets PostgreSQL for clustered deployments |
 | Auth | Bearer tokens only: no user accounts, RBAC, OIDC, token expiry or rotation; repository tokens read and publish tokens also publish, each for one repository |
-| Cache | Proxy files evicted by size (LRU) and idle age; index documents only by idle age, not by size; access times are rounded to the maintenance interval; no shared cache engine across nodes |
+| Cache | Preparing a large npm document holds its parsed JSON tree (~470 MiB peak for `next`), and several at once add up; proxy files evicted by size (LRU) and idle age; index documents only by idle age, not by size; access times are rounded to the maintenance interval; no shared cache engine across nodes |
 | SSRF | IP-based egress filtering only: no allowlist per upstream, no proxy/egress firewall, and the private-address check can be disabled process-wide |
 | Resilience | Retries, circuits and concurrency limits are per process and keyed by `host:port`; no cross-node coordination, health checks or request hedging |
 | npm | Exactly one npm proxy repository supported; a second one yields 503 |
@@ -303,7 +314,7 @@ clients.
 | Protocols | Go is proxy-only, does not proxy the checksum database and needs HTTPS for authenticated clients; Cargo hosted has publish and yank but no owners or search API and does not inspect `.crate` contents; the Cargo proxy does not read the upstream `config.json`; groups are not supported for any format; PyPI hosted has upload but no yank or delete and does not inspect uploaded metadata, and uv cannot use two same-host indexes with different repository tokens; the PyPI proxy has no PEP 658 metadata files or root project list, and the upstream must support PEP 691 JSON |
 | UI | No user accounts or CSRF tokens; the session cookie carries the admin token and HTMX is not used yet |
 | Auth limit | Keyed by the TCP peer or, behind `VECTRA_TRUSTED_PROXIES`, the `X-Forwarded-For` client (RFC 7239 `Forwarded` is not read); kept per process, so a restart resets the counters |
-| Tests | npm CLI e2e requires network and runs in CI; no load or crash-recovery suite |
+| Tests | npm CLI e2e requires network and runs in CI; the load generator is run by hand, not in CI; no crash-recovery suite |
 | Ops | No backup/restore, retention policy or OpenTelemetry |
 
 ## Next steps
@@ -318,7 +329,7 @@ Done; see "Known limitations and gaps" for what remains.
 
 ### P3 — management and production
 3. RBAC, audit logs and OIDC.
-4. Backup/restore, retention, load tests, benchmark against Nexus/Verdaccio.
+4. Backup/restore, benchmark against Nexus/Verdaccio.
 5. PostgreSQL backend and S3-compatible storage for clustered deployments.
 
 ## Phase map (from `docs/vectra-technical-specification.md`)
@@ -327,7 +338,7 @@ Done; see "Known limitations and gaps" for what remains.
 |---|---|---|
 | 1 | Core infrastructure (server, router, storage, repos API, auth, metrics, logging, Docker) | Done except a shared cache engine across nodes |
 | 2 | npm / PyPI / Go / Cargo ecosystems | Proxies for all four, hosted Cargo and PyPI done; groups and npm publishing pending |
-| 3 | Performance and reliability | Partly done: coalescing, prepared gzip npm metadata, cache eviction; no load tests |
+| 3 | Performance and reliability | Mostly done: coalescing, prepared gzip npm metadata, cache eviction, load generator and a measured run; no cross-node coordination |
 | 4 | Management and production hardening | Not started |
 | 5 | Maven, OCI, NuGet | Not started |
 | 6 | Enterprise (cluster, S3, OIDC, OTel, k8s) | Not started |
@@ -338,6 +349,16 @@ Done; see "Known limitations and gaps" for what remains.
 cargo check --all-targets
 cargo test
 cargo clippy --all-targets   # style warnings only, not a gate
+```
+
+Load test: `examples/load.rs` replays what CI runners request for one lock
+file (the tarballs `npm ci` downloads on linux/x64, or with `--metadata` each
+package's abbreviated metadata) from many concurrent clients against a running
+server, and prints throughput and latency percentiles:
+
+```bash
+cargo run --release --example load -- package-lock.json http://127.0.0.1:8080 <token> --clients 50
+cargo run --release --example load -- package-lock.json http://127.0.0.1:8080 <token> --clients 50 --metadata
 ```
 
 End-to-end npm check: run the `npm-proxy-smoke` skill
