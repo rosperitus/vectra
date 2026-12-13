@@ -26,7 +26,7 @@ clients.
 - [x] Migrations `0001_initial`, `0002_blob_references`, `0003_npm_proxy_cache`,
   `0004_npm_metadata_variants`, `0005_auth_tokens`, `0006_pypi_proxy_cache`,
   `0007_cargo_proxy_cache`, `0008_go_proxy_cache`, `0009_publishing`,
-  `0010_pypi_hosted`
+  `0010_pypi_hosted`, `0011_blob_access`
 - [x] Prometheus metrics endpoint and structured logging (`RUST_LOG`)
 - [x] Repository management API: list, create, get, update and delete with validation
 - [x] Bearer-token authentication for control and data planes, enabled by
@@ -138,9 +138,23 @@ clients.
 - [x] One index cache (`load_index`) and one upstream-to-blob download with
   optional SHA-256 check (`fetch_to_blob`) shared by PyPI, Cargo and Go
 
+### Proxy cache eviction
+- [x] `VECTRA_CACHE_MAX_BYTES`: least recently served proxy files dropped until
+  the cache fits; `VECTRA_CACHE_MAX_IDLE_DAYS`: files and index documents
+  unused that long dropped
+- [x] Only proxy-cache-owned files count and can go; hosted packages,
+  artifacts and other references pin a file
+- [x] Access times batched in memory and written by the maintenance pass
+  (`blobs.last_accessed_at`); eviction runs before garbage collection
+- [x] `POST /api/v1/maintenance/evict`, an admin UI button and the
+  `vectra_proxy_cache_bytes` / `vectra_proxy_cache_evicted_bytes_total` metrics
+- [x] Server-wide cache defaults from `VECTRA_METADATA_TTL_SECONDS`,
+  `VECTRA_METADATA_MAX_BYTES`, `VECTRA_CLIENT_MAX_AGE_SECONDS`,
+  `VECTRA_STALE_ON_ERROR`; `VECTRA_PREPARED_CACHE_BYTES` for prepared npm metadata
+
 ### Verification performed
-- `cargo build`, `cargo check`, `cargo test` pass; 76 unit tests green
-  (11 storage, GC and repair, 7 upstream resilience, 9 npm adapter, 5 PyPI adapter, 2 hosted PyPI, 4 Cargo adapter, 3 hosted Cargo, 3 Go adapter,
+- `cargo build`, `cargo check`, `cargo test` pass; 78 unit tests green
+  (12 storage, GC, eviction and repair, 1 configuration, 7 upstream resilience, 9 npm adapter, 5 PyPI adapter, 2 hosted PyPI, 4 Cargo adapter, 3 hosted Cargo, 3 Go adapter,
   3 cache policy, 3 upstream network policy, 8 authentication, 10 repository,
   token and maintenance API, 1 observability, 7 admin UI) plus one gated npm
   CLI end-to-end test
@@ -176,6 +190,12 @@ clients.
   depending on it from the hosted registry, with crates.io replaced by the
   Vectra proxy, built and ran. `cargo yank` and `cargo yank --undo` updated the
   index; GC then deleted nothing and audit verified every object
+- Eviction on a live server with the demo data: with a 100 MiB cap the
+  148 MB npm cache of the `next` install shrank to 62 MiB (two least recently
+  used files dropped and collected); a hosted PyPI file was kept; `npm ci`
+  then refetched what was missing. `VECTRA_METADATA_TTL_SECONDS=3600` gave new
+  metadata rows an hour of freshness. The migration applied to the existing
+  database
 - CI benchmark, `next` + `react` + `react-dom` (66 packages in the lock
   file), release build, empty npm cache and `node_modules` on every run:
   `npm ci` 20–22 s from registry.npmjs.org, 3.5 s through a warm Vectra
@@ -256,8 +276,8 @@ clients.
 | Area | Gap |
 |---|---|
 | Database | SQLite only; the specification targets PostgreSQL for clustered deployments |
-| Auth | Bearer tokens only: no user accounts, RBAC, OIDC, token expiry or rotation; repository tokens are read-only |
-| Cache | Metadata TTL, byte cap and client max-age are configurable; no size-based eviction or shared cache engine |
+| Auth | Bearer tokens only: no user accounts, RBAC, OIDC, token expiry or rotation; repository tokens read and publish tokens also publish, each for one repository |
+| Cache | Proxy files evicted by size (LRU) and idle age; index documents only by idle age, not by size; access times are rounded to the maintenance interval; no shared cache engine across nodes |
 | SSRF | IP-based egress filtering only: no allowlist per upstream, no proxy/egress firewall, and the private-address check can be disabled process-wide |
 | Resilience | Retries, circuits and concurrency limits are per process and keyed by `host:port`; no cross-node coordination, health checks or request hedging |
 | npm | Exactly one npm proxy repository supported; a second one yields 503 |
@@ -288,9 +308,9 @@ Done; see "Known limitations and gaps" for what remains.
 
 | Phase | Scope | Status |
 |---|---|---|
-| 1 | Core infrastructure (server, router, storage, repos API, auth, metrics, logging, Docker) | Mostly done; shared cache engine and Admin UI missing |
+| 1 | Core infrastructure (server, router, storage, repos API, auth, metrics, logging, Docker) | Done except a shared cache engine across nodes |
 | 2 | npm / PyPI / Go / Cargo ecosystems | Proxies for all four, hosted Cargo and PyPI done; groups and npm publishing pending |
-| 3 | Performance and reliability | Not started (per-key coalescing exists) |
+| 3 | Performance and reliability | Partly done: coalescing, prepared gzip npm metadata, cache eviction; no load tests |
 | 4 | Management and production hardening | Not started |
 | 5 | Maven, OCI, NuGet | Not started |
 | 6 | Enterprise (cluster, S3, OIDC, OTel, k8s) | Not started |

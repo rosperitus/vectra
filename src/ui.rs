@@ -464,11 +464,14 @@ async fn maintenance_page(State(state): State<AppState>) -> Response {
     let body = format!(
         r#"<p class="muted">{blobs} catalogued blobs, {references} logical references.</p>
 <div class="actions">
+<form method="post" action="/admin/maintenance/evict"><button>Evict proxy cache</button></form>
 <form method="post" action="/admin/maintenance/gc"><button>Run garbage collection</button></form>
 <form method="post" action="/admin/maintenance/audit"><button>Run audit</button></form>
 <form method="post" action="/admin/maintenance/repair"><button class="danger">Run repair</button></form>
 </div>
-<p class="muted">Garbage collection removes unreferenced blobs after the grace period. Audit hashes
+<p class="muted">Eviction applies <code>VECTRA_CACHE_MAX_BYTES</code> and
+<code>VECTRA_CACHE_MAX_IDLE_DAYS</code> to proxy caches (hosted packages are never evicted), then
+collects garbage. Garbage collection removes unreferenced blobs after the grace period. Audit hashes
 every catalogued object without changing anything. Repair fixes what is safe: repoints storage keys,
 prunes unreferenced broken blobs and sweeps aged orphans. Results are shown as JSON and published to
 <code>/metrics</code>.</p>"#
@@ -484,6 +487,7 @@ async fn maintenance_action(
         serde_json::to_string_pretty(report).unwrap_or_else(|_| "{}".to_owned())
     }
     let result = match action.as_str() {
+        "evict" => crate::maintenance::evict_and_collect(&state).await.map(|r| pretty(&r)),
         "gc" => crate::maintenance::run_once(&state).await.map(|r| pretty(&r)),
         "audit" => crate::maintenance::audit_once(&state).await.map(|r| pretty(&r)),
         "repair" => crate::maintenance::repair_once(&state).await.map(|r| pretty(&r)),
@@ -779,6 +783,10 @@ mod tests {
             upstream_circuit_threshold: 5,
             upstream_circuit_cooldown_seconds: 30,
             auth_failure_limit: 10,
+            cache_max_bytes: 0,
+            cache_max_idle_days: 0,
+            cache_defaults: crate::cache::CachePolicy::default(),
+            prepared_cache_bytes: 256 * 1024 * 1024,
         };
         let state = AppState::new(config).await.expect("state");
         let app = crate::api::router(&state)

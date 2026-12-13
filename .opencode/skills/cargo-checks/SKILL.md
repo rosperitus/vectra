@@ -31,8 +31,8 @@ SQLx. All commands run from the repository root.
 
 - `cargo fmt --check` is **not** a gate: the existing codebase is intentionally
   compact and not rustfmt-normalized.
-- `cargo test` should report 76 unit tests on the current tree: eleven storage,
-  garbage-collection and repair tests, seven upstream-resilience tests, five PyPI adapter tests, two hosted PyPI tests, four Cargo adapter tests, three hosted Cargo tests, three Go adapter tests, nine
+- `cargo test` should report 78 unit tests on the current tree: twelve storage,
+  garbage-collection, eviction and repair tests, one configuration test, seven upstream-resilience tests, five PyPI adapter tests, two hosted PyPI tests, four Cargo adapter tests, three hosted Cargo tests, three Go adapter tests, nine
   npm adapter tests (decoding, traversal rejection, tarball URL security,
   `Accept` variants, cache policy parsing, insecure upstream rejection, tarball
   host/port policy), three cache policy tests, three upstream-address policy

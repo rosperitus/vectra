@@ -78,6 +78,7 @@ impl AppState {
             circuit_cooldown_seconds: config.upstream_circuit_cooldown_seconds,
         });
         let auth_limiter = FailureLimiter::new(config.auth_failure_limit, Duration::from_secs(60));
+        let prepared = Arc::new(crate::data_plane::PreparedCache::with_budget(config.prepared_cache_bytes as usize));
         Ok(Self {
             config: Arc::new(config),
             db,
@@ -86,7 +87,7 @@ impl AppState {
             auth_enabled: Arc::new(AtomicBool::new(auth_enabled)),
             upstream: Arc::new(upstream),
             auth_limiter: Arc::new(auth_limiter),
-            prepared: Arc::default(),
+            prepared,
             cache_locks: Arc::new(StdMutex::new(HashMap::new())),
         })
     }

@@ -25,6 +25,7 @@ use tracing::info;
 async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let config = config::Config::from_env();
     observability::init(&config.log_level);
+    cache::CachePolicy::set_defaults(config.cache_defaults);
 
     let state = state::AppState::new(config.clone()).await?;
     if config.gc_enabled {

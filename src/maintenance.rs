@@ -1,15 +1,49 @@
-//! Background maintenance: periodic garbage collection with a grace period.
+//! Background maintenance: proxy cache eviction followed by garbage
+//! collection with a grace period.
 //!
-//! The worker only deletes blobs that no logical owner references and that are
-//! older than the grace window, so a blob written moments ago cannot be
-//! collected before its reference row lands.
+//! Eviction only drops proxy cache rows; the garbage collector then deletes
+//! blobs that no logical owner references and that are older than the grace
+//! window, so a blob written moments ago cannot be collected before its
+//! reference row lands.
 
 use std::time::Duration;
 
 use crate::{
     state::AppState,
-    storage::{StorageAuditReport, StorageGcReport, StorageRepairReport},
+    storage::{EvictionReport, StorageAuditReport, StorageGcReport, StorageRepairReport},
 };
+
+/// One eviction pass and the collection that frees its space.
+#[derive(Debug, serde::Serialize)]
+pub struct EvictionPass {
+    pub eviction: EvictionReport,
+    pub garbage_collection: StorageGcReport,
+}
+
+/// Applies `VECTRA_CACHE_MAX_BYTES` and `VECTRA_CACHE_MAX_IDLE_DAYS` and
+/// publishes the cache size. With neither set it only records access times
+/// and measures the cache.
+pub async fn evict_once(state: &AppState) -> Result<EvictionReport, crate::storage::StorageError> {
+    let report = state.storage.evict(state.config.eviction_policy()).await?;
+    crate::observability::record_eviction(&report);
+    if report.evicted_files > 0 || report.expired_index_documents > 0 {
+        tracing::info!(
+            evicted_files = report.evicted_files,
+            evicted_bytes = report.evicted_bytes,
+            expired_index_documents = report.expired_index_documents,
+            cache_bytes = report.cache_bytes,
+            "proxy cache eviction completed"
+        );
+    }
+    Ok(report)
+}
+
+/// Eviction followed by garbage collection, for the API and the admin UI.
+pub async fn evict_and_collect(state: &AppState) -> Result<EvictionPass, crate::storage::StorageError> {
+    let eviction = evict_once(state).await?;
+    let garbage_collection = run_once(state).await?;
+    Ok(EvictionPass { eviction, garbage_collection })
+}
 
 /// Runs garbage collection once and logs a summary.
 pub async fn run_once(state: &AppState) -> Result<StorageGcReport, crate::storage::StorageError> {
@@ -65,12 +99,16 @@ pub async fn repair_once(state: &AppState) -> Result<StorageRepairReport, crate:
     Ok(report)
 }
 
-/// Recurring worker started by `main` when `VECTRA_GC_ENABLED` is not false.
+/// Recurring worker started by `main` when `VECTRA_GC_ENABLED` is not false:
+/// eviction, then garbage collection, every `VECTRA_GC_INTERVAL_SECONDS`.
 /// The first pass runs immediately so a restarted process reconciles leftovers
 /// from a crash before new traffic arrives.
 pub async fn worker(state: AppState) {
     let interval = Duration::from_secs(state.config.gc_interval_seconds.max(1));
     loop {
+        if let Err(error) = evict_once(&state).await {
+            tracing::warn!(%error, "proxy cache eviction failed");
+        }
         if let Err(error) = run_once(&state).await {
             tracing::warn!(%error, "garbage collection failed");
         }

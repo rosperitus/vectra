@@ -353,6 +353,10 @@ mod tests {
             upstream_circuit_threshold: 5,
             upstream_circuit_cooldown_seconds: 30,
             auth_failure_limit: 10,
+            cache_max_bytes: 0,
+            cache_max_idle_days: 0,
+            cache_defaults: crate::cache::CachePolicy::default(),
+            prepared_cache_bytes: 256 * 1024 * 1024,
         };
         let state = AppState::new(config).await.expect("state");
         (dir, state)

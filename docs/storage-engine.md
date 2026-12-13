@@ -47,6 +47,20 @@ The most recent audit/repair publishes `vectra_storage_audit_objects{state="veri
 
 `verify` re-reads an object and checks both byte count and SHA-256. It is intended for background audits, not every hot-path download. Uploads are always hashed while streaming; no complete object is buffered in memory.
 
+## Proxy cache eviction
+
+`evict(policy)` makes room in proxy caches without touching anything else. It
+first writes the access times collected by `open` (`flush_access`), then drops
+cache rows: every proxy file not served for `max_idle` (plus index documents not
+refreshed for that long), then the least recently served files until the
+evictable total fits in `max_bytes`. A blob is evictable only when a proxy
+cache table (`npm_tarball_cache`, `pypi_file_cache`, `cargo_crate_cache`,
+`go_file_cache`) owns it and no other owner does: hosted tables, `artifacts` and
+non-cache `blob_references` pin it. Eviction never deletes bytes itself; the
+next `collect_garbage` pass deletes the now unowned blobs with its usual
+re-checks and grace period, so a concurrent refetch that re-adds a cache row
+wins.
+
 ## Current limitations
 
 - Filesystem backend only; S3-compatible backend is a later phase.

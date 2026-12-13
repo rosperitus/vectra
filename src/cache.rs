@@ -20,14 +20,29 @@ pub struct CachePolicy {
     pub stale_on_error: bool,
 }
 
-impl Default for CachePolicy {
-    fn default() -> Self {
+/// Defaults set once at startup from the environment (`VECTRA_METADATA_TTL_SECONDS`
+/// and friends); a repository's `config.cache` overrides them field by field.
+static DEFAULTS: std::sync::OnceLock<CachePolicy> = std::sync::OnceLock::new();
+
+impl CachePolicy {
+    /// Makes `policy` the default for every repository. Later calls are ignored.
+    pub fn set_defaults(policy: CachePolicy) {
+        let _ = DEFAULTS.set(policy);
+    }
+
+    fn built_in() -> Self {
         Self {
             metadata_ttl_seconds: DEFAULT_METADATA_TTL_SECONDS,
             metadata_max_bytes: DEFAULT_METADATA_MAX_BYTES,
             client_max_age_seconds: DEFAULT_CLIENT_MAX_AGE_SECONDS,
             stale_on_error: true,
         }
+    }
+}
+
+impl Default for CachePolicy {
+    fn default() -> Self {
+        DEFAULTS.get().copied().unwrap_or_else(Self::built_in)
     }
 }
 
@@ -43,7 +58,11 @@ pub struct CacheConfig {
 
 impl CachePolicy {
     pub fn from_config(config: &CacheConfig) -> Self {
-        let defaults = Self::default();
+        Self::with_defaults(config, Self::default())
+    }
+
+    /// `config` over `defaults`, each value clamped to its allowed range.
+    pub fn with_defaults(config: &CacheConfig, defaults: Self) -> Self {
         Self {
             metadata_ttl_seconds: config
                 .metadata_ttl_seconds

@@ -17,6 +17,14 @@ pub struct Config {
     pub upstream_circuit_cooldown_seconds: u64,
     /// Failed credentials one client may present per minute; 0 disables the limit.
     pub auth_failure_limit: u32,
+    /// Cap on proxy cache file bytes (hosted packages excluded); 0 means none.
+    pub cache_max_bytes: u64,
+    /// Proxy cache files and index documents unused this many days are dropped; 0 keeps them.
+    pub cache_max_idle_days: u64,
+    /// Repository cache settings used where `config.cache` leaves a field out.
+    pub cache_defaults: crate::cache::CachePolicy,
+    /// Memory for npm metadata documents kept ready to send.
+    pub prepared_cache_bytes: u64,
 }
 
 impl Config {
@@ -41,6 +49,67 @@ impl Config {
             upstream_circuit_threshold: env_u64("VECTRA_UPSTREAM_CIRCUIT_THRESHOLD", 5) as u32,
             upstream_circuit_cooldown_seconds: env_u64("VECTRA_UPSTREAM_CIRCUIT_COOLDOWN_SECONDS", 30),
             auth_failure_limit: env_u64("VECTRA_AUTH_FAILURE_LIMIT", 10).min(u32::MAX.into()) as u32,
+            cache_max_bytes: env_bytes("VECTRA_CACHE_MAX_BYTES", 0),
+            cache_max_idle_days: env_u64("VECTRA_CACHE_MAX_IDLE_DAYS", 0),
+            cache_defaults: cache_defaults(),
+            prepared_cache_bytes: env_bytes("VECTRA_PREPARED_CACHE_BYTES", 256 * 1024 * 1024),
+        }
+    }
+
+    pub fn eviction_policy(&self) -> crate::storage::EvictionPolicy {
+        crate::storage::EvictionPolicy {
+            max_bytes: (self.cache_max_bytes > 0).then_some(self.cache_max_bytes),
+            max_idle: (self.cache_max_idle_days > 0)
+                .then(|| std::time::Duration::from_secs(self.cache_max_idle_days.saturating_mul(86_400))),
+        }
+    }
+}
+
+fn cache_defaults() -> crate::cache::CachePolicy {
+    let optional_u64 = |key| env_optional(key).and_then(|value| value.parse().ok());
+    let config = crate::cache::CacheConfig {
+        metadata_ttl_seconds: optional_u64("VECTRA_METADATA_TTL_SECONDS"),
+        metadata_max_bytes: env_optional("VECTRA_METADATA_MAX_BYTES").and_then(|value| parse_bytes(&value)),
+        client_max_age_seconds: optional_u64("VECTRA_CLIENT_MAX_AGE_SECONDS"),
+        stale_on_error: env_optional("VECTRA_STALE_ON_ERROR").map(|_| env_flag("VECTRA_STALE_ON_ERROR")),
+    };
+    crate::cache::CachePolicy::with_defaults(&config, crate::cache::CachePolicy::default())
+}
+
+fn env_bytes(key: &str, default: u64) -> u64 {
+    env_optional(key).and_then(|value| parse_bytes(&value)).unwrap_or(default)
+}
+
+/// A byte count: plain bytes or a number with `K`, `M`, `G` or `T`, optionally
+/// followed by `B` or `iB` (all binary: `10G` and `10GiB` are 10 × 2³⁰).
+fn parse_bytes(value: &str) -> Option<u64> {
+    let value = value.trim();
+    let digits = value.find(|c: char| !c.is_ascii_digit()).unwrap_or(value.len());
+    let (number, unit) = value.split_at(digits);
+    let shift = match unit.trim().to_ascii_uppercase().trim_end_matches("IB").trim_end_matches('B') {
+        "" => 0,
+        "K" => 10,
+        "M" => 20,
+        "G" => 30,
+        "T" => 40,
+        _ => return None,
+    };
+    number.parse::<u64>().ok()?.checked_mul(1 << shift)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_bytes;
+
+    #[test]
+    fn parses_byte_sizes() {
+        assert_eq!(parse_bytes("1048576"), Some(1 << 20));
+        assert_eq!(parse_bytes("50G"), Some(50 << 30));
+        assert_eq!(parse_bytes("50GiB"), Some(50 << 30));
+        assert_eq!(parse_bytes("512 MB"), Some(512 << 20));
+        assert_eq!(parse_bytes("2t"), Some(2 << 40));
+        for bad in ["", "G", "1.5G", "10X", "-1", "99999999999T"] {
+            assert_eq!(parse_bytes(bad), None, "{bad}");
         }
     }
 }

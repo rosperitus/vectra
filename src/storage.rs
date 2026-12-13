@@ -1,6 +1,6 @@
 use sha2::{Digest as _, Sha256};
 use sqlx::SqlitePool;
-use std::{collections::HashSet, io, path::{Path, PathBuf}, time::Duration};
+use std::{collections::HashSet, io, path::{Path, PathBuf}, sync::{Arc, Mutex as StdMutex}, time::Duration};
 use thiserror::Error;
 use tokio::{fs, io::{AsyncRead, AsyncReadExt, AsyncWriteExt}};
 use uuid::Uuid;
@@ -103,6 +103,26 @@ pub enum StorageError {
 pub struct FilesystemBlobStorage {
     root: PathBuf,
     db: SqlitePool,
+    /// Digests served since the last [`FilesystemBlobStorage::flush_access`].
+    accessed: Arc<StdMutex<HashSet<String>>>,
+}
+
+/// What [`FilesystemBlobStorage::evict`] may drop from the proxy caches.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct EvictionPolicy {
+    /// Keep cached proxy files within this many bytes, least recently used first.
+    pub max_bytes: Option<u64>,
+    /// Drop cached proxy files and index documents unused for this long.
+    pub max_idle: Option<Duration>,
+}
+
+#[derive(Debug, Default, serde::Serialize)]
+pub struct EvictionReport {
+    /// Bytes of cached proxy files left after the pass.
+    pub cache_bytes: u64,
+    pub evicted_files: u64,
+    pub evicted_bytes: u64,
+    pub expired_index_documents: u64,
 }
 
 impl FilesystemBlobStorage {
@@ -110,7 +130,7 @@ impl FilesystemBlobStorage {
         let root = root.into();
         fs::create_dir_all(root.join(".tmp")).await?;
         fs::create_dir_all(root.join("sha256")).await?;
-        Ok(Self { root, db })
+        Ok(Self { root, db, accessed: Arc::default() })
     }
 
     /// Streams an object to a private temporary file, hashes it while copying,
@@ -199,7 +219,103 @@ impl FilesystemBlobStorage {
                 StorageError::Inconsistent(format!("catalog entry {} has no file", metadata.digest))
             } else { StorageError::Io(error) }
         })?;
+        self.accessed.lock().unwrap_or_else(|e| e.into_inner()).insert(metadata.digest.clone());
         Ok((metadata, file))
+    }
+
+    /// Records the blobs served since the last call as used now. Accesses are
+    /// batched so serving a file never writes to the database.
+    // ponytail: access time is rounded to the maintenance interval and lost on a crash; fine for LRU order.
+    pub async fn flush_access(&self) -> Result<(), StorageError> {
+        let digests: Vec<String> = self.accessed.lock().unwrap_or_else(|e| e.into_inner()).drain().collect();
+        if digests.is_empty() {
+            return Ok(());
+        }
+        sqlx::query(
+            "UPDATE blobs SET last_accessed_at = strftime('%Y-%m-%dT%H:%M:%fZ','now') \
+             WHERE digest IN (SELECT value FROM json_each(?))",
+        )
+        .bind(serde_json::Value::from(digests).to_string())
+        .execute(&self.db)
+        .await?;
+        Ok(())
+    }
+
+    /// Drops proxy cache rows so their blobs become unowned and the next
+    /// garbage-collection pass deletes them: first everything unused for
+    /// `max_idle`, then least recently used files until the cache fits in
+    /// `max_bytes`. Blobs that a hosted package, an artifact or a non-cache
+    /// reference also owns are never touched and do not count.
+    pub async fn evict(&self, policy: EvictionPolicy) -> Result<EvictionReport, StorageError> {
+        self.flush_access().await?;
+        let mut report = EvictionReport::default();
+        let evictable = evictable("b");
+        let last_used = "COALESCE(b.last_accessed_at, b.created_at)";
+
+        if let Some(idle) = policy.max_idle {
+            let modifier = format!("-{} seconds", idle.as_secs());
+            let idle_files: Vec<(String, i64)> = sqlx::query_as(&format!(
+                "SELECT b.digest, b.size FROM blobs b \
+                 WHERE {last_used} < strftime('%Y-%m-%dT%H:%M:%fZ','now', ?) AND {evictable}"
+            ))
+            .bind(&modifier)
+            .fetch_all(&self.db)
+            .await?;
+            self.drop_cache_rows(&idle_files, &mut report).await?;
+            // A used index document is revalidated within its TTL, which
+            // refreshes `updated_at`, so an old one has not been used either.
+            for table in INDEX_CACHE_TABLES {
+                let expired = sqlx::query(&format!(
+                    "DELETE FROM {table} WHERE updated_at < strftime('%Y-%m-%dT%H:%M:%fZ','now', ?)"
+                ))
+                .bind(&modifier)
+                .execute(&self.db)
+                .await?;
+                report.expired_index_documents += expired.rows_affected();
+            }
+        }
+
+        let total: i64 = sqlx::query_scalar(&format!("SELECT COALESCE(SUM(b.size), 0) FROM blobs b WHERE {evictable}"))
+            .fetch_one(&self.db)
+            .await?;
+        let mut total = total.max(0) as u64;
+        if let Some(max_bytes) = policy.max_bytes.filter(|max| total > *max) {
+            // ponytail: loads every candidate; page through them if the cache holds millions of files.
+            let candidates: Vec<(String, i64)> = sqlx::query_as(&format!(
+                "SELECT b.digest, b.size FROM blobs b WHERE {evictable} ORDER BY {last_used}, b.created_at"
+            ))
+            .fetch_all(&self.db)
+            .await?;
+            let mut chosen = Vec::new();
+            for (digest, size) in candidates {
+                if total <= max_bytes {
+                    break;
+                }
+                total = total.saturating_sub(size.max(0) as u64);
+                chosen.push((digest, size));
+            }
+            self.drop_cache_rows(&chosen, &mut report).await?;
+        }
+        report.cache_bytes = total;
+        Ok(report)
+    }
+
+    async fn drop_cache_rows(&self, files: &[(String, i64)], report: &mut EvictionReport) -> Result<(), StorageError> {
+        if files.is_empty() {
+            return Ok(());
+        }
+        let digests = serde_json::Value::from(files.iter().map(|(digest, _)| digest.as_str()).collect::<Vec<_>>()).to_string();
+        let mut transaction = self.db.begin().await?;
+        for table in CACHE_TABLES {
+            sqlx::query(&format!("DELETE FROM {table} WHERE digest IN (SELECT value FROM json_each(?))"))
+                .bind(&digests)
+                .execute(&mut *transaction)
+                .await?;
+        }
+        transaction.commit().await?;
+        report.evicted_files += files.len() as u64;
+        report.evicted_bytes += files.iter().map(|(_, size)| size.max(&0)).sum::<i64>() as u64;
+        Ok(())
     }
 
     pub async fn exists(&self, digest: &str) -> Result<bool, StorageError> {
@@ -638,6 +754,30 @@ const CACHE_REFERENCES: [(&str, &str, &str); 4] = [
     ("go_file", "go_file_cache", "repository_id || ':' || path"),
 ];
 
+/// Proxy caches: dropping a row only costs a refetch from the upstream.
+const CACHE_TABLES: [&str; 4] = ["npm_tarball_cache", "pypi_file_cache", "cargo_crate_cache", "go_file_cache"];
+
+/// Cached upstream index documents, stored in the database rather than as blobs.
+const INDEX_CACHE_TABLES: [&str; 4] = ["npm_package_cache", "pypi_project_cache", "cargo_index_cache", "go_index_cache"];
+
+/// SQL condition: `{blob}` is held by a proxy cache and by nothing that must
+/// be kept (hosted packages, artifacts, references other than cache ones).
+fn evictable(blob: &str) -> String {
+    let owned_by = |table: &str| format!("EXISTS (SELECT 1 FROM {table} o WHERE o.digest = {blob}.digest)");
+    let cached = CACHE_TABLES.iter().map(|table| owned_by(table)).collect::<Vec<_>>().join(" OR ");
+    let cache_types = CACHE_REFERENCES.iter().map(|(owner_type, _, _)| format!("'{owner_type}'")).collect::<Vec<_>>().join(", ");
+    let pinned = OWNER_TABLES
+        .iter()
+        .filter(|table| !CACHE_TABLES.contains(table) && **table != "blob_references")
+        .map(|table| owned_by(table))
+        .chain(std::iter::once(format!(
+            "EXISTS (SELECT 1 FROM blob_references o WHERE o.digest = {blob}.digest AND o.owner_type NOT IN ({cache_types}))"
+        )))
+        .collect::<Vec<_>>()
+        .join(" OR ");
+    format!("({cached}) AND NOT ({pinned})")
+}
+
 /// SQL condition: no owner row points at `{blob}.digest`.
 fn unowned(blob: &str) -> String {
     OWNER_TABLES
@@ -893,6 +1033,69 @@ mod tests {
         for blob in [&wheel, &krate] {
             assert!(!storage.exists(&blob.digest).await.unwrap());
         }
+    }
+
+    #[tokio::test]
+    async fn eviction_drops_least_recently_used_cache_files_and_never_hosted_ones() {
+        let (_dir, storage) = test_storage().await;
+        add_repository(&storage, "repo", "repo").await;
+        let cache = |name: &'static str, digest: String| {
+            let db = storage.db.clone();
+            async move {
+                sqlx::query("INSERT INTO npm_tarball_cache (repository_id, package_name, filename, digest, upstream_url) VALUES ('repo', ?, ?, ?, 'https://registry.npmjs.org/x.tgz')")
+                    .bind(name).bind(format!("{name}.tgz")).bind(digest).execute(&db).await.unwrap();
+            }
+        };
+        let used_days_ago = |digest: String, days: i64| {
+            let db = storage.db.clone();
+            async move {
+                sqlx::query("UPDATE blobs SET last_accessed_at = strftime('%Y-%m-%dT%H:%M:%fZ','now', ?) WHERE digest = ?")
+                    .bind(format!("-{days} days")).bind(digest).execute(&db).await.unwrap();
+            }
+        };
+        let mut files = Vec::new();
+        for (name, days) in [("a", 30), ("b", 20), ("c", 10)] {
+            let blob = storage.put(format!("tarball {name}").as_bytes(), None).await.unwrap();
+            cache(name, blob.digest.clone()).await;
+            used_days_ago(blob.digest.clone(), days).await;
+            files.push(blob);
+        }
+        // Same bytes cached by the proxy and published to a hosted repository.
+        let shared = storage.put(&b"published and cached"[..], None).await.unwrap();
+        cache("shared", shared.digest.clone()).await;
+        used_days_ago(shared.digest.clone(), 40).await;
+        sqlx::query("INSERT INTO cargo_hosted_versions (repository_id, name, version, index_entry, digest) VALUES ('repo', 'demo', '1.0.0', '{}', ?)")
+            .bind(&shared.digest).execute(&storage.db).await.unwrap();
+
+        // Serving `a` makes it the most recently used once access is flushed.
+        storage.open(&files[0].digest).await.unwrap();
+        let size = files[0].size as u64;
+        let report = storage.evict(EvictionPolicy { max_bytes: Some(size + 1), max_idle: None }).await.unwrap();
+        assert_eq!((report.evicted_files, report.evicted_bytes, report.cache_bytes), (2, 2 * size, size), "{report:?}");
+        storage.collect_garbage(Duration::ZERO).await.unwrap();
+        assert!(storage.exists(&files[0].digest).await.unwrap(), "recently served file stays");
+        for evicted in &files[1..] {
+            assert!(!storage.exists(&evicted.digest).await.unwrap(), "least recently used files go first");
+        }
+        assert!(storage.exists(&shared.digest).await.unwrap(), "hosted bytes are never evicted");
+        let shared_cached: i64 = sqlx::query_scalar("SELECT count(*) FROM npm_tarball_cache WHERE digest = ?")
+            .bind(&shared.digest).fetch_one(&storage.db).await.unwrap();
+        assert_eq!(shared_cached, 1, "nor are their cache rows");
+
+        // Idle retention: files and index documents unused for longer go.
+        // (`exists` above served the file too; record that before backdating it.)
+        storage.flush_access().await.unwrap();
+        used_days_ago(files[0].digest.clone(), 3).await;
+        for (package, days) in [("old", 5), ("fresh", 0)] {
+            sqlx::query("INSERT INTO npm_package_cache (repository_id, package_name, variant, metadata_json, expires_at, updated_at) VALUES ('repo', ?, 'default', '{}', strftime('%Y-%m-%dT%H:%M:%fZ','now'), strftime('%Y-%m-%dT%H:%M:%fZ','now', ?))")
+                .bind(package).bind(format!("-{days} days")).execute(&storage.db).await.unwrap();
+        }
+        let idle = EvictionPolicy { max_bytes: None, max_idle: Some(Duration::from_secs(2 * 86_400)) };
+        let report = storage.evict(idle).await.unwrap();
+        assert_eq!((report.evicted_files, report.expired_index_documents, report.cache_bytes), (1, 1, 0), "{report:?}");
+        let left: Vec<String> = sqlx::query_scalar("SELECT package_name FROM npm_package_cache").fetch_all(&storage.db).await.unwrap();
+        assert_eq!(left, ["fresh"]);
+        assert_eq!(storage.evict(EvictionPolicy::default()).await.unwrap().evicted_files, 0, "no policy, no eviction");
     }
 
     #[tokio::test]

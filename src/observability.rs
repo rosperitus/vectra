@@ -1,5 +1,5 @@
 use axum::{http::StatusCode, response::IntoResponse};
-use prometheus::{Encoder, HistogramOpts, HistogramVec, IntCounterVec, IntGauge, IntGaugeVec, Opts, TextEncoder};
+use prometheus::{Encoder, HistogramOpts, HistogramVec, IntCounter, IntCounterVec, IntGauge, IntGaugeVec, Opts, TextEncoder};
 use std::{
     sync::OnceLock,
     time::{Duration, SystemTime, UNIX_EPOCH},
@@ -32,6 +32,8 @@ struct Metrics {
     repair_actions: IntCounterVec,
     cache_requests: IntCounterVec,
     upstream_duration: HistogramVec,
+    cache_bytes: IntGauge,
+    evicted_bytes: IntCounter,
 }
 
 fn registry() -> &'static Metrics {
@@ -74,12 +76,24 @@ fn registry() -> &'static Metrics {
             &["upstream", "outcome"],
         )
         .expect("valid upstream histogram");
+        let cache_bytes = IntGauge::new(
+            "vectra_proxy_cache_bytes",
+            "Bytes of cached proxy files after the most recent eviction pass (hosted packages excluded)",
+        )
+        .expect("valid cache size gauge");
+        let evicted_bytes = IntCounter::new(
+            "vectra_proxy_cache_evicted_bytes_total",
+            "Bytes of cached proxy files released by eviction",
+        )
+        .expect("valid eviction counter");
         for collector in [
             Box::new(audit_objects.clone()) as Box<dyn prometheus::core::Collector>,
             Box::new(audit_timestamp.clone()),
             Box::new(repair_actions.clone()),
             Box::new(cache_requests.clone()),
             Box::new(upstream_duration.clone()),
+            Box::new(cache_bytes.clone()),
+            Box::new(evicted_bytes.clone()),
         ] {
             prometheus::default_registry()
                 .register(collector)
@@ -91,6 +105,8 @@ fn registry() -> &'static Metrics {
             repair_actions,
             cache_requests,
             upstream_duration,
+            cache_bytes,
+            evicted_bytes,
         }
     })
 }
@@ -153,6 +169,12 @@ pub fn record_audit(report: &StorageAuditReport) {
             .set(value as i64);
     }
     metrics.audit_timestamp.set(unix_timestamp());
+}
+
+pub fn record_eviction(report: &crate::storage::EvictionReport) {
+    let metrics = registry();
+    metrics.cache_bytes.set(report.cache_bytes.min(i64::MAX as u64) as i64);
+    metrics.evicted_bytes.inc_by(report.evicted_bytes);
 }
 
 pub fn record_repair(report: &StorageRepairReport) {

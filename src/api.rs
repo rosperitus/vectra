@@ -45,6 +45,7 @@ pub fn router(state: &AppState) -> Router<AppState> {
         .route("/maintenance/gc", post(run_gc))
         .route("/maintenance/audit", post(run_audit))
         .route("/maintenance/repair", post(run_repair))
+        .route("/maintenance/evict", post(run_evict))
         .route_layer(axum::middleware::from_fn_with_state(
             state.clone(),
             crate::auth::require_admin,
@@ -542,6 +543,13 @@ async fn run_repair(
         .map_err(|error| maintenance_error(error, "storage repair failed"))
 }
 
+async fn run_evict(State(state): State<AppState>) -> Result<Json<crate::maintenance::EvictionPass>, ApiError> {
+    crate::maintenance::evict_and_collect(&state)
+        .await
+        .map(Json)
+        .map_err(|error| maintenance_error(error, "cache eviction failed"))
+}
+
 fn maintenance_error(error: crate::storage::StorageError, context: &'static str) -> ApiError {
     tracing::error!(%error, context, "maintenance operation failed");
     api_error(StatusCode::INTERNAL_SERVER_ERROR, context)
@@ -682,6 +690,10 @@ mod tests {
             upstream_circuit_threshold: 5,
             upstream_circuit_cooldown_seconds: 30,
             auth_failure_limit: 10,
+            cache_max_bytes: 0,
+            cache_max_idle_days: 0,
+            cache_defaults: crate::cache::CachePolicy::default(),
+            prepared_cache_bytes: 256 * 1024 * 1024,
         };
         let state = AppState::new(config).await.expect("state");
         let app = router(&state).with_state(state.clone());

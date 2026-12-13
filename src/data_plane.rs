@@ -193,9 +193,9 @@ pub(crate) struct PreparedCache {
     inner: StdMutex<PreparedEntries>,
 }
 
-impl Default for PreparedCache {
-    fn default() -> Self {
-        Self { budget: PREPARED_BUDGET_BYTES, inner: StdMutex::default() }
+impl PreparedCache {
+    pub(crate) fn with_budget(budget: usize) -> Self {
+        Self { budget, inner: StdMutex::default() }
     }
 }
 
@@ -205,8 +205,6 @@ struct PreparedEntries {
     order: VecDeque<String>,
     bytes: usize,
 }
-
-const PREPARED_BUDGET_BYTES: usize = 256 * 1024 * 1024;
 
 impl PreparedCache {
     fn get(&self, key: &str) -> Option<Arc<PreparedDocument>> {
@@ -838,7 +836,7 @@ mod tests {
             assert_eq!(revalidate.status(), StatusCode::NOT_MODIFIED);
         }
 
-        let cache = PreparedCache { budget: 300, inner: StdMutex::default() };
+        let cache = PreparedCache::with_budget(300);
         let sized = |bytes: usize, fresh_for: Duration| Arc::new(PreparedDocument {
             body: vec![0; bytes].into(), gzip: Bytes::new(), digest: String::new(), fresh_until: Instant::now() + fresh_for,
         });

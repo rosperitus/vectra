@@ -151,6 +151,31 @@ Blobs stay alive while any `blob_references`, `artifacts`, `npm_tarball_cache`, 
 
 Garbage collection is crash-safe: the blob row is deleted first, then the file, so a crash never leaves a catalogued object that cannot be downloaded. Files that lost their row, leftover `.tmp` uploads and `npm_tarball`, `pypi_file`, `cargo_crate` and `go_file` references whose cache row vanished are reconciled on the next pass. Admins can trigger a pass synchronously with `POST /api/v1/maintenance/gc`, which returns the counters (pruned references, deleted blobs and objects, swept orphans, removed temporary files, failures).
 
+### Proxy cache eviction
+
+Proxy caches can be kept within a size and an idle age. Each maintenance pass
+(the same worker and interval as garbage collection) runs eviction first:
+
+- `VECTRA_CACHE_MAX_IDLE_DAYS`: cached proxy files not served for that many
+  days are dropped, and so are cached index documents (npm metadata, PyPI
+  project pages, Cargo index files, Go lists) that were not refreshed for
+  that long.
+- `VECTRA_CACHE_MAX_BYTES` (for example `50GiB`): least recently served proxy
+  files are dropped until the rest fits. A file larger than the cap on its
+  own is dropped too.
+
+Only files held by a proxy cache count and can go; a file that a hosted
+package, an artifact or another reference also owns is kept and not counted.
+Eviction drops cache rows, and the garbage collector then deletes the bytes, so
+files younger than `VECTRA_GC_GRACE_SECONDS` stay until the grace period ends.
+An evicted file is fetched from the upstream again on its next request.
+Serving a file records its use in memory; the times are written to
+`blobs.last_accessed_at` at the next pass, so they are rounded to the interval
+and lost if the process crashes. `POST /api/v1/maintenance/evict` (and the
+admin UI) runs eviction and collection at once and returns both reports.
+`vectra_proxy_cache_bytes` is the cache size after the latest pass and
+`vectra_proxy_cache_evicted_bytes_total` counts released bytes.
+
 Storage integrity is checked with `POST /api/v1/maintenance/audit`, which hashes every catalogued object and returns missing, corrupt, orphaned and temporary files. `POST /api/v1/maintenance/repair` runs the same scan and repairs what is safe: a wrong `storage_key` is repointed when the expected object verifies, and an unreferenced broken blob loses its catalog row and file. Referenced broken blobs are listed in `unrepaired` and left untouched, because deleting them would break caches that still point at them. Orphan files and `.tmp` leftovers are removed only after `VECTRA_GC_GRACE_SECONDS`. Both endpoints are admin-only.
 
 The last audit/repair publishes `vectra_storage_audit_objects{state=...}` (verified, missing, corrupt, orphan, temporary), `vectra_storage_audit_last_run_timestamp_seconds` and the repair counter `vectra_storage_repair_actions_total{action=...}` on `/metrics`.
@@ -194,7 +219,14 @@ The named `vectra_data` volume persists both the SQLite database and artifact st
 | `VECTRA_ADMIN_TOKEN` | unset | Bootstrap admin bearer token; enables authentication when set |
 | `VECTRA_GC_ENABLED` | `true` | Run the background garbage-collection worker |
 | `VECTRA_GC_GRACE_SECONDS` | `3600` | Age before an unreferenced object may be deleted |
-| `VECTRA_GC_INTERVAL_SECONDS` | `3600` | Delay between background collection passes |
+| `VECTRA_GC_INTERVAL_SECONDS` | `3600` | Delay between background maintenance passes (eviction, then collection) |
+| `VECTRA_CACHE_MAX_BYTES` | `0` | Cap on proxy cache files, e.g. `50GiB` or `512M` (binary units); `0` means no cap |
+| `VECTRA_CACHE_MAX_IDLE_DAYS` | `0` | Drop proxy cache files and index documents unused for this many days; `0` keeps them |
+| `VECTRA_METADATA_TTL_SECONDS` | `300` | Default `metadata_ttl_seconds` for repositories |
+| `VECTRA_METADATA_MAX_BYTES` | `64MiB` | Default `metadata_max_bytes` for repositories |
+| `VECTRA_CLIENT_MAX_AGE_SECONDS` | `60` | Default `client_max_age_seconds` for repositories |
+| `VECTRA_STALE_ON_ERROR` | `true` | Default `stale_on_error` for repositories |
+| `VECTRA_PREPARED_CACHE_BYTES` | `256MiB` | Memory for npm metadata kept ready to send |
 | `VECTRA_UPSTREAM_CONCURRENCY` | `32` | Concurrent requests per upstream `host:port` |
 | `VECTRA_UPSTREAM_RETRIES` | `2` | Extra attempts for transient upstream failures |
 | `VECTRA_UPSTREAM_RETRY_BASE_MS` | `100` | Base delay for exponential retry backoff |
@@ -207,7 +239,7 @@ The named `vectra_data` volume persists both the SQLite database and artifact st
 
 ```text
 src/{main,config,state,api,auth,data_plane,pypi,pypi_hosted,cargo,cargo_hosted,go,net,upstream,storage,maintenance,cache,observability,ui}.rs
-migrations/{0001_initial,0002_blob_references,0003_npm_proxy_cache,0004_npm_metadata_variants,0005_auth_tokens,0006_pypi_proxy_cache,0007_cargo_proxy_cache,0008_go_proxy_cache,0009_publishing,0010_pypi_hosted}.sql
+migrations/{0001_initial,0002_blob_references,0003_npm_proxy_cache,0004_npm_metadata_variants,0005_auth_tokens,0006_pypi_proxy_cache,0007_cargo_proxy_cache,0008_go_proxy_cache,0009_publishing,0010_pypi_hosted,0011_blob_access}.sql
 deployments/compose/docker-compose.yml
 docs/{status,architecture,storage-engine,vectra-technical-specification}.md
 tests/npm_cli.rs
@@ -244,7 +276,10 @@ Tarball URLs in metadata are rewritten to absolute URLs pointing at Vectra. The 
 
 ### Cache policy
 
-The repository `config.cache` object tunes the metadata cache:
+The repository `config.cache` object tunes the metadata cache. Each field it
+leaves out takes the server default from the `VECTRA_METADATA_*`,
+`VECTRA_CLIENT_MAX_AGE_SECONDS` and `VECTRA_STALE_ON_ERROR` variables, clamped
+to the same bounds:
 
 | Field | Default | Bounds |
 |---|---|---|
@@ -253,9 +288,9 @@ The repository `config.cache` object tunes the metadata cache:
 | `client_max_age_seconds` | `60` | 0–31536000 |
 | `stale_on_error` | `true` | boolean |
 
-Stale metadata is served after a transport failure or a 5xx response only when `stale_on_error` is enabled. Values are clamped when read from storage and rejected by the repository API when out of range. Tarball responses stay immutable (`max-age=31536000`) because their blob digest cannot change; there is no size-based eviction yet.
+Stale metadata is served after a transport failure or a 5xx response only when `stale_on_error` is enabled. Values are clamped when read from storage and rejected by the repository API when out of range. Tarball responses stay immutable (`max-age=31536000`) because their blob digest cannot change. Size and idle limits for cached files are described under [Proxy cache eviction](#proxy-cache-eviction).
 
-This is still not production-complete: size-based eviction is not implemented, the SSRF policy is IP-based without a per-upstream allowlist, resilience state is per process, and upstream tarball host policy is intentionally restrictive. Run `cargo check` and `cargo test` in an environment with stable Rust before deployment.
+This is still not production-complete: the SSRF policy is IP-based without a per-upstream allowlist, resilience state is per process, and upstream tarball host policy is intentionally restrictive. Run `cargo check` and `cargo test` in an environment with stable Rust before deployment.
 
 ## PyPI repositories (proxy and hosted)
 
