@@ -2,6 +2,7 @@ mod api;
 mod auth;
 mod cache;
 mod cargo;
+mod cargo_hosted;
 mod config;
 mod data_plane;
 mod go;

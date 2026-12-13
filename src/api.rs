@@ -234,6 +234,7 @@ pub(crate) async fn insert_repository(
     let name = input.name.trim();
     validate_name(name)?;
     validate_format(&input.format)?;
+    validate_reserved(name, &input.format)?;
     validate_kind(&input.kind)?;
     validate_config(&input.config, state.config.allow_private_upstreams).map_err(unprocessable)?;
 
@@ -294,6 +295,7 @@ async fn update_repository(
     let kind = input.kind.unwrap_or(existing.kind);
     validate_name(name.trim())?;
     validate_format(&format)?;
+    validate_reserved(name.trim(), &format)?;
     validate_kind(&kind)?;
     let config = match input.config {
         Some(value) => {
@@ -380,7 +382,7 @@ pub(crate) struct CreatedToken {
 }
 
 
-const TOKEN_SCOPES: [&str; 2] = ["admin", "repository"];
+const TOKEN_SCOPES: [&str; 3] = ["admin", "repository", "publish"];
 
 fn generate_token() -> String {
     format!(
@@ -436,10 +438,10 @@ pub(crate) async fn insert_token(state: &AppState, input: CreateToken) -> Result
     }
 
     let repository_id = match input.scope.as_str() {
-        "repository" => {
+        scope @ ("repository" | "publish") => {
             let repository_id = input
                 .repository_id
-                .ok_or_else(|| unprocessable("repository scope requires repository_id".to_owned()))?;
+                .ok_or_else(|| unprocessable(format!("{scope} scope requires repository_id")))?;
             let exists: i64 =
                 sqlx::query_scalar("SELECT count(*) FROM repositories WHERE id = ?")
                     .bind(&repository_id)
@@ -556,6 +558,15 @@ fn validate_name(name: &str) -> Result<(), ApiError> {
         return Err(unprocessable(
             "name may only contain ASCII letters, digits, '-', '_' and '.'".to_owned(),
         ));
+    }
+    Ok(())
+}
+
+/// `/cargo/index/` and `/cargo/api/` address the single Cargo proxy, so a Cargo
+/// repository by those names could never be reached at `/cargo/<name>/`.
+fn validate_reserved(name: &str, format: &str) -> Result<(), ApiError> {
+    if format == "cargo" && matches!(name, "index" | "api") {
+        return Err(unprocessable(format!("'{name}' is reserved for Cargo repositories")));
     }
     Ok(())
 }
@@ -736,6 +747,22 @@ mod tests {
 
         let (_, page) = send(&app, Method::GET, "/repositories?limit=1&offset=1", None).await;
         assert_eq!((names(&page), page["total"].clone()), (vec!["bx1".to_owned()], json!(3)));
+    }
+
+    #[tokio::test]
+    async fn cargo_route_names_are_reserved_and_publish_tokens_need_a_repository() {
+        let (_dir, _state, app) = test_app().await;
+        for name in ["index", "api"] {
+            let payload = json!({"name": name, "format": "cargo", "kind": "hosted"});
+            let (status, _) = send(&app, Method::POST, "/repositories", Some(payload)).await;
+            assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{name}");
+        }
+        let payload = json!({"name": "index", "format": "npm", "kind": "hosted"});
+        assert_eq!(send(&app, Method::POST, "/repositories", Some(payload)).await.0, StatusCode::CREATED);
+
+        let (status, body) = send(&app, Method::POST, "/tokens", Some(json!({"name": "p", "scope": "publish"}))).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+        assert!(body["error"].as_str().unwrap().contains("publish scope requires repository_id"));
     }
 
     #[tokio::test]

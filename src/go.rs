@@ -24,7 +24,7 @@ use crate::{
     cache::{CacheConfig, CachePolicy},
     data_plane::{
         blob_response, document_response, fetch_to_blob, find_single_proxy, load_index, response, IndexCache,
-        ProxyRepository,
+        RepositoryRecord,
     },
     net::ensure_allowed_host,
     observability::{record_cache, CacheResult},
@@ -134,7 +134,7 @@ pub async fn dispatch(
 }
 
 async fn serve_file(
-    state: &AppState, repo: &ProxyRepository, settings: &Settings, path: &str, content_type: &'static str,
+    state: &AppState, repo: &RepositoryRecord, settings: &Settings, path: &str, content_type: &'static str,
     method: &Method,
 ) -> Response<Body> {
     let lock = state.cache_lock(&format!("go:file:{}:{path}", repo.id));

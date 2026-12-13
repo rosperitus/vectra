@@ -81,8 +81,9 @@ struct RepositorySettings {
 }
 
 #[derive(Debug, FromRow)]
-pub(crate) struct ProxyRepository {
+pub(crate) struct RepositoryRecord {
     pub(crate) id: String,
+    pub(crate) kind: String,
     pub(crate) config: String,
 }
 
@@ -198,12 +199,18 @@ pub(crate) fn document_response(
 
 /// The proxy repository serving `format`. Adapters route by protocol prefix,
 /// so exactly one proxy per format is supported; zero or several yield `None`.
-pub(crate) async fn find_single_proxy(state: &AppState, format: &str) -> Result<Option<ProxyRepository>, sqlx::Error> {
-    let rows = sqlx::query_as::<_, ProxyRepository>(
-        "SELECT id, config FROM repositories WHERE format = ? AND kind = 'proxy' ORDER BY name LIMIT 2"
+pub(crate) async fn find_single_proxy(state: &AppState, format: &str) -> Result<Option<RepositoryRecord>, sqlx::Error> {
+    let rows = sqlx::query_as::<_, RepositoryRecord>(
+        "SELECT id, kind, config FROM repositories WHERE format = ? AND kind = 'proxy' ORDER BY name LIMIT 2"
     ).bind(format).fetch_all(&state.db).await?;
     if rows.len() != 1 { return Ok(None); }
     Ok(rows.into_iter().next())
+}
+
+/// The `format` repository called `name`, whatever its kind.
+pub(crate) async fn find_named(state: &AppState, format: &str, name: &str) -> Result<Option<RepositoryRecord>, sqlx::Error> {
+    sqlx::query_as::<_, RepositoryRecord>("SELECT id, kind, config FROM repositories WHERE format = ? AND name = ?")
+        .bind(format).bind(name).fetch_optional(&state.db).await
 }
 
 fn parse_settings(config: &str, allow_private_upstreams: bool) -> Result<RepositorySettings, String> {
@@ -220,7 +227,7 @@ fn parse_settings(config: &str, allow_private_upstreams: bool) -> Result<Reposit
 }
 
 async fn load_metadata(
-    state: &AppState, repo: &ProxyRepository, settings: &RepositorySettings, package: &str,
+    state: &AppState, repo: &RepositoryRecord, settings: &RepositorySettings, package: &str,
     variant: MetadataVariant, search_all_variants: bool,
 ) -> Result<String, StatusCode> {
     let key = format!("npm:metadata:{}:{}:{}", repo.id, variant.as_str(), package);
@@ -514,7 +521,7 @@ fn rewrite_tarball_urls(value: &mut Value, package: &str, base: &str) {
 }
 
 async fn serve_tarball(
-    state: &AppState, repo: &ProxyRepository, settings: &RepositorySettings,
+    state: &AppState, repo: &RepositoryRecord, settings: &RepositorySettings,
     package: &str, filename: &str, method: &Method, variant: MetadataVariant,
 ) -> Response<Body> {
     if filename.is_empty() || filename.contains('/') || filename.contains('\\') || filename == "." || filename == ".." {

@@ -20,7 +20,7 @@ use crate::{
     cache::{CacheConfig, CachePolicy},
     data_plane::{
         blob_response, document_response, fetch_to_blob, find_single_proxy, load_index, request_base, response,
-        IndexCache, ProxyRepository,
+        IndexCache, RepositoryRecord,
     },
     net::ensure_allowed_host,
     observability::{record_cache, CacheResult},
@@ -124,7 +124,7 @@ pub async fn dispatch(
 }
 
 async fn serve_project(
-    state: &AppState, repo: &ProxyRepository, settings: &Settings, project: &str,
+    state: &AppState, repo: &RepositoryRecord, settings: &Settings, project: &str,
     headers: &HeaderMap, method: &Method,
 ) -> Response<Body> {
     let raw = match load_project(state, repo, settings, project).await {
@@ -149,7 +149,7 @@ async fn serve_project(
 }
 
 async fn serve_file(
-    state: &AppState, repo: &ProxyRepository, settings: &Settings, project: &str, filename: &str,
+    state: &AppState, repo: &RepositoryRecord, settings: &Settings, project: &str, filename: &str,
     method: &Method,
 ) -> Response<Body> {
     let lock = state.cache_lock(&format!("pypi:file:{}:{project}:{filename}", repo.id));
@@ -212,7 +212,7 @@ async fn serve_file(
 /// Returns the upstream PEP 691 document for `project` through the shared
 /// index cache.
 async fn load_project(
-    state: &AppState, repo: &ProxyRepository, settings: &Settings, project: &str,
+    state: &AppState, repo: &RepositoryRecord, settings: &Settings, project: &str,
 ) -> Result<String, StatusCode> {
     let url = settings.index.join(&format!("{project}/")).map_err(|_| StatusCode::BAD_REQUEST)?;
     let cache = IndexCache {

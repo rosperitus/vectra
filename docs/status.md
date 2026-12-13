@@ -25,7 +25,7 @@ clients.
 - [x] SQLite via SQLx with WAL, foreign keys, busy timeout, automatic migrations
 - [x] Migrations `0001_initial`, `0002_blob_references`, `0003_npm_proxy_cache`,
   `0004_npm_metadata_variants`, `0005_auth_tokens`, `0006_pypi_proxy_cache`,
-  `0007_cargo_proxy_cache`, `0008_go_proxy_cache`
+  `0007_cargo_proxy_cache`, `0008_go_proxy_cache`, `0009_publishing`
 - [x] Prometheus metrics endpoint and structured logging (`RUST_LOG`)
 - [x] Repository management API: list, create, get, update and delete with validation
 - [x] Bearer-token authentication for control and data planes, enabled by
@@ -51,6 +51,7 @@ clients.
 - [x] Reference-aware garbage collection with grace period and crash-safe
   reconciliation of `blob_references`, `artifacts` and the proxy file caches
   (`npm_tarball_cache`, `pypi_file_cache`, `cargo_crate_cache`, `go_file_cache`)
+  and published crates (`cargo_hosted_versions`)
 - [x] Background GC worker plus an admin `POST /api/v1/maintenance/gc` trigger
 - [x] Read-only audit (`POST /api/v1/maintenance/audit`): missing, corrupt,
   orphaned and temporary files
@@ -91,6 +92,17 @@ clients.
   (default `files.pythonhosted.org` for `pypi.org`); HTTPS, no credentials
 - [x] Files are GC owners through `pypi_file_cache` and `pypi_file` references
 
+### Cargo Hosted (publishing)
+- [x] `publish` token scope: reads and publishes to one repository
+- [x] Cargo repositories addressable by name at `/cargo/<repository>/`
+- [x] `cargo publish` (`PUT /api/v1/crates/new`): index line built from the
+  metadata (`registry`, `package`, `features2` with `v: 2`, `rust_version`),
+  `.crate` stored as a blob whose SHA-256 is the `cksum`
+- [x] Immutable versions: build-metadata duplicates `409`; a name keeps its
+  first spelling with `-`/`_` equivalence; per-crate publish lock
+- [x] `cargo yank` / `--undo` flip a flag rendered into the index
+- [x] Generated `config.json` with `dl`, `api` and `auth-required`
+
 ### Cargo Proxy (read-only sparse registry, exactly one repository)
 - [x] Generated `config.json` with `dl` pointing at Vectra and `auth-required`
   when authentication is on; cargo works with a `Bearer` repository token
@@ -114,9 +126,9 @@ clients.
   optional SHA-256 check (`fetch_to_blob`) shared by PyPI, Cargo and Go
 
 ### Verification performed
-- `cargo build`, `cargo check`, `cargo test` pass; 68 unit tests green
-  (11 storage, GC and repair, 7 upstream resilience, 7 npm adapter, 5 PyPI adapter, 4 Cargo adapter, 3 Go adapter,
-  3 cache policy, 3 upstream network policy, 8 authentication, 9 repository,
+- `cargo build`, `cargo check`, `cargo test` pass; 72 unit tests green
+  (11 storage, GC and repair, 7 upstream resilience, 7 npm adapter, 5 PyPI adapter, 4 Cargo adapter, 3 hosted Cargo, 3 Go adapter,
+  3 cache policy, 3 upstream network policy, 8 authentication, 10 repository,
   token and maintenance API, 1 observability, 7 admin UI) plus one gated npm
   CLI end-to-end test
 - Real upstream `registry.npmjs.org`: metadata 200, `If-None-Match` 304,
@@ -139,6 +151,12 @@ clients.
   succeeds under auth; the same scheme with another repository's token gets
   403. The go command refuses credentials over plain HTTP (its own policy), so
   authenticated Go access was not run end to end
+- Real `cargo publish --registry internal` of a library depending on `itoa`
+  and an optional `cfg-if` (`dep:` feature) succeeded with a publish token and
+  got 403 with a read token; cargo itself refused the duplicate. A consumer
+  depending on it from the hosted registry, with crates.io replaced by the
+  Vectra proxy, built and ran. `cargo yank` and `cargo yank --undo` updated the
+  index; GC then deleted nothing and audit verified every object
 - Real `npm install left-pad` and `npm install @isaacs/string-locale-compare`
   succeed through the proxy; second requests are served from the cache
 - Repository API: create 201, list/get 200, patch 200, delete 204, duplicate 409,
@@ -215,7 +233,7 @@ clients.
 | npm | Exactly one npm proxy repository supported; a second one yields 503 |
 | Deletion | Repository deletion cascades metadata; blob bytes become collectable only after the grace period, and generic owner types other than `npm_tarball`, `pypi_file`, `cargo_crate` and `go_file` are never reference-pruned |
 | Integrity | Audit/repair cannot restore missing or corrupt bytes: referenced breakage is reported as unrepaired and left in place, and repair has to re-hash every catalogued object |
-| Protocols | Go is proxy-only, does not proxy the checksum database and needs HTTPS for authenticated clients; Cargo is proxy-only (no publish, yank, owners or search API, upstream `config.json` not read); PyPI is proxy-only: no upload, hosted repository, PEP 658 metadata files or root project list, and the upstream must support PEP 691 JSON |
+| Protocols | Go is proxy-only, does not proxy the checksum database and needs HTTPS for authenticated clients; Cargo hosted has publish and yank but no owners or search API and does not inspect `.crate` contents; the Cargo proxy does not read the upstream `config.json`; groups are not supported for any format; PyPI is proxy-only: no upload, hosted repository, PEP 658 metadata files or root project list, and the upstream must support PEP 691 JSON |
 | UI | No user accounts or CSRF tokens; the session cookie carries the admin token and HTMX is not used yet |
 | Auth limit | Keyed by the TCP peer and kept per process: behind a reverse proxy all clients share one budget, and a restart resets the counters |
 | Tests | npm CLI e2e requires network and runs in CI; no load or crash-recovery suite |
@@ -227,7 +245,7 @@ clients.
 Done; see "Known limitations and gaps" for what remains.
 
 ### P2 — protocol coverage
-1. Cargo and PyPI publishing (hosted repositories).
+1. PyPI publishing (hosted repositories, `twine upload`).
 2. npm Hosted and Group repositories once publishing and auth exist.
 
 ### P3 — management and production
@@ -240,7 +258,7 @@ Done; see "Known limitations and gaps" for what remains.
 | Phase | Scope | Status |
 |---|---|---|
 | 1 | Core infrastructure (server, router, storage, repos API, auth, metrics, logging, Docker) | Mostly done; shared cache engine and Admin UI missing |
-| 2 | npm / PyPI / Go / Cargo ecosystems | Read-only proxies for all four done; publishing and hosted repositories pending |
+| 2 | npm / PyPI / Go / Cargo ecosystems | Proxies for all four and hosted Cargo done; PyPI and npm publishing pending |
 | 3 | Performance and reliability | Not started (per-key coalescing exists) |
 | 4 | Management and production hardening | Not started |
 | 5 | Maven, OCI, NuGet | Not started |

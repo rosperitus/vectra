@@ -17,11 +17,12 @@ Initial Rust service scaffold for the Vectra package and artifact registry.
 - Upstream resilience: bounded retries with jitter, per-host circuit breaker and concurrency limits
 - Bearer-token authentication with admin and repository-scoped API tokens
 - Read-only PyPI proxy (PEP 503 HTML and PEP 691 JSON) with hash-verified file caching
-- Read-only Cargo sparse registry proxy with checksum-verified crate caching
+- Cargo sparse registries: a proxy with checksum-verified crate caching and
+  hosted repositories with `cargo publish` and `cargo yank`
 - Read-only Go module proxy (`GOPROXY` protocol)
 - Dockerfile and Docker Compose deployment with persistent `/data` volume
 
-**Important:** npm Proxy is an initial read-only implementation, not production-complete. PyPI, Cargo and Go are read-only proxies as well. Publish/hosted flows, RBAC and OIDC are not implemented. Storage Engine is an internal service; no unauthenticated generic blob HTTP endpoint is exposed.
+**Important:** npm Proxy is an initial read-only implementation, not production-complete. PyPI, Cargo and Go are read-only proxies as well; Cargo also has hosted repositories with publishing. Publishing for the other formats, RBAC and OIDC are not implemented. Storage Engine is an internal service; no unauthenticated generic blob HTTP endpoint is exposed.
 
 ## Project status
 
@@ -84,7 +85,8 @@ creating the first token enables enforcement immediately:
 - `401` responses carry `WWW-Authenticate: Bearer`.
 
 Admin tokens manage repositories and tokens. Repository tokens only read the
-data plane of their repository; the control plane returns `403`. Only a
+data plane of their repository; publish tokens read it and publish to it
+(hosted repositories). Both get `403` from the control plane. Only a
 SHA-256 hash of each token is stored, so a token value is shown once at
 creation.
 
@@ -97,6 +99,7 @@ creation.
 ```json
 {"name": "ci", "scope": "admin"}
 {"name": "npm-reader", "scope": "repository", "repository_id": "<repo id>"}
+{"name": "ci-publisher", "scope": "publish", "repository_id": "<repo id>"}
 ```
 
 Point npm at a repository token through `.npmrc`:
@@ -143,7 +146,7 @@ clients share one budget; `X-Forwarded-For` is not trusted.
 
 The filesystem backend stores immutable objects under `VECTRA_STORAGE_PATH/sha256/<2>/<2>/<digest>` and incomplete uploads under `.tmp`. Uploads are streamed in 256 KiB chunks, hashed with SHA-256, fsynced, atomically published with a same-filesystem hard link, and verified before catalog registration. SQLite stores blob metadata and logical references, not artifact bytes. See [docs/storage-engine.md](docs/storage-engine.md).
 
-Blobs stay alive while any `blob_references`, `artifacts`, `npm_tarball_cache`, `pypi_file_cache`, `cargo_crate_cache` or `go_file_cache` row owns them. The background collector runs at startup and then every `VECTRA_GC_INTERVAL_SECONDS`; it removes a blob only when it is unreferenced and older than `VECTRA_GC_GRACE_SECONDS`. The grace window protects a freshly written object whose owner row has not landed yet.
+Blobs stay alive while any `blob_references`, `artifacts`, `npm_tarball_cache`, `pypi_file_cache`, `cargo_crate_cache`, `go_file_cache` or `cargo_hosted_versions` row owns them. The background collector runs at startup and then every `VECTRA_GC_INTERVAL_SECONDS`; it removes a blob only when it is unreferenced and older than `VECTRA_GC_GRACE_SECONDS`. The grace window protects a freshly written object whose owner row has not landed yet.
 
 Garbage collection is crash-safe: the blob row is deleted first, then the file, so a crash never leaves a catalogued object that cannot be downloaded. Files that lost their row, leftover `.tmp` uploads and `npm_tarball`, `pypi_file`, `cargo_crate` and `go_file` references whose cache row vanished are reconciled on the next pass. Admins can trigger a pass synchronously with `POST /api/v1/maintenance/gc`, which returns the counters (pruned references, deleted blobs and objects, swept orphans, removed temporary files, failures).
 
@@ -202,8 +205,8 @@ The named `vectra_data` volume persists both the SQLite database and artifact st
 ## Layout
 
 ```text
-src/{main,config,state,api,auth,data_plane,pypi,cargo,go,net,upstream,storage,maintenance,cache,observability,ui}.rs
-migrations/{0001_initial,0002_blob_references,0003_npm_proxy_cache,0004_npm_metadata_variants,0005_auth_tokens,0006_pypi_proxy_cache,0007_cargo_proxy_cache,0008_go_proxy_cache}.sql
+src/{main,config,state,api,auth,data_plane,pypi,cargo,cargo_hosted,go,net,upstream,storage,maintenance,cache,observability,ui}.rs
+migrations/{0001_initial,0002_blob_references,0003_npm_proxy_cache,0004_npm_metadata_variants,0005_auth_tokens,0006_pypi_proxy_cache,0007_cargo_proxy_cache,0008_go_proxy_cache,0009_publishing}.sql
 deployments/compose/docker-compose.yml
 docs/{status,architecture,storage-engine,vectra-technical-specification}.md
 tests/npm_cli.rs
@@ -212,7 +215,7 @@ tests/npm_cli.rs
 ```
 
 ## Next implementation steps
-1. Publishing and hosted repositories for npm, PyPI and Cargo.
+1. Publishing and hosted repositories for PyPI, then npm.
 
 ## Tests
 
@@ -285,7 +288,7 @@ and `config.cache` settings as npm apply.
   distribution itself. There is no root `/pypi/simple/` listing, no upload and
   no hosted repository yet.
 
-## Cargo Proxy (read-only sparse registry)
+## Cargo registries (proxy and hosted)
 
 `/cargo/index/` is a sparse index for exactly one Cargo proxy repository.
 Replace crates.io with it in `~/.cargo/config.toml`:
@@ -321,8 +324,38 @@ CARGO_REGISTRIES_VECTRA_TOKEN="Bearer vct_..." cargo fetch
 - `config.json` is generated: `dl` points at
   `/cargo/api/v1/crates/<name>/<version>/download`. A `.crate` is cached only
   when its SHA-256 matches the index `cksum`; a mismatch returns `502`.
-- Publishing, yanking, owners and search (the `api` endpoints) are not
-  implemented.
+- Every Cargo repository is also reachable by name at
+  `/cargo/<repository>/index/`; the names `index` and `api` are reserved.
+
+### Hosted Cargo repositories
+
+A repository with `"format": "cargo", "kind": "hosted"` stores what is
+published to it. Publishing and yanking need an admin token or a `publish`
+token for the repository:
+
+```toml
+[registries.internal]
+index = "sparse+http://127.0.0.1:8080/cargo/internal/index/"
+```
+
+```bash
+CARGO_REGISTRIES_INTERNAL_TOKEN="Bearer vct_..." cargo publish --registry internal
+CARGO_REGISTRIES_INTERNAL_TOKEN="Bearer vct_..." cargo yank --registry internal demo@1.0.0
+```
+
+- The index line is built from the publish metadata: dependencies keep their
+  `registry` (crates.io dependencies stay resolvable), renamed dependencies get
+  `package`, and features using `dep:` or `?/` go to `features2` with `"v": 2`.
+  `cksum` is the SHA-256 of the stored `.crate`.
+- Versions are immutable. A version that differs only in build metadata is a
+  duplicate (`409`), and a crate name keeps the spelling it was first published
+  with; `-` and `_` count as the same name.
+- Yanking flips a flag shown in the index; yanked versions stay downloadable
+  for existing lock files.
+- Publishes of one crate are serialized; a request may be up to 32 MiB.
+- Owners, search and the `Cargo.toml` inside the `.crate` are not checked or
+  served: whoever holds a publish token is trusted.
+- Proxy repositories refuse `publish` and `yank` with `405`.
 
 ## Go Proxy (read-only GOPROXY)
 

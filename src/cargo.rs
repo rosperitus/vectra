@@ -1,15 +1,21 @@
-//! Read-only Cargo sparse registry proxy (RFC 2789).
+//! Cargo sparse registries (RFC 2789): a read-only proxy here, hosted
+//! repositories in [`crate::cargo_hosted`].
 //!
-//! Routes, relative to `sparse+<origin>/cargo/index/`:
-//! - `config.json`: generated here; downloads point at Vectra.
-//! - `<prefix>/<name>`: index files, cached and served as the upstream sent them.
-//! - `/cargo/api/v1/crates/<name>/<version>/download`: `.crate` files, cached
-//!   only when their SHA-256 matches the `cksum` in the index.
+//! `/cargo/index/` and `/cargo/api/` address the single Cargo proxy, as they
+//! always have; `/cargo/<repository>/index/` and `/cargo/<repository>/api/`
+//! address any Cargo repository by name. Below that prefix:
+//! - `index/config.json`: generated here; downloads (and for hosted
+//!   repositories the publish API) point at Vectra.
+//! - `index/<prefix>/<name>`: index files. A proxy serves them as the upstream
+//!   sent them, cached.
+//! - `api/v1/crates/<name>/<version>/download`: `.crate` files. A proxy caches
+//!   them only when their SHA-256 matches the `cksum` in the index.
+//! - `api/v1/crates/new`, `.../yank`, `.../unyank`: hosted repositories only.
 
 use axum::{
     body::Body,
-    extract::State,
-    http::{HeaderMap, Method, Response, StatusCode, Uri},
+    extract::{Request, State},
+    http::{HeaderMap, Method, Response, StatusCode},
 };
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -18,8 +24,8 @@ use sqlx::FromRow;
 use crate::{
     cache::{CacheConfig, CachePolicy},
     data_plane::{
-        blob_response, document_response, fetch_to_blob, find_single_proxy, load_index, request_base, response,
-        IndexCache, ProxyRepository,
+        blob_response, document_response, fetch_to_blob, find_named, find_single_proxy, load_index, request_base,
+        response, IndexCache, RepositoryRecord,
     },
     net::ensure_allowed_host,
     observability::{record_cache, CacheResult},
@@ -28,7 +34,7 @@ use crate::{
 
 const DEFAULT_INDEX: &str = "https://index.crates.io/";
 const CRATES_IO_DOWNLOADS: &str = "https://static.crates.io/crates";
-const CRATE_CONTENT_TYPE: &str = "application/gzip";
+pub(crate) const CRATE_CONTENT_TYPE: &str = "application/gzip";
 
 #[derive(Debug, Deserialize)]
 struct CargoConfig {
@@ -56,36 +62,74 @@ struct CachedCrate {
     digest: String,
 }
 
-enum Route {
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Route {
     Config,
+    /// Lowercase crate name.
     Index(String),
+    /// Lowercase crate name and version.
     Download(String, String),
+    Publish,
+    Yank { name: String, version: String, yanked: bool },
 }
 
-pub async fn dispatch(
-    State(state): State<AppState>,
-    uri: Uri,
-    method: Method,
-    headers: HeaderMap,
-) -> Response<Body> {
-    if method != Method::GET && method != Method::HEAD {
-        return response(StatusCode::METHOD_NOT_ALLOWED, "only GET and HEAD are supported");
+impl Route {
+    fn writes(&self) -> bool {
+        matches!(self, Self::Publish | Self::Yank { .. })
     }
-    let Some(route) = route(uri.path()) else {
+}
+
+pub async fn dispatch(State(state): State<AppState>, request: Request) -> Response<Body> {
+    let (parts, body) = request.into_parts();
+    let (method, headers) = (&parts.method, &parts.headers);
+    let Some(path) = parts.uri.path().strip_prefix("/cargo/") else {
         return response(StatusCode::NOT_FOUND, "unknown Cargo registry route");
     };
+    let (named, prefix, rest) = match path.split_once('/') {
+        Some(("index" | "api", _)) => (None, "/cargo".to_owned(), path),
+        Some((name, rest)) => (Some(name), format!("/cargo/{name}"), rest),
+        None => return response(StatusCode::NOT_FOUND, "unknown Cargo registry route"),
+    };
+    let Some(route) = route(method, rest) else {
+        return response(StatusCode::NOT_FOUND, "unknown Cargo registry route or method");
+    };
 
-    let repository = match find_single_proxy(&state, "cargo").await {
+    let lookup = match named {
+        Some(name) => find_named(&state, "cargo", name).await,
+        None => find_single_proxy(&state, "cargo").await,
+    };
+    let repository = match lookup {
         Ok(Some(repository)) => repository,
+        Ok(None) if named.is_some() => return response(StatusCode::NOT_FOUND, "no Cargo repository by that name"),
         Ok(None) => return response(StatusCode::SERVICE_UNAVAILABLE, "no enabled Cargo proxy repository configured"),
         Err(error) => {
-            tracing::error!(%error, "failed to resolve Cargo proxy repository");
+            tracing::error!(%error, "failed to resolve Cargo repository");
             return response(StatusCode::INTERNAL_SERVER_ERROR, "repository lookup failed");
         }
     };
-    if let Err(error) = crate::auth::guard_repository(&state, &headers, &repository.id).await {
+    if route.writes() {
+        if let Err(error) = crate::auth::guard_publish(&state, headers, &repository.id).await {
+            return error.into_response();
+        }
+    } else if let Err(error) = crate::auth::guard_repository(&state, headers, &repository.id).await {
         return error;
     }
+
+    match repository.kind.as_str() {
+        "proxy" if route.writes() => crate::cargo_hosted::cargo_error(
+            StatusCode::METHOD_NOT_ALLOWED,
+            "this is a proxy repository; publish to a hosted repository",
+        ),
+        "proxy" => serve_proxy(&state, &repository, route, &prefix, headers, method).await,
+        "hosted" => crate::cargo_hosted::handle(&state, &repository, route, &prefix, headers, method, body).await,
+        _ => response(StatusCode::NOT_FOUND, "group Cargo repositories are not supported yet"),
+    }
+}
+
+async fn serve_proxy(
+    state: &AppState, repository: &RepositoryRecord, route: Route, prefix: &str, headers: &HeaderMap,
+    method: &Method,
+) -> Response<Body> {
     let settings = match parse_settings(&repository.config, state.config.allow_private_upstreams) {
         Ok(settings) => settings,
         Err(error) => {
@@ -93,52 +137,60 @@ pub async fn dispatch(
             return response(StatusCode::BAD_GATEWAY, "invalid Cargo repository configuration");
         }
     };
-
     match route {
         Route::Config => {
             // Without markers, cargo appends `/{crate}/{version}/download`.
-            let mut config = json!({ "dl": format!("{}/cargo/api/v1/crates", request_base(&state, &headers)) });
-            if crate::auth::enabled(&state) {
+            let mut config = json!({ "dl": format!("{}{prefix}/api/v1/crates", request_base(state, headers)) });
+            if crate::auth::enabled(state) {
                 config["auth-required"] = Value::Bool(true);
             }
             let bytes = config.to_string().into_bytes();
-            document_response(&headers, &method, "application/json", bytes, settings.cache.client_max_age_seconds)
+            document_response(headers, method, "application/json", bytes, settings.cache.client_max_age_seconds)
         }
-        Route::Index(name) => match load_crate_index(&state, &repository, &settings, &name).await {
+        Route::Index(name) => match load_crate_index(state, repository, &settings, &name).await {
             Ok(document) => document_response(
-                &headers, &method, "text/plain; charset=utf-8", document.into_bytes(),
+                headers, method, "text/plain; charset=utf-8", document.into_bytes(),
                 settings.cache.client_max_age_seconds,
             ),
             Err(status) => response(status, "Cargo index upstream request failed"),
         },
-        Route::Download(name, version) => {
-            serve_crate(&state, &repository, &settings, &name, &version, &method).await
-        }
+        Route::Download(name, version) => serve_crate(state, repository, &settings, &name, &version, method).await,
+        Route::Publish | Route::Yank { .. } => unreachable!("writes are refused before reaching a proxy"),
     }
 }
 
-/// Parses a registry path. Index file paths must be exactly where cargo looks
-/// for the lowercase name; download names may use any case.
-fn route(path: &str) -> Option<Route> {
-    let path = path.strip_prefix("/cargo/")?;
+/// Parses a path below the registry prefix. Index file paths must be exactly
+/// where cargo looks for the lowercase name; other names may use any case.
+fn route(method: &Method, path: &str) -> Option<Route> {
+    let read = *method == Method::GET || *method == Method::HEAD;
     if path == "index/config.json" {
-        return Some(Route::Config);
+        return read.then_some(Route::Config);
     }
     if let Some(index_file) = path.strip_prefix("index/") {
         let name = index_file.rsplit('/').next()?;
         let canonical = valid_crate_name(name) && name == name.to_ascii_lowercase() && index_file == index_path(name);
-        return canonical.then(|| Route::Index(name.to_owned()));
+        return (read && canonical).then(|| Route::Index(name.to_owned()));
     }
-    match path.split('/').collect::<Vec<_>>().as_slice() {
-        ["api", "v1", "crates", name, version, "download"] if valid_crate_name(name) && valid_version(version) => {
-            Some(Route::Download(name.to_ascii_lowercase(), (*version).to_owned()))
+    let crate_version = |name: &str, version: &str| {
+        (valid_crate_name(name) && valid_version(version)).then(|| (name.to_ascii_lowercase(), version.to_owned()))
+    };
+    match (method.as_str(), path.split('/').collect::<Vec<_>>().as_slice()) {
+        ("PUT", ["api", "v1", "crates", "new"]) => Some(Route::Publish),
+        ("GET" | "HEAD", ["api", "v1", "crates", name, version, "download"]) => {
+            crate_version(name, version).map(|(name, version)| Route::Download(name, version))
+        }
+        ("DELETE", ["api", "v1", "crates", name, version, "yank"]) => {
+            crate_version(name, version).map(|(name, version)| Route::Yank { name, version, yanked: true })
+        }
+        ("PUT", ["api", "v1", "crates", name, version, "unyank"]) => {
+            crate_version(name, version).map(|(name, version)| Route::Yank { name, version, yanked: false })
         }
         _ => None,
     }
 }
 
 async fn load_crate_index(
-    state: &AppState, repo: &ProxyRepository, settings: &Settings, name: &str,
+    state: &AppState, repo: &RepositoryRecord, settings: &Settings, name: &str,
 ) -> Result<String, StatusCode> {
     let url = settings.index.join(&index_path(name)).map_err(|_| StatusCode::BAD_REQUEST)?;
     let cache = IndexCache {
@@ -163,7 +215,7 @@ async fn load_crate_index(
 }
 
 async fn serve_crate(
-    state: &AppState, repo: &ProxyRepository, settings: &Settings, name: &str, version: &str, method: &Method,
+    state: &AppState, repo: &RepositoryRecord, settings: &Settings, name: &str, version: &str, method: &Method,
 ) -> Response<Body> {
     let lock = state.cache_lock(&format!("cargo:crate:{}:{name}:{version}", repo.id));
     let _guard = lock.lock().await;
@@ -295,7 +347,7 @@ fn find_version(index: &str, version: &str) -> Option<(String, String)> {
 }
 
 /// Sparse index location of a lowercase crate name.
-fn index_path(name: &str) -> String {
+pub(crate) fn index_path(name: &str) -> String {
     match name.len() {
         1 => format!("1/{name}"),
         2 => format!("2/{name}"),
@@ -306,13 +358,13 @@ fn index_path(name: &str) -> String {
 
 /// crates.io naming rules: 1–64 ASCII letters, digits, `-` and `_`,
 /// starting with a letter.
-fn valid_crate_name(name: &str) -> bool {
+pub(crate) fn valid_crate_name(name: &str) -> bool {
     (1..=64).contains(&name.len())
         && name.starts_with(|c: char| c.is_ascii_alphabetic())
         && name.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
 }
 
-fn valid_version(version: &str) -> bool {
+pub(crate) fn valid_version(version: &str) -> bool {
     (1..=128).contains(&version.len())
         && version.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'+'))
 }
@@ -328,16 +380,29 @@ mod tests {
         assert_eq!(index_path("log"), "3/l/log");
         assert_eq!(index_path("serde"), "se/rd/serde");
 
-        assert!(matches!(route("/cargo/index/config.json"), Some(Route::Config)));
-        assert!(matches!(route("/cargo/index/se/rd/serde"), Some(Route::Index(name)) if name == "serde"));
-        for path in ["/cargo/index/se/rd/Serde", "/cargo/index/xx/rd/serde", "/cargo/index/../etc", "/cargo/index/3/l/../log"] {
-            assert!(route(path).is_none(), "{path}");
+        let get = Method::GET;
+        assert_eq!(route(&get, "index/config.json"), Some(Route::Config));
+        assert_eq!(route(&get, "index/se/rd/serde"), Some(Route::Index("serde".to_owned())));
+        for path in ["index/se/rd/Serde", "index/xx/rd/serde", "index/../etc", "index/3/l/../log"] {
+            assert_eq!(route(&get, path), None, "{path}");
         }
-        assert!(matches!(
-            route("/cargo/api/v1/crates/Serde/1.0.0+build/download"),
-            Some(Route::Download(name, version)) if name == "serde" && version == "1.0.0+build"
-        ));
-        assert!(route("/cargo/api/v1/crates/serde/1.0;rm/download").is_none());
+        assert_eq!(
+            route(&get, "api/v1/crates/Serde/1.0.0+build/download"),
+            Some(Route::Download("serde".to_owned(), "1.0.0+build".to_owned()))
+        );
+        assert_eq!(route(&get, "api/v1/crates/serde/1.0;rm/download"), None);
+
+        assert_eq!(route(&Method::PUT, "api/v1/crates/new"), Some(Route::Publish));
+        assert_eq!(route(&get, "api/v1/crates/new"), None, "publishing needs PUT");
+        assert_eq!(
+            route(&Method::DELETE, "api/v1/crates/Demo/1.0.0/yank"),
+            Some(Route::Yank { name: "demo".to_owned(), version: "1.0.0".to_owned(), yanked: true })
+        );
+        assert_eq!(
+            route(&Method::PUT, "api/v1/crates/demo/1.0.0/unyank"),
+            Some(Route::Yank { name: "demo".to_owned(), version: "1.0.0".to_owned(), yanked: false })
+        );
+        assert_eq!(route(&Method::POST, "index/config.json"), None);
     }
 
     #[test]

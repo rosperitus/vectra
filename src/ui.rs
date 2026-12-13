@@ -82,7 +82,8 @@ async fn require_admin_ui(State(state): State<AppState>, request: Request, next:
     let token = auth::token_from_headers(headers).or_else(|| cookie_token(headers));
     match auth::authorize_token(&state, token.as_deref(), None).await {
         Ok(auth::Principal::Admin) => next.run(request).await,
-        Ok(auth::Principal::Repository(_)) | Err(auth::AuthError::Forbidden) => message_page(
+        Ok(auth::Principal::Repository(_) | auth::Principal::Publisher(_))
+        | Err(auth::AuthError::Forbidden) => message_page(
             &state,
             "Forbidden",
             StatusCode::FORBIDDEN,
@@ -143,7 +144,8 @@ async fn login(
             );
         }
         // A repository token is rejected as Forbidden when no repository is named.
-        Ok(auth::Principal::Repository(_)) | Err(auth::AuthError::Forbidden) => {
+        Ok(auth::Principal::Repository(_) | auth::Principal::Publisher(_))
+        | Err(auth::AuthError::Forbidden) => {
             (StatusCode::FORBIDDEN, REPOSITORY_TOKEN_REJECTED)
         }
         Err(auth::AuthError::Unauthorized) => (StatusCode::UNAUTHORIZED, "Invalid admin token."),
@@ -438,11 +440,11 @@ onsubmit="return confirm('Delete token {}?')"><button class="danger">Delete</but
 <h2>Create token</h2>
 <form method="post" action="/admin/tokens" class="grid">
 <input name="name" placeholder="name" maxlength="128" required>
-<select name="scope"><option>admin</option><option>repository</option></select>
+<select name="scope"><option>admin</option><option>repository</option><option>publish</option></select>
 <select name="repository_id"><option value="">(repository scope only)</option>{options}</select>
 <button>Create</button></form>
 <p class="muted">Admin tokens manage the control plane and the admin UI. Repository tokens only read
-the data plane of their repository. With no <code>VECTRA_ADMIN_TOKEN</code> set, deleting every token
+the data plane of their repository; publish tokens also publish to it. With no <code>VECTRA_ADMIN_TOKEN</code> set, deleting every token
 locks the control plane until a token is stored again.</p>"#,
         notice_html(notice)
     );

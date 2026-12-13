@@ -23,7 +23,10 @@ use crate::state::AppState;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Principal {
     Admin,
+    /// Reads one repository.
     Repository(String),
+    /// Reads and publishes to one repository.
+    Publisher(String),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -179,12 +182,14 @@ pub async fn authorize_token(
 
     match record.scope.as_str() {
         "admin" => Ok(Principal::Admin),
-        "repository" => {
+        scope @ ("repository" | "publish") => {
             let granted = record.repository_id.as_deref();
             match (granted, repository) {
-                (Some(granted), Some(repository)) if granted == repository => {
-                    Ok(Principal::Repository(repository.to_owned()))
-                }
+                (Some(granted), Some(repository)) if granted == repository => Ok(if scope == "publish" {
+                    Principal::Publisher(repository.to_owned())
+                } else {
+                    Principal::Repository(repository.to_owned())
+                }),
                 _ => Err(AuthError::Forbidden),
             }
         }
@@ -196,7 +201,7 @@ pub async fn authorize_token(
 pub async fn require_admin(State(state): State<AppState>, request: Request, next: Next) -> Response<Body> {
     match authorize(&state, request.headers(), None).await {
         Ok(Principal::Admin) => next.run(request).await,
-        Ok(Principal::Repository(_)) => AuthError::Forbidden.into_response(),
+        Ok(Principal::Repository(_) | Principal::Publisher(_)) => AuthError::Forbidden.into_response(),
         Err(error) => error.into_response(),
     }
 }
@@ -311,6 +316,15 @@ pub fn mark_enabled(state: &AppState) {
 /// failure so call sites stay compact.
 pub async fn guard_repository(state: &AppState, headers: &HeaderMap, repository: &str) -> Result<Principal, Response<Body>> {
     authorize(state, headers, Some(repository)).await.map_err(AuthError::into_response)
+}
+
+/// Write access to `repository`: an admin or a `publish` token for it. Open
+/// mode (no credentials configured) allows it, like every other operation.
+pub async fn guard_publish(state: &AppState, headers: &HeaderMap, repository: &str) -> Result<(), AuthError> {
+    match authorize(state, headers, Some(repository)).await? {
+        Principal::Admin | Principal::Publisher(_) => Ok(()),
+        Principal::Repository(_) => Err(AuthError::Forbidden),
+    }
 }
 
 #[cfg(test)]
