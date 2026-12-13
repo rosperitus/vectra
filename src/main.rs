@@ -10,6 +10,7 @@ mod maintenance;
 mod net;
 mod observability;
 mod pypi;
+mod pypi_hosted;
 mod state;
 mod storage;
 mod ui;

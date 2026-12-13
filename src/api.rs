@@ -562,11 +562,12 @@ fn validate_name(name: &str) -> Result<(), ApiError> {
     Ok(())
 }
 
-/// `/cargo/index/` and `/cargo/api/` address the single Cargo proxy, so a Cargo
-/// repository by those names could never be reached at `/cargo/<name>/`.
+/// `/cargo/index/`, `/cargo/api/`, `/pypi/simple/` and `/pypi/files/` address
+/// the single proxy of their format, so a repository by those names could never
+/// be reached at `/<format>/<name>/`.
 fn validate_reserved(name: &str, format: &str) -> Result<(), ApiError> {
-    if format == "cargo" && matches!(name, "index" | "api") {
-        return Err(unprocessable(format!("'{name}' is reserved for Cargo repositories")));
+    if format == "cargo" && matches!(name, "index" | "api") || format == "pypi" && matches!(name, "simple" | "files") {
+        return Err(unprocessable(format!("'{name}' is reserved for {format} repositories")));
     }
     Ok(())
 }
@@ -752,8 +753,8 @@ mod tests {
     #[tokio::test]
     async fn cargo_route_names_are_reserved_and_publish_tokens_need_a_repository() {
         let (_dir, _state, app) = test_app().await;
-        for name in ["index", "api"] {
-            let payload = json!({"name": name, "format": "cargo", "kind": "hosted"});
+        for (name, format) in [("index", "cargo"), ("api", "cargo"), ("simple", "pypi"), ("files", "pypi")] {
+            let payload = json!({"name": name, "format": format, "kind": "hosted"});
             let (status, _) = send(&app, Method::POST, "/repositories", Some(payload)).await;
             assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{name}");
         }

@@ -16,13 +16,14 @@ Initial Rust service scaffold for the Vectra package and artifact registry.
 - Initial read-only npm Proxy adapter with metadata and tarball caching
 - Upstream resilience: bounded retries with jitter, per-host circuit breaker and concurrency limits
 - Bearer-token authentication with admin and repository-scoped API tokens
-- Read-only PyPI proxy (PEP 503 HTML and PEP 691 JSON) with hash-verified file caching
+- PyPI (PEP 503 HTML and PEP 691 JSON): a proxy with hash-verified file
+  caching and hosted repositories with `twine upload` / `uv publish`
 - Cargo sparse registries: a proxy with checksum-verified crate caching and
   hosted repositories with `cargo publish` and `cargo yank`
 - Read-only Go module proxy (`GOPROXY` protocol)
 - Dockerfile and Docker Compose deployment with persistent `/data` volume
 
-**Important:** npm Proxy is an initial read-only implementation, not production-complete. PyPI, Cargo and Go are read-only proxies as well; Cargo also has hosted repositories with publishing. Publishing for the other formats, RBAC and OIDC are not implemented. Storage Engine is an internal service; no unauthenticated generic blob HTTP endpoint is exposed.
+**Important:** npm Proxy is an initial read-only implementation, not production-complete. PyPI, Cargo and Go are proxies as well; PyPI and Cargo also have hosted repositories with publishing. npm publishing, group repositories, RBAC and OIDC are not implemented. Storage Engine is an internal service; no unauthenticated generic blob HTTP endpoint is exposed.
 
 ## Project status
 
@@ -146,7 +147,7 @@ clients share one budget; `X-Forwarded-For` is not trusted.
 
 The filesystem backend stores immutable objects under `VECTRA_STORAGE_PATH/sha256/<2>/<2>/<digest>` and incomplete uploads under `.tmp`. Uploads are streamed in 256 KiB chunks, hashed with SHA-256, fsynced, atomically published with a same-filesystem hard link, and verified before catalog registration. SQLite stores blob metadata and logical references, not artifact bytes. See [docs/storage-engine.md](docs/storage-engine.md).
 
-Blobs stay alive while any `blob_references`, `artifacts`, `npm_tarball_cache`, `pypi_file_cache`, `cargo_crate_cache`, `go_file_cache` or `cargo_hosted_versions` row owns them. The background collector runs at startup and then every `VECTRA_GC_INTERVAL_SECONDS`; it removes a blob only when it is unreferenced and older than `VECTRA_GC_GRACE_SECONDS`. The grace window protects a freshly written object whose owner row has not landed yet.
+Blobs stay alive while any `blob_references`, `artifacts`, `npm_tarball_cache`, `pypi_file_cache`, `cargo_crate_cache`, `go_file_cache`, `cargo_hosted_versions` or `pypi_hosted_files` row owns them. The background collector runs at startup and then every `VECTRA_GC_INTERVAL_SECONDS`; it removes a blob only when it is unreferenced and older than `VECTRA_GC_GRACE_SECONDS`. The grace window protects a freshly written object whose owner row has not landed yet.
 
 Garbage collection is crash-safe: the blob row is deleted first, then the file, so a crash never leaves a catalogued object that cannot be downloaded. Files that lost their row, leftover `.tmp` uploads and `npm_tarball`, `pypi_file`, `cargo_crate` and `go_file` references whose cache row vanished are reconciled on the next pass. Admins can trigger a pass synchronously with `POST /api/v1/maintenance/gc`, which returns the counters (pruned references, deleted blobs and objects, swept orphans, removed temporary files, failures).
 
@@ -205,8 +206,8 @@ The named `vectra_data` volume persists both the SQLite database and artifact st
 ## Layout
 
 ```text
-src/{main,config,state,api,auth,data_plane,pypi,cargo,cargo_hosted,go,net,upstream,storage,maintenance,cache,observability,ui}.rs
-migrations/{0001_initial,0002_blob_references,0003_npm_proxy_cache,0004_npm_metadata_variants,0005_auth_tokens,0006_pypi_proxy_cache,0007_cargo_proxy_cache,0008_go_proxy_cache,0009_publishing}.sql
+src/{main,config,state,api,auth,data_plane,pypi,pypi_hosted,cargo,cargo_hosted,go,net,upstream,storage,maintenance,cache,observability,ui}.rs
+migrations/{0001_initial,0002_blob_references,0003_npm_proxy_cache,0004_npm_metadata_variants,0005_auth_tokens,0006_pypi_proxy_cache,0007_cargo_proxy_cache,0008_go_proxy_cache,0009_publishing,0010_pypi_hosted}.sql
 deployments/compose/docker-compose.yml
 docs/{status,architecture,storage-engine,vectra-technical-specification}.md
 tests/npm_cli.rs
@@ -215,7 +216,7 @@ tests/npm_cli.rs
 ```
 
 ## Next implementation steps
-1. Publishing and hosted repositories for PyPI, then npm.
+1. Group repositories (one index over hosted and proxy), then npm publishing.
 
 ## Tests
 
@@ -256,7 +257,7 @@ Stale metadata is served after a transport failure or a 5xx response only when `
 
 This is still not production-complete: size-based eviction is not implemented, the SSRF policy is IP-based without a per-upstream allowlist, resilience state is per process, and upstream tarball host policy is intentionally restrictive. Run `cargo check` and `cargo test` in an environment with stable Rust before deployment.
 
-## PyPI Proxy (read-only adapter)
+## PyPI repositories (proxy and hosted)
 
 `/pypi/simple/<project>/` serves the simple index for exactly one PyPI proxy
 repository, and `/pypi/files/<project>/<filename>` serves distribution files:
@@ -285,8 +286,37 @@ and `config.cache` settings as npm apply.
   the hash on the project page; a mismatch returns `502` and the bytes are
   left for garbage collection.
 - PEP 658 metadata keys are removed, so installers read metadata from the
-  distribution itself. There is no root `/pypi/simple/` listing, no upload and
-  no hosted repository yet.
+  distribution itself. There is no root `/pypi/simple/` listing.
+- Every PyPI repository is also reachable by name at `/pypi/<repository>/simple/`;
+  the names `simple` and `files` are reserved.
+
+### Hosted PyPI repositories
+
+A repository with `"format": "pypi", "kind": "hosted"` stores uploaded files.
+Uploading needs an admin token or a `publish` token for the repository, sent
+as the password with any user name:
+
+```bash
+twine upload --repository-url http://127.0.0.1:8080/pypi/internal/ -u __token__ -p vct_... dist/*
+UV_PUBLISH_TOKEN=vct_... uv publish --publish-url http://127.0.0.1:8080/pypi/internal/ \
+  --check-url http://__token__:vct_...@127.0.0.1:8080/pypi/internal/simple/ dist/*
+pip install --index-url http://__token__:vct_...@127.0.0.1:8080/pypi/internal/simple/ vectra-demo
+```
+
+- Uploads use the legacy upload API (`POST` multipart, `:action=file_upload`).
+  The file name must be a wheel, `.tar.gz` or `.zip` of the named project; a
+  `sha256_digest` that does not match the file is rejected with `400`.
+- Files are immutable: uploading a file name twice returns `409`. `uv publish
+  --check-url` skips files already present; twine's `--skip-existing` only
+  works against pypi.org.
+- Project pages list the files with their SHA-256 and `requires-python`. There
+  is no yanking or deletion, and the uploaded metadata is not checked against
+  the file contents.
+- Uploads are buffered in memory and limited to 100 MiB per request.
+- Dependencies that live on PyPI need the proxy as a second index. Tokens are
+  scoped to one repository, while uv sends one credential per host, so with two
+  indexes on the same Vectra uv needs a token that can read both (an admin
+  token today); pip keeps credentials per index URL.
 
 ## Cargo registries (proxy and hosted)
 

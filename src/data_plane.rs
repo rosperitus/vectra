@@ -104,7 +104,10 @@ struct CachedTarball {
 
 pub fn router() -> Router<AppState> {
     Router::new().route("/npm", any(npm_dispatch)).route("/npm/{*path}", any(npm_dispatch))
-        .route("/pypi/{*path}", any(crate::pypi::dispatch))
+        .route(
+            "/pypi/{*path}",
+            any(crate::pypi::dispatch).layer(axum::extract::DefaultBodyLimit::max(crate::pypi_hosted::MAX_UPLOAD_BYTES)),
+        )
         .route("/go/{*path}", any(crate::go::dispatch))
         .route("/cargo/{*path}", any(crate::cargo::dispatch))
 }
@@ -615,9 +618,9 @@ pub(crate) fn blob_response(file: tokio::fs::File, size: i64, content_type: Opti
     builder.body(body).unwrap_or_else(|_| response(StatusCode::INTERNAL_SERVER_ERROR, "response build failed"))
 }
 
-pub(crate) fn response(status: StatusCode, message: &'static str) -> Response<Body> {
+pub(crate) fn response(status: StatusCode, message: impl Into<String>) -> Response<Body> {
     Response::builder().status(status).header(header::CONTENT_TYPE, "text/plain; charset=utf-8")
-        .body(Body::from(message)).unwrap_or_else(|_| Response::new(Body::empty()))
+        .body(Body::from(message.into())).unwrap_or_else(|_| Response::new(Body::empty()))
 }
 
 fn decode_package_name(raw: &str) -> Option<String> {

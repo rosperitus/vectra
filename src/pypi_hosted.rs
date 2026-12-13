@@ -1,0 +1,320 @@
+//! Hosted PyPI repositories: uploads through the legacy upload API that
+//! `twine upload` speaks (`POST` multipart form with `:action=file_upload`)
+//! and a simple index generated from what was uploaded.
+//!
+//! Files are immutable: a file name can be uploaded once per repository.
+
+use axum::{
+    body::Body,
+    extract::{FromRequest, Multipart, Request},
+    http::{HeaderMap, Method, Response, StatusCode},
+    response::IntoResponse,
+};
+use serde_json::{json, Value};
+use std::collections::HashMap;
+
+use crate::{
+    data_plane::{blob_response, response},
+    pypi::{normalize, project_response, valid_filename, valid_project, Route},
+    state::AppState,
+};
+
+/// PyPI's default per-file limit.
+// ponytail: an upload is buffered in memory; stream it to storage when files get much bigger.
+pub(crate) const MAX_UPLOAD_BYTES: usize = 100 * 1024 * 1024;
+
+pub(crate) async fn handle(
+    state: &AppState, repository_id: &str, route: Route, files_url: &str, headers: &HeaderMap, method: &Method,
+    request: Request,
+) -> Response<Body> {
+    match route {
+        Route::Project(project) => project_page(state, repository_id, &project, files_url, headers, method).await,
+        Route::File(project, filename) => download(state, repository_id, &project, &filename, method).await,
+        Route::Upload => upload(state, repository_id, request).await,
+    }
+}
+
+async fn project_page(
+    state: &AppState, repository_id: &str, project: &str, files_url: &str, headers: &HeaderMap, method: &Method,
+) -> Response<Body> {
+    let rows = sqlx::query_as::<_, (String, String, Option<String>)>(
+        "SELECT filename, digest, requires_python FROM pypi_hosted_files WHERE repository_id = ? AND project = ? \
+         ORDER BY uploaded_at, rowid",
+    )
+    .bind(repository_id)
+    .bind(project)
+    .fetch_all(&state.db)
+    .await;
+    let rows = match rows {
+        Ok(rows) if rows.is_empty() => return response(StatusCode::NOT_FOUND, "project not found"),
+        Ok(rows) => rows,
+        Err(error) => return database_failure(error),
+    };
+    let files: Vec<Value> = rows
+        .into_iter()
+        .map(|(filename, digest, requires_python)| {
+            let mut file = json!({ "filename": filename, "url": "", "hashes": { "sha256": digest } });
+            if let Some(requires_python) = requires_python {
+                file["requires-python"] = json!(requires_python);
+            }
+            file
+        })
+        .collect();
+    let document = json!({ "meta": { "api-version": "1.1" }, "name": project, "files": files });
+    project_response(document, project, files_url, headers, method, 0)
+}
+
+async fn download(
+    state: &AppState, repository_id: &str, project: &str, filename: &str, method: &Method,
+) -> Response<Body> {
+    let digest = sqlx::query_scalar::<_, String>(
+        "SELECT digest FROM pypi_hosted_files WHERE repository_id = ? AND project = ? AND filename = ?",
+    )
+    .bind(repository_id)
+    .bind(project)
+    .bind(filename)
+    .fetch_optional(&state.db)
+    .await;
+    let digest = match digest {
+        Ok(Some(digest)) => digest,
+        Ok(None) => return response(StatusCode::NOT_FOUND, "file not found"),
+        Err(error) => return database_failure(error),
+    };
+    match state.storage.open(&digest).await {
+        Ok((metadata, file)) => blob_response(file, metadata.size, None, method),
+        Err(error) => {
+            tracing::error!(%error, digest, "uploaded PyPI file could not be opened");
+            response(StatusCode::INTERNAL_SERVER_ERROR, "stored file could not be opened")
+        }
+    }
+}
+
+async fn upload(state: &AppState, repository_id: &str, request: Request) -> Response<Body> {
+    let mut multipart = match Multipart::from_request(request, &()).await {
+        Ok(multipart) => multipart,
+        Err(rejection) => return rejection.into_response(),
+    };
+    let mut fields = HashMap::new();
+    let mut content = None;
+    loop {
+        let field = match multipart.next_field().await {
+            Ok(Some(field)) => field,
+            Ok(None) => break,
+            Err(error) => return error.into_response(),
+        };
+        let name = field.name().unwrap_or_default().to_owned();
+        if name == "content" {
+            let filename = field.file_name().unwrap_or_default().to_owned();
+            match field.bytes().await {
+                Ok(bytes) => content = Some((filename, bytes)),
+                Err(error) => return error.into_response(),
+            }
+        } else {
+            match field.text().await {
+                Ok(text) => {
+                    fields.insert(name, text);
+                }
+                Err(error) => return error.into_response(),
+            }
+        }
+    }
+
+    let field = |name: &str| fields.get(name).map(String::as_str).filter(|value| !value.is_empty());
+    if field(":action") != Some("file_upload") {
+        return response(StatusCode::BAD_REQUEST, "only :action=file_upload is supported");
+    }
+    let (Some(name), Some(version), Some((filename, bytes))) = (field("name"), field("version"), content) else {
+        return response(StatusCode::BAD_REQUEST, "name, version and content are required");
+    };
+    if let Err(problem) = validate(name, version, &filename) {
+        return response(StatusCode::BAD_REQUEST, problem);
+    }
+
+    let blob = match state.storage.put(&bytes[..], None).await {
+        Ok(blob) => blob,
+        Err(error) => {
+            tracing::error!(%error, "failed to store uploaded PyPI file");
+            return response(StatusCode::INTERNAL_SERVER_ERROR, "file storage failed");
+        }
+    };
+    // A mismatched blob is left unowned for the collector to reclaim.
+    if field("sha256_digest").is_some_and(|expected| !expected.eq_ignore_ascii_case(&blob.digest)) {
+        return response(StatusCode::BAD_REQUEST, "sha256_digest does not match the uploaded file");
+    }
+    let inserted = sqlx::query(
+        "INSERT INTO pypi_hosted_files (repository_id, project, filename, version, digest, requires_python) \
+         VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT (repository_id, filename) DO NOTHING",
+    )
+    .bind(repository_id)
+    .bind(normalize(name))
+    .bind(&filename)
+    .bind(version)
+    .bind(&blob.digest)
+    .bind(field("requires_python"))
+    .execute(&state.db)
+    .await;
+    match inserted {
+        // 409 is what clients that skip existing files (older twine, pypiserver users) expect.
+        Ok(result) if result.rows_affected() == 0 => {
+            response(StatusCode::CONFLICT, format!("file {filename} already exists"))
+        }
+        Ok(_) => {
+            tracing::info!(repository_id, project = name, version, filename, "PyPI file uploaded");
+            response(StatusCode::OK, "OK")
+        }
+        Err(error) => database_failure(error),
+    }
+}
+
+/// Checks the upload fields and that the file name belongs to the project:
+/// wheels (`name-ver-...whl`) and sdists (`name-ver.tar.gz`) start with the
+/// project name, then a version, which starts with a digit.
+fn validate(name: &str, version: &str, filename: &str) -> Result<(), String> {
+    if !valid_project(name) {
+        return Err(format!("invalid project name `{name}`"));
+    }
+    if version.len() > 128 || !version.bytes().all(|b| b.is_ascii_graphic()) {
+        return Err(format!("invalid version `{version}`"));
+    }
+    let stem = [".whl", ".tar.gz", ".zip"].iter().find_map(|extension| filename.strip_suffix(extension));
+    let Some(stem) = stem.filter(|_| valid_filename(filename)) else {
+        return Err(format!("`{filename}` is not a wheel or source distribution file name"));
+    };
+    let belongs = normalize(stem)
+        .strip_prefix(&format!("{}-", normalize(name)))
+        .is_some_and(|rest| rest.starts_with(|c: char| c.is_ascii_digit()));
+    if !belongs {
+        return Err(format!("`{filename}` is not a file of project `{name}`"));
+    }
+    Ok(())
+}
+
+fn database_failure(error: sqlx::Error) -> Response<Body> {
+    tracing::error!(%error, "hosted PyPI database operation failed");
+    response(StatusCode::INTERNAL_SERVER_ERROR, "database operation failed")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::Config;
+    use axum::{body::Body, http::Request, Router};
+    use http_body_util::BodyExt;
+    use tower::ServiceExt;
+
+    #[test]
+    fn file_names_must_belong_to_the_project() {
+        assert!(validate("Demo_Lib", "1.0", "demo_lib-1.0-py3-none-any.whl").is_ok());
+        assert!(validate("demo.lib", "1.0", "demo-lib-1.0.tar.gz").is_ok());
+        assert!(validate("demo", "1!2.0", "demo-1!2.0.tar.gz").is_ok());
+        for (name, filename) in [
+            ("demo", "demo-extra-1.0.tar.gz"),
+            ("demo", "other-1.0-py3-none-any.whl"),
+            ("demo", "demo-1.0.exe"),
+            ("demo", "demo-1.0/x.whl"),
+        ] {
+            assert!(validate(name, "1.0", filename).is_err(), "{filename}");
+        }
+        assert!(validate("-demo", "1.0", "demo-1.0.tar.gz").is_err());
+        assert!(validate("demo", "1 0", "demo-1.0.tar.gz").is_err());
+    }
+
+    async fn test_app() -> (tempfile::TempDir, Router) {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let config = Config {
+            host: "127.0.0.1".to_owned(),
+            port: 0,
+            log_level: "error".to_owned(),
+            storage_path: dir.path().join("blobs").to_string_lossy().into_owned(),
+            database_path: dir.path().join("vectra.db").to_string_lossy().into_owned(),
+            allow_private_upstreams: false,
+            admin_token: Some("admin-secret".to_owned()),
+            gc_enabled: false,
+            gc_grace_seconds: 0,
+            gc_interval_seconds: 3600,
+            upstream_concurrency: 8,
+            upstream_retries: 0,
+            upstream_retry_base_ms: 1,
+            upstream_circuit_threshold: 5,
+            upstream_circuit_cooldown_seconds: 30,
+            auth_failure_limit: 10,
+        };
+        let state = AppState::new(config).await.expect("state");
+        sqlx::query("INSERT INTO repositories (id, name, format, kind) VALUES ('r1', 'internal', 'pypi', 'hosted')")
+            .execute(&state.db)
+            .await
+            .unwrap();
+        for (id, scope, secret) in [("t1", "publish", "vct_publish"), ("t2", "repository", "vct_read")] {
+            sqlx::query("INSERT INTO auth_tokens (id, name, token_hash, scope, repository_id) VALUES (?, ?, ?, ?, 'r1')")
+                .bind(id).bind(id).bind(crate::auth::token_hash(secret)).bind(scope)
+                .execute(&state.db).await.unwrap();
+        }
+        (dir, crate::data_plane::router().with_state(state))
+    }
+
+    fn upload_body(fields: &[(&str, &str)], filename: &str, content: &[u8]) -> Vec<u8> {
+        let mut body = Vec::new();
+        for (name, value) in fields {
+            body.extend(format!("--X\r\nContent-Disposition: form-data; name=\"{name}\"\r\n\r\n{value}\r\n").bytes());
+        }
+        body.extend(
+            format!("--X\r\nContent-Disposition: form-data; name=\"content\"; filename=\"{filename}\"\r\n\r\n").bytes(),
+        );
+        body.extend(content);
+        body.extend(b"\r\n--X--\r\n");
+        body
+    }
+
+    async fn call(app: &Router, method: &str, uri: &str, token: &str, body: Vec<u8>) -> (StatusCode, String) {
+        // twine sends the token as the Basic password of `__token__`.
+        let basic = match token {
+            "vct_publish" => "Basic X190b2tlbl9fOnZjdF9wdWJsaXNo",
+            _ => "Basic X190b2tlbl9fOnZjdF9yZWFk",
+        };
+        let request = Request::builder()
+            .method(method)
+            .uri(uri)
+            .header("authorization", basic)
+            .header("content-type", "multipart/form-data; boundary=X")
+            .header("accept", "application/vnd.pypi.simple.v1+json")
+            .body(Body::from(body))
+            .unwrap();
+        let response = app.clone().oneshot(request).await.unwrap();
+        let status = response.status();
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        (status, String::from_utf8_lossy(&bytes).into_owned())
+    }
+
+    #[tokio::test]
+    async fn upload_and_install_from_a_hosted_repository() {
+        let (_dir, app) = test_app().await;
+        let wheel = "demo_lib-1.0-py3-none-any.whl";
+        let digest = hex::encode(<sha2::Sha256 as sha2::Digest>::digest(b"wheel"));
+        let fields = [
+            (":action", "file_upload"), ("name", "Demo.Lib"), ("version", "1.0"),
+            ("requires_python", ">=3.9"), ("sha256_digest", digest.as_str()),
+        ];
+        let body = || upload_body(&fields, wheel, b"wheel");
+
+        assert_eq!(call(&app, "POST", "/pypi/internal/", "vct_read", body()).await.0, StatusCode::FORBIDDEN);
+        let (status, text) = call(&app, "POST", "/pypi/internal/", "vct_publish", body()).await;
+        assert_eq!(status, StatusCode::OK, "{text}");
+        assert_eq!(call(&app, "POST", "/pypi/internal/", "vct_publish", body()).await.0, StatusCode::CONFLICT);
+        let wrong = upload_body(&[(":action", "file_upload"), ("name", "demo-lib"), ("version", "2.0"),
+            ("sha256_digest", "00")], "demo_lib-2.0.tar.gz", b"sdist");
+        assert_eq!(call(&app, "POST", "/pypi/internal", "vct_publish", wrong).await.0, StatusCode::BAD_REQUEST);
+
+        let (status, page) = call(&app, "GET", "/pypi/internal/simple/demo-lib/", "vct_read", Vec::new()).await;
+        assert_eq!(status, StatusCode::OK);
+        let page: Value = serde_json::from_str(&page).unwrap();
+        let files = page["files"].as_array().unwrap();
+        assert_eq!(files.len(), 1, "the rejected sdist is not listed");
+        assert!(files[0]["url"].as_str().unwrap().ends_with("/pypi/internal/files/demo-lib/demo_lib-1.0-py3-none-any.whl"));
+        assert_eq!(files[0]["hashes"]["sha256"], digest);
+        assert_eq!(files[0]["requires-python"], ">=3.9");
+
+        let (status, bytes) = call(&app, "GET", &format!("/pypi/internal/files/demo-lib/{wheel}"), "vct_read", Vec::new()).await;
+        assert_eq!((status, bytes.as_str()), (StatusCode::OK, "wheel"));
+        assert_eq!(call(&app, "GET", "/pypi/internal/simple/other/", "vct_read", Vec::new()).await.0, StatusCode::NOT_FOUND);
+    }
+}

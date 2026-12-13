@@ -1,7 +1,10 @@
-//! Read-only PyPI proxy: the PEP 503 HTML and PEP 691 JSON simple index plus
-//! distribution files, served from a cache.
+//! PyPI repositories: a read-only proxy here, hosted repositories in
+//! [`crate::pypi_hosted`]. Both serve the PEP 503 HTML and PEP 691 JSON simple
+//! index plus distribution files.
 //!
-//! Routes are `/pypi/simple/<project>/` and `/pypi/files/<project>/<filename>`.
+//! Routes are `/pypi/simple/<project>/` and `/pypi/files/<project>/<filename>`
+//! for the single proxy, the same below `/pypi/<repository>/` for any PyPI
+//! repository, and `POST /pypi/<repository>/` for uploads.
 //! The upstream is always asked for PEP 691 JSON, which is cached as is; each
 //! client gets JSON or HTML depending on `Accept`. File URLs are rewritten to
 //! point at Vectra, and a downloaded file is only cached when its SHA-256
@@ -9,8 +12,8 @@
 
 use axum::{
     body::Body,
-    extract::State,
-    http::{header, HeaderMap, Method, Response, StatusCode, Uri},
+    extract::{Request, State},
+    http::{header, HeaderMap, Method, Response, StatusCode},
 };
 use serde::Deserialize;
 use serde_json::Value;
@@ -19,7 +22,7 @@ use sqlx::FromRow;
 use crate::{
     cache::{CacheConfig, CachePolicy},
     data_plane::{
-        blob_response, document_response, fetch_to_blob, find_single_proxy, load_index, request_base, response,
+        blob_response, document_response, fetch_to_blob, find_named, find_single_proxy, load_index, request_base, response,
         IndexCache, RepositoryRecord,
     },
     net::ensure_allowed_host,
@@ -63,49 +66,60 @@ struct CachedFile {
     content_type: Option<String>,
 }
 
-enum Route {
+pub(crate) enum Route {
+    /// Normalized project name.
     Project(String),
+    /// Normalized project name and file name.
     File(String, String),
+    Upload,
 }
 
-pub async fn dispatch(
-    State(state): State<AppState>,
-    uri: Uri,
-    method: Method,
-    headers: HeaderMap,
-) -> Response<Body> {
-    if method != Method::GET && method != Method::HEAD {
-        return response(StatusCode::METHOD_NOT_ALLOWED, "only GET and HEAD are supported");
-    }
-    let path = uri.path().strip_prefix("/pypi/").unwrap_or_default();
-    let route = match path.split('/').collect::<Vec<_>>().as_slice() {
-        ["simple", project] | ["simple", project, ""] if valid_project(project) => {
-            let normalized = normalize(project);
-            // PEP 503: clients may request any spelling; the canonical URL is
-            // the normalized name with a trailing slash.
-            if *project != normalized || !path.ends_with('/') {
-                return redirect(&format!("/pypi/simple/{normalized}/"));
-            }
-            Route::Project(normalized)
-        }
-        ["files", project, filename]
-            if valid_project(project) && *project == normalize(project) && valid_filename(filename) =>
-        {
-            Route::File((*project).to_owned(), (*filename).to_owned())
-        }
-        _ => return response(StatusCode::NOT_FOUND, "unknown PyPI route"),
+pub async fn dispatch(State(state): State<AppState>, request: Request) -> Response<Body> {
+    let (method, headers) = (request.method().clone(), request.headers().clone());
+    let full_path = request.uri().path().to_owned();
+    let path = full_path.strip_prefix("/pypi/").unwrap_or_default();
+    // `/pypi/simple/` and `/pypi/files/` address the single proxy; any PyPI
+    // repository is also reachable by name at `/pypi/<repository>/`.
+    let (named, rest) = match path.split_once('/') {
+        Some(("simple" | "files", _)) => (None, path),
+        Some((name, rest)) => (Some(name), rest),
+        None => (Some(path), ""),
+    };
+    let prefix = named.map_or_else(|| "/pypi".to_owned(), |name| format!("/pypi/{name}"));
+    let route = match route(&method, rest, &prefix) {
+        Ok(route) => route,
+        Err(response) => return response,
     };
 
-    let repository = match find_single_proxy(&state, "pypi").await {
+    let lookup = match named {
+        Some(name) => find_named(&state, "pypi", name).await,
+        None => find_single_proxy(&state, "pypi").await,
+    };
+    let repository = match lookup {
         Ok(Some(repository)) => repository,
+        Ok(None) if named.is_some() => return response(StatusCode::NOT_FOUND, "no PyPI repository by that name"),
         Ok(None) => return response(StatusCode::SERVICE_UNAVAILABLE, "no enabled PyPI proxy repository configured"),
         Err(error) => {
-            tracing::error!(%error, "failed to resolve PyPI proxy repository");
+            tracing::error!(%error, "failed to resolve PyPI repository");
             return response(StatusCode::INTERNAL_SERVER_ERROR, "repository lookup failed");
         }
     };
-    if let Err(error) = crate::auth::guard_repository(&state, &headers, &repository.id).await {
+    if matches!(route, Route::Upload) {
+        if let Err(error) = crate::auth::guard_publish(&state, &headers, &repository.id).await {
+            return error.into_response();
+        }
+    } else if let Err(error) = crate::auth::guard_repository(&state, &headers, &repository.id).await {
         return error;
+    }
+    let files_url = format!("{}{prefix}", request_base(&state, &headers));
+
+    match repository.kind.as_str() {
+        "proxy" => {}
+        "hosted" => {
+            return crate::pypi_hosted::handle(&state, &repository.id, route, &files_url, &headers, &method, request)
+                .await;
+        }
+        _ => return response(StatusCode::NOT_FOUND, "group PyPI repositories are not supported yet"),
     }
     let settings = match parse_settings(&repository.config, state.config.allow_private_upstreams) {
         Ok(settings) => settings,
@@ -114,27 +128,56 @@ pub async fn dispatch(
             return response(StatusCode::BAD_GATEWAY, "invalid PyPI repository configuration");
         }
     };
-
     match route {
-        Route::Project(project) => serve_project(&state, &repository, &settings, &project, &headers, &method).await,
+        Route::Project(project) => match load_project(&state, &repository, &settings, &project).await {
+            Ok(raw) => match serde_json::from_str::<Value>(&raw) {
+                Ok(document) => project_response(
+                    document, &project, &files_url, &headers, &method, settings.cache.client_max_age_seconds,
+                ),
+                Err(_) => response(StatusCode::INTERNAL_SERVER_ERROR, "cached project page is not valid JSON"),
+            },
+            Err(status) => response(status, "PyPI upstream request failed"),
+        },
         Route::File(project, filename) => {
             serve_file(&state, &repository, &settings, &project, &filename, &method).await
         }
+        Route::Upload => response(StatusCode::METHOD_NOT_ALLOWED, "this is a proxy repository; upload to a hosted repository"),
     }
 }
 
-async fn serve_project(
-    state: &AppState, repo: &RepositoryRecord, settings: &Settings, project: &str,
-    headers: &HeaderMap, method: &Method,
+/// Parses a path below the repository prefix. Non-canonical project URLs are
+/// redirected (PEP 503: clients may request any spelling; the canonical URL is
+/// the normalized name with a trailing slash).
+fn route(method: &Method, path: &str, prefix: &str) -> Result<Route, Response<Body>> {
+    if *method == Method::POST && matches!(path, "" | "legacy" | "legacy/") {
+        return Ok(Route::Upload);
+    }
+    if *method != Method::GET && *method != Method::HEAD {
+        return Err(response(StatusCode::METHOD_NOT_ALLOWED, "only GET and HEAD are supported here"));
+    }
+    match path.split('/').collect::<Vec<_>>().as_slice() {
+        ["simple", project] | ["simple", project, ""] if valid_project(project) => {
+            let normalized = normalize(project);
+            if *project != normalized || !path.ends_with('/') {
+                return Err(redirect(&format!("{prefix}/simple/{normalized}/")));
+            }
+            Ok(Route::Project(normalized))
+        }
+        ["files", project, filename]
+            if valid_project(project) && *project == normalize(project) && valid_filename(filename) =>
+        {
+            Ok(Route::File((*project).to_owned(), (*filename).to_owned()))
+        }
+        _ => Err(response(StatusCode::NOT_FOUND, "unknown PyPI route")),
+    }
+}
+
+/// A project page in the representation the client asked for. `document` is
+/// PEP 691 JSON; its file URLs are pointed at `files_url`.
+pub(crate) fn project_response(
+    mut document: Value, project: &str, files_url: &str, headers: &HeaderMap, method: &Method, max_age: u64,
 ) -> Response<Body> {
-    let raw = match load_project(state, repo, settings, project).await {
-        Ok(raw) => raw,
-        Err(status) => return response(status, "PyPI upstream request failed"),
-    };
-    let Ok(mut document) = serde_json::from_str::<Value>(&raw) else {
-        return response(StatusCode::INTERNAL_SERVER_ERROR, "cached project page is not valid JSON");
-    };
-    let files = client_files(&document, project, &request_base(state, headers));
+    let files = client_files(&document, project, files_url);
     let (content_type, bytes) = match negotiate(headers) {
         JSON_TYPE => {
             document["files"] = Value::Array(files);
@@ -145,7 +188,7 @@ async fn serve_project(
         }
         html => (html, render_html(project, &files).into_bytes()),
     };
-    document_response(headers, method, content_type, bytes, settings.cache.client_max_age_seconds)
+    document_response(headers, method, content_type, bytes, max_age)
 }
 
 async fn serve_file(
@@ -285,7 +328,7 @@ fn find_file(document: &Value, page: &reqwest::Url, filename: &str) -> Option<(r
 
 /// The document's file entries as clients should see them: URLs point at
 /// Vectra and PEP 658 metadata keys are removed.
-fn client_files(document: &Value, project: &str, base: &str) -> Vec<Value> {
+fn client_files(document: &Value, project: &str, files_url: &str) -> Vec<Value> {
     let Some(files) = document["files"].as_array() else { return Vec::new() };
     files
         .iter()
@@ -295,7 +338,7 @@ fn client_files(document: &Value, project: &str, base: &str) -> Vec<Value> {
             for key in METADATA_KEYS {
                 file.remove(key);
             }
-            file.insert("url".to_owned(), Value::String(format!("{base}/pypi/files/{project}/{filename}")));
+            file.insert("url".to_owned(), Value::String(format!("{files_url}/files/{project}/{filename}")));
             Some(Value::Object(file))
         })
         .collect()
@@ -350,7 +393,7 @@ fn negotiate(headers: &HeaderMap) -> &'static str {
 }
 
 /// PEP 503 normalization: lowercase, runs of `-`, `_` and `.` become one `-`.
-fn normalize(name: &str) -> String {
+pub(crate) fn normalize(name: &str) -> String {
     let mut normalized = String::with_capacity(name.len());
     for c in name.chars() {
         if matches!(c, '-' | '_' | '.') {
@@ -366,7 +409,7 @@ fn normalize(name: &str) -> String {
 
 /// Project names as PEP 508 allows them: ASCII letters, digits, `-`, `_`
 /// and `.`, starting and ending with a letter or digit.
-fn valid_project(name: &str) -> bool {
+pub(crate) fn valid_project(name: &str) -> bool {
     let bytes = name.as_bytes();
     (1..=200).contains(&bytes.len())
         && bytes.first().is_some_and(u8::is_ascii_alphanumeric)
@@ -374,7 +417,7 @@ fn valid_project(name: &str) -> bool {
         && bytes.iter().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
 }
 
-fn valid_filename(name: &str) -> bool {
+pub(crate) fn valid_filename(name: &str) -> bool {
     (1..=255).contains(&name.len())
         && !name.starts_with('.')
         && !name.contains(['/', '\\', '?', '#', '%', '"', '<', '>'])
@@ -452,7 +495,7 @@ mod tests {
                 {"filename": "../escape", "url": "https://files.pythonhosted.org/x"}
             ]
         });
-        let files = client_files(&document, "demo", "http://vectra:8080");
+        let files = client_files(&document, "demo", "http://vectra:8080/pypi");
         assert_eq!(files.len(), 2, "unsafe filenames are dropped");
         assert_eq!(files[0]["url"], "http://vectra:8080/pypi/files/demo/demo-1.0-py3-none-any.whl");
         assert!(files[0].get("core-metadata").is_none());
