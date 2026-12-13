@@ -31,6 +31,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         .route("/ready", get(api::ready))
         .route("/metrics", get(observability::metrics))
         .nest("/api/v1", api::router(&state))
+        .merge(ui::router(&state))
         .merge(data_plane::router())
         .with_state(state);
 

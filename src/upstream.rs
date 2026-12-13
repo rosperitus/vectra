@@ -120,7 +120,10 @@ impl UpstreamResilience {
                     .unwrap_or_else(|| self.backoff(attempt));
                 tokio::time::sleep(delay).await;
             }
-            match build().send().await {
+            let started = Instant::now();
+            let result = build().send().await;
+            crate::observability::record_upstream(&key, outcome(&result), started.elapsed());
+            match result {
                 Ok(response) if retryable_status(response.status()) => {
                     last_error = format!("status {}", response.status());
                     requested_delay = retry_after(&response);
@@ -181,6 +184,17 @@ fn retry_after(response: &Response) -> Option<Duration> {
         .parse::<u64>()
         .ok()?;
     Some(Duration::from_secs(seconds.min(10)))
+}
+
+/// Status class label for the upstream latency histogram.
+fn outcome(result: &Result<Response, reqwest::Error>) -> &'static str {
+    match result {
+        Ok(response) if response.status().is_success() => "2xx",
+        Ok(response) if response.status().is_redirection() => "3xx",
+        Ok(response) if response.status().is_client_error() => "4xx",
+        Ok(_) => "5xx",
+        Err(_) => "error",
+    }
 }
 
 fn circuit_key(url: &Url) -> String {
@@ -372,6 +386,9 @@ mod tests {
             .expect("eventually succeeds");
         assert_eq!(response.status(), StatusCode::OK);
         assert_eq!(hits.load(Ordering::SeqCst), 3);
+        let key = circuit_key(&url);
+        assert_eq!(crate::observability::upstream_samples(&key, "5xx"), 2);
+        assert_eq!(crate::observability::upstream_samples(&key, "2xx"), 1);
     }
 
     #[tokio::test]

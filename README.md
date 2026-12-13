@@ -5,7 +5,7 @@ Initial Rust service scaffold for the Vectra package and artifact registry.
 ## Included
 - Tokio + Axum HTTP server and graceful shutdown
 - Modular monolith: API, Data Plane, UI, configuration, state, observability
-- Embedded server-rendered dashboard; no separate frontend build
+- Embedded server-rendered dashboard and admin UI; no separate frontend build
 - `/health`, database-aware `/ready`, `/metrics`, and initial `/api/v1` routes
 - SQLite metadata database using SQLx, WAL mode, foreign keys and automatic migrations
 - Filesystem content-addressed blob storage with streaming SHA-256, atomic publish, deduplication and read-back verification
@@ -100,6 +100,23 @@ registry=http://127.0.0.1:8080/npm/
 Deleting the last token keeps enforcement on for the current process; clear
 stored tokens and unset `VECTRA_ADMIN_TOKEN` to return to open mode.
 
+## Admin UI
+
+`/admin` is a server-rendered management interface with no frontend build:
+dashboard counters, repository create/delete, API token create/delete, and
+maintenance buttons for garbage collection, audit and repair.
+
+When authentication is enabled, `/admin/login` exchanges an admin token for an
+HttpOnly, `SameSite=Strict` cookie scoped to `/admin` and valid for 12 hours.
+`Authorization: Bearer` still works for scripts. Creating an admin token from
+the UI signs the browser in automatically; repository-scoped tokens get `403`.
+The cookie is marked `Secure` when `X-Forwarded-Proto: https` is present.
+
+CSRF protection comes from the SameSite cookie and, also in open mode, from
+rejecting browser `POST`s whose `Sec-Fetch-Site` is not `same-origin`. There
+are no user accounts, CSRF tokens or login rate limiting yet, and the session
+cookie stores the admin token itself.
+
 ## Storage Engine
 
 The filesystem backend stores immutable objects under `VECTRA_STORAGE_PATH/sha256/<2>/<2>/<digest>` and incomplete uploads under `.tmp`. Uploads are streamed in 256 KiB chunks, hashed with SHA-256, fsynced, atomically published with a same-filesystem hard link, and verified before catalog registration. SQLite stores blob metadata and logical references, not artifact bytes. See [docs/storage-engine.md](docs/storage-engine.md).
@@ -111,6 +128,14 @@ Garbage collection is crash-safe: the blob row is deleted first, then the file, 
 Storage integrity is checked with `POST /api/v1/maintenance/audit`, which hashes every catalogued object and returns missing, corrupt, orphaned and temporary files. `POST /api/v1/maintenance/repair` runs the same scan and repairs what is safe: a wrong `storage_key` is repointed when the expected object verifies, and an unreferenced broken blob loses its catalog row and file. Referenced broken blobs are listed in `unrepaired` and left untouched, because deleting them would break caches that still point at them. Orphan files and `.tmp` leftovers are removed only after `VECTRA_GC_GRACE_SECONDS`. Both endpoints are admin-only.
 
 The last audit/repair publishes `vectra_storage_audit_objects{state=...}` (verified, missing, corrupt, orphan, temporary), `vectra_storage_audit_last_run_timestamp_seconds` and the repair counter `vectra_storage_repair_actions_total{action=...}` on `/metrics`.
+
+npm traffic is exported too. `vectra_npm_cache_requests_total{kind,result}`
+counts how metadata and tarball lookups were answered: `hit` (fresh cache),
+`miss` (fetched and stored), `revalidated` (upstream `304`) or `stale` (expired
+entry served after an upstream failure); lookups that end in an error are not
+counted. `vectra_upstream_request_duration_seconds{upstream,outcome}` is a
+histogram of time to response headers for every upstream attempt, retries
+included, labelled by `host:port` and `2xx`/`3xx`/`4xx`/`5xx`/`error`.
 
 ## Run locally
 
@@ -163,7 +188,7 @@ tests/npm_cli.rs
 ```
 
 ## Next implementation steps
-1. Admin UI groundwork: repository, token and maintenance pages.
+1. Pagination and search for the admin lists.
 2. Implement Cargo sparse registry and Go GOPROXY, then PyPI adapter.
 
 ## Tests
@@ -204,3 +229,7 @@ The repository `config.cache` object tunes the metadata cache:
 Stale metadata is served after a transport failure or a 5xx response only when `stale_on_error` is enabled. Values are clamped when read from storage and rejected by the repository API when out of range. Tarball responses stay immutable (`max-age=31536000`) because their blob digest cannot change; there is no size-based eviction yet.
 
 This is still not production-complete: size-based eviction is not implemented, the SSRF policy is IP-based without a per-upstream allowlist, resilience state is per process, and upstream tarball host policy is intentionally restrictive. Run `cargo check` and `cargo test` in an environment with stable Rust before deployment.
+
+## License
+
+MIT, see [LICENSE](LICENSE).

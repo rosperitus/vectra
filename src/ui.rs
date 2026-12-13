@@ -1,6 +1,939 @@
-use axum::{extract::State, response::Html};
-use crate::state::AppState;
-pub async fn dashboard(State(state): State<AppState>) -> Html<String> {
- Html(format!(r#"<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Vectra</title><style>:root{{color-scheme:dark;font:16px system-ui;background:#10151d;color:#e8edf5}}body{{max-width:900px;margin:10vh auto;padding:24px}}main{{background:#192331;border:1px solid #2b3a4d;border-radius:12px;padding:24px}}.muted{{color:#9eafc4}}code{{color:#9bd5c2}}</style></head><body><main><p class="muted">UNIVERSAL ARTIFACT INFRASTRUCTURE</p><h1>Vectra</h1><p>Fast. Reliable. Everywhere.</p><p class="muted">Service scaffold is running.</p><ul><li><a href="/health">Health</a></li><li><a href="/ready">Readiness</a></li><li><a href="/metrics">Metrics</a></li><li>Management API: <code>/api/v1</code></li></ul><p class="muted">Storage: <code>{}</code></p></main></body></html>"#, escape(&state.config.storage_path)))
+//! Server-rendered admin UI: repositories, tokens and maintenance.
+//!
+//! Pages are plain HTML forms; no JavaScript build step is required. When
+//! authentication is enabled, an admin token is exchanged for an HttpOnly,
+//! SameSite=Strict cookie scoped to `/admin`. Bearer headers still work for
+//! scripts. Mutating forms are protected from CSRF by the SameSite cookie and,
+//! also in open mode, by rejecting browser requests that are not same-origin.
+
+use axum::{
+    extract::{Form, Path, Request, State},
+    http::{header, HeaderMap, HeaderValue, StatusCode},
+    middleware::Next,
+    response::{Html, IntoResponse, Response},
+    routing::{get, post},
+    Router,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+use std::collections::HashMap;
+
+use crate::{api, auth, state::AppState};
+
+const ADMIN_COOKIE: &str = "vectra_admin";
+const SESSION_SECONDS: u64 = 12 * 60 * 60;
+
+pub fn router(state: &AppState) -> Router<AppState> {
+    let protected = Router::new()
+        .route("/admin", get(dashboard_page))
+        .route(
+            "/admin/repositories",
+            get(repositories_page).post(create_repository_form),
+        )
+        .route("/admin/repositories/{id}/delete", post(delete_repository_form))
+        .route("/admin/tokens", get(tokens_page).post(create_token_form))
+        .route("/admin/tokens/{id}/delete", post(delete_token_form))
+        .route("/admin/maintenance", get(maintenance_page))
+        .route("/admin/maintenance/{action}", post(maintenance_action))
+        .route("/admin/logout", post(logout))
+        .route_layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            require_admin_ui,
+        ));
+    Router::new()
+        .route("/admin/login", get(login_page).post(login))
+        .merge(protected)
+        .layer(axum::middleware::from_fn(reject_cross_site))
 }
-fn escape(s: &str) -> String { s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;").replace('\'', "&#39;") }
+
+/// Browsers label requests with `Sec-Fetch-Site`. Refusing unsafe methods that
+/// come from another site, or another port or subdomain of this one, closes
+/// form CSRF, including open mode where there is no SameSite cookie. Clients
+/// that do not send the header (curl, scripts) are not browsers and pass.
+async fn reject_cross_site(request: Request, next: Next) -> Response {
+    let foreign = !request.method().is_safe()
+        && request
+            .headers()
+            .get("sec-fetch-site")
+            .is_some_and(|value| !matches!(value.as_bytes(), b"same-origin" | b"none"));
+    if foreign {
+        return (StatusCode::FORBIDDEN, "cross-site request rejected").into_response();
+    }
+    next.run(request).await
+}
+
+pub async fn dashboard(State(state): State<AppState>) -> Html<String> {
+    Html(layout(
+        &state,
+        "Vectra",
+        r#"<p class="muted">UNIVERSAL ARTIFACT INFRASTRUCTURE</p>
+<h1>Vectra</h1><p>Fast. Reliable. Everywhere.</p>
+<p class="muted">Service scaffold is running.</p>
+<ul><li><a href="/admin">Admin UI</a></li><li><a href="/health">Health</a></li>
+<li><a href="/ready">Readiness</a></li><li><a href="/metrics">Metrics</a></li>
+<li>Management API: <code>/api/v1</code></li></ul>"#
+            .to_owned(),
+    ))
+}
+
+async fn require_admin_ui(State(state): State<AppState>, request: Request, next: Next) -> Response {
+    let headers = request.headers();
+    let token = auth::token_from_headers(headers)
+        .map(str::to_owned)
+        .or_else(|| cookie_token(headers));
+    match auth::authorize_token(&state, token.as_deref(), None).await {
+        Ok(auth::Principal::Admin) => next.run(request).await,
+        Ok(auth::Principal::Repository(_)) | Err(auth::AuthError::Forbidden) => message_page(
+            &state,
+            "Forbidden",
+            StatusCode::FORBIDDEN,
+            REPOSITORY_TOKEN_REJECTED,
+        ),
+        Err(auth::AuthError::Unauthorized) => redirect("/admin/login", &[]),
+        Err(auth::AuthError::Internal) => auth_failure_page(&state),
+    }
+}
+
+const REPOSITORY_TOKEN_REJECTED: &str = "Repository-scoped tokens cannot open the admin UI.";
+
+fn auth_failure_page(state: &AppState) -> Response {
+    message_page(
+        state,
+        "Error",
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "Authentication lookup failed.",
+    )
+}
+
+async fn login_page(State(state): State<AppState>) -> Response {
+    if !auth::enabled(&state) {
+        return redirect("/admin", &[]);
+    }
+    html_response(
+        StatusCode::OK,
+        layout(&state, "Sign in", login_form(None)),
+        &[],
+    )
+}
+
+#[derive(Deserialize)]
+struct LoginForm {
+    token: String,
+}
+
+async fn login(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Form(form): Form<LoginForm>,
+) -> Response {
+    if !auth::enabled(&state) {
+        return redirect("/admin", &[]);
+    }
+    let token = form.token.trim();
+    let (status, message) = match auth::authorize_token(&state, Some(token), None).await {
+        Ok(auth::Principal::Admin) => {
+            return redirect(
+                "/admin",
+                &[session_cookie(token, request_is_secure(&headers))],
+            );
+        }
+        // A repository token is rejected as Forbidden when no repository is named.
+        Ok(auth::Principal::Repository(_)) | Err(auth::AuthError::Forbidden) => {
+            (StatusCode::FORBIDDEN, REPOSITORY_TOKEN_REJECTED)
+        }
+        Err(auth::AuthError::Unauthorized) => (StatusCode::UNAUTHORIZED, "Invalid admin token."),
+        Err(auth::AuthError::Internal) => return auth_failure_page(&state),
+    };
+    html_response(status, layout(&state, "Sign in", login_form(Some(message))), &[])
+}
+
+async fn logout() -> Response {
+    redirect(
+        "/admin/login",
+        &[format!(
+            "{ADMIN_COOKIE}=; HttpOnly; SameSite=Strict; Path=/admin; Max-Age=0"
+        )],
+    )
+}
+
+async fn dashboard_page(State(state): State<AppState>) -> Response {
+    let counts = sqlx::query_as::<_, (i64, i64, i64, i64, i64)>(
+        "SELECT (SELECT count(*) FROM repositories), (SELECT count(*) FROM auth_tokens), \
+         (SELECT count(*) FROM blobs), (SELECT count(*) FROM npm_tarball_cache), \
+         (SELECT count(*) FROM npm_package_cache)",
+    )
+    .fetch_one(&state.db)
+    .await;
+    let (repositories, tokens, blobs, tarballs, metadata) = match counts {
+        Ok(counts) => counts,
+        Err(error) => return database_page(&state, "Dashboard", error),
+    };
+    let auth_state = if auth::enabled(&state) {
+        "enabled"
+    } else {
+        "disabled (open mode)"
+    };
+    let body = format!(
+        r#"<div class="cards">
+<div class="card"><strong>{repositories}</strong><span>repositories</span></div>
+<div class="card"><strong>{tokens}</strong><span>API tokens</span></div>
+<div class="card"><strong>{blobs}</strong><span>blobs</span></div>
+<div class="card"><strong>{tarballs}</strong><span>cached tarballs</span></div>
+<div class="card"><strong>{metadata}</strong><span>metadata variants</span></div>
+</div>
+<p class="muted">Authentication is {auth_state}. Storage: <code>{}</code></p>
+<ul><li><a href="/admin/repositories">Manage repositories</a></li>
+<li><a href="/admin/tokens">Manage API tokens</a></li>
+<li><a href="/admin/maintenance">Maintenance and integrity</a></li></ul>"#,
+        escape(&state.config.storage_path)
+    );
+    html_response(StatusCode::OK, layout(&state, "Dashboard", body), &[])
+}
+
+async fn repositories_page(State(state): State<AppState>) -> Response {
+    render_repositories(&state, StatusCode::OK, None).await
+}
+
+#[derive(Deserialize)]
+struct RepositoryForm {
+    name: String,
+    format: String,
+    kind: String,
+    #[serde(default)]
+    upstream: String,
+}
+
+async fn create_repository_form(
+    State(state): State<AppState>,
+    Form(form): Form<RepositoryForm>,
+) -> Response {
+    let upstream = form.upstream.trim();
+    let config = if upstream.is_empty() {
+        json!({})
+    } else {
+        json!({"upstream": {"url": upstream}})
+    };
+    let input = api::CreateRepository {
+        name: form.name,
+        format: form.format,
+        kind: form.kind,
+        config,
+    };
+    match api::insert_repository(&state, input).await {
+        Ok(_) => redirect("/admin/repositories", &[]),
+        Err(error) => {
+            render_repositories(&state, error.status, Some(("error", error.message))).await
+        }
+    }
+}
+
+async fn delete_repository_form(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Response {
+    match api::remove_repository(&state, &id).await {
+        Ok(()) => redirect("/admin/repositories", &[]),
+        Err(error) => {
+            render_repositories(&state, error.status, Some(("error", error.message))).await
+        }
+    }
+}
+
+async fn render_repositories(
+    state: &AppState,
+    status: StatusCode,
+    notice: Option<(&'static str, String)>,
+) -> Response {
+    let repositories = match api::load_repositories(state).await {
+        Ok(repositories) => repositories,
+        Err(error) => return message_page(state, "Repositories", error.status, &error.message),
+    };
+    let mut rows = String::new();
+    for repository in &repositories {
+        let id = escape(&repository.id);
+        rows.push_str(&format!(
+            r#"<tr><td><strong>{}</strong></td><td>{}</td><td>{}</td><td class="muted">{}</td>
+<td><form method="post" action="/admin/repositories/{id}/delete" class="inline"
+onsubmit="return confirm('Delete repository {}?')"><button class="danger">Delete</button></form></td></tr>"#,
+            escape(&repository.name),
+            escape(&repository.format),
+            escape(&repository.kind),
+            escape(&repository.created_at),
+            escape(&repository.name),
+        ));
+    }
+    if rows.is_empty() {
+        rows.push_str("<tr><td colspan=\"5\" class=\"muted\">No repositories yet.</td></tr>");
+    }
+    let body = format!(
+        r#"{}<table><thead><tr><th>Name</th><th>Format</th><th>Kind</th><th>Created</th><th></th></tr></thead>
+<tbody>{rows}</tbody></table>
+<h2>Create repository</h2>
+<form method="post" action="/admin/repositories" class="grid">
+<input name="name" placeholder="name" maxlength="128" required>
+<select name="format"><option>npm</option><option>pypi</option><option>go</option><option>cargo</option></select>
+<select name="kind"><option>proxy</option><option>hosted</option><option>group</option></select>
+<input name="upstream" placeholder="https://registry.npmjs.org (optional)">
+<button>Create</button></form>"#,
+        notice_html(notice)
+    );
+    html_response(status, layout(state, "Repositories", body), &[])
+}
+
+async fn tokens_page(State(state): State<AppState>) -> Response {
+    render_tokens(&state, StatusCode::OK, None, None, &[]).await
+}
+
+#[derive(Deserialize)]
+struct TokenForm {
+    name: String,
+    scope: String,
+    #[serde(default)]
+    repository_id: String,
+}
+
+async fn create_token_form(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Form(form): Form<TokenForm>,
+) -> Response {
+    let was_open = !auth::enabled(&state);
+    let repository_id = Some(form.repository_id.trim().to_owned())
+        .filter(|value| !value.is_empty());
+    let input = api::CreateToken {
+        name: form.name,
+        scope: form.scope,
+        repository_id,
+    };
+    match api::insert_token(&state, input).await {
+        Ok(created) => {
+            let mut cookies = Vec::new();
+            if created.details.scope == "admin" {
+                cookies.push(session_cookie(
+                    &created.token,
+                    request_is_secure(&headers),
+                ));
+            }
+            let notice = if was_open && created.details.scope != "admin" {
+                Some((
+                    "warn",
+                    "Authentication is now enabled. Sign in with an admin token to continue."
+                        .to_owned(),
+                ))
+            } else {
+                None
+            };
+            render_tokens(
+                &state,
+                StatusCode::OK,
+                notice,
+                Some((&created.details.name, &created.token)),
+                &cookies,
+            )
+            .await
+        }
+        Err(error) => {
+            render_tokens(&state, error.status, Some(("error", error.message)), None, &[]).await
+        }
+    }
+}
+
+async fn delete_token_form(State(state): State<AppState>, Path(id): Path<String>) -> Response {
+    match api::remove_token(&state, &id).await {
+        Ok(()) => redirect("/admin/tokens", &[]),
+        Err(error) => {
+            render_tokens(&state, error.status, Some(("error", error.message)), None, &[]).await
+        }
+    }
+}
+
+async fn render_tokens(
+    state: &AppState,
+    status: StatusCode,
+    notice: Option<(&'static str, String)>,
+    created: Option<(&str, &str)>,
+    cookies: &[String],
+) -> Response {
+    let (tokens, repositories) = match tokio::try_join!(
+        api::load_tokens(state),
+        api::load_repositories(state)
+    ) {
+        Ok(loaded) => loaded,
+        Err(error) => return message_page(state, "API tokens", error.status, &error.message),
+    };
+    let names: HashMap<&str, &str> = repositories
+        .iter()
+        .map(|repository| (repository.id.as_str(), repository.name.as_str()))
+        .collect();
+
+    let mut rows = String::new();
+    for token in &tokens {
+        let id = escape(&token.id);
+        rows.push_str(&format!(
+            r#"<tr><td><strong>{}</strong></td><td>{}</td><td>{}</td><td class="muted">{}</td>
+<td><form method="post" action="/admin/tokens/{id}/delete" class="inline"
+onsubmit="return confirm('Delete token {}?')"><button class="danger">Delete</button></form></td></tr>"#,
+            escape(&token.name),
+            escape(&token.scope),
+            escape(
+                token
+                    .repository_id
+                    .as_deref()
+                    .and_then(|id| names.get(id).copied())
+                    .unwrap_or("—")
+            ),
+            escape(&token.created_at),
+            escape(&token.name),
+        ));
+    }
+    if rows.is_empty() {
+        rows.push_str("<tr><td colspan=\"5\" class=\"muted\">No tokens yet.</td></tr>");
+    }
+
+    let mut options = String::new();
+    for repository in &repositories {
+        options.push_str(&format!(
+            r#"<option value="{}">{}</option>"#,
+            escape(&repository.id),
+            escape(&repository.name)
+        ));
+    }
+
+    let created_html = created
+        .map(|(name, token)| {
+            format!(
+                r#"<div class="note ok"><strong>Token “{}” created.</strong> Copy it now; it will not be shown again.
+<pre class="token">{}</pre></div>"#,
+                escape(name),
+                escape(token)
+            )
+        })
+        .unwrap_or_default();
+
+    let body = format!(
+        r#"{}{created_html}<table><thead><tr><th>Name</th><th>Scope</th><th>Repository</th><th>Created</th><th></th></tr></thead>
+<tbody>{rows}</tbody></table>
+<h2>Create token</h2>
+<form method="post" action="/admin/tokens" class="grid">
+<input name="name" placeholder="name" maxlength="128" required>
+<select name="scope"><option>admin</option><option>repository</option></select>
+<select name="repository_id"><option value="">(repository scope only)</option>{options}</select>
+<button>Create</button></form>
+<p class="muted">Admin tokens manage the control plane and the admin UI. Repository tokens only read
+the data plane of their repository. With no <code>VECTRA_ADMIN_TOKEN</code> set, deleting every token
+locks the control plane until a token is stored again.</p>"#,
+        notice_html(notice)
+    );
+    html_response(status, layout(state, "API tokens", body), cookies)
+}
+
+async fn maintenance_page(State(state): State<AppState>) -> Response {
+    let counts = sqlx::query_as::<_, (i64, i64)>(
+        "SELECT (SELECT count(*) FROM blobs), (SELECT count(*) FROM blob_references)",
+    )
+    .fetch_one(&state.db)
+    .await;
+    let (blobs, references) = match counts {
+        Ok(counts) => counts,
+        Err(error) => return database_page(&state, "Maintenance", error),
+    };
+    let body = format!(
+        r#"<p class="muted">{blobs} catalogued blobs, {references} logical references.</p>
+<div class="actions">
+<form method="post" action="/admin/maintenance/gc"><button>Run garbage collection</button></form>
+<form method="post" action="/admin/maintenance/audit"><button>Run audit</button></form>
+<form method="post" action="/admin/maintenance/repair"><button class="danger">Run repair</button></form>
+</div>
+<p class="muted">Garbage collection removes unreferenced blobs after the grace period. Audit hashes
+every catalogued object without changing anything. Repair fixes what is safe: repoints storage keys,
+prunes unreferenced broken blobs and sweeps aged orphans. Results are shown as JSON and published to
+<code>/metrics</code>.</p>"#
+    );
+    html_response(StatusCode::OK, layout(&state, "Maintenance", body), &[])
+}
+
+async fn maintenance_action(
+    State(state): State<AppState>,
+    Path(action): Path<String>,
+) -> Response {
+    fn pretty(report: &impl Serialize) -> String {
+        serde_json::to_string_pretty(report).unwrap_or_else(|_| "{}".to_owned())
+    }
+    let result = match action.as_str() {
+        "gc" => crate::maintenance::run_once(&state).await.map(|r| pretty(&r)),
+        "audit" => crate::maintenance::audit_once(&state).await.map(|r| pretty(&r)),
+        "repair" => crate::maintenance::repair_once(&state).await.map(|r| pretty(&r)),
+        _ => {
+            return message_page(
+                &state,
+                "Maintenance",
+                StatusCode::NOT_FOUND,
+                "Unknown maintenance action.",
+            );
+        }
+    };
+    match result {
+        Ok(pretty) => {
+            let body = format!(
+                r#"<p class="muted">Completed.</p><pre>{}</pre><p><a href="/admin/maintenance">Back to maintenance</a></p>"#,
+                escape(&pretty)
+            );
+            html_response(
+                StatusCode::OK,
+                layout(&state, &format!("Maintenance: {action}"), body),
+                &[],
+            )
+        }
+        Err(error) => message_page(
+            &state,
+            "Maintenance",
+            StatusCode::INTERNAL_SERVER_ERROR,
+            &error.to_string(),
+        ),
+    }
+}
+
+fn login_form(error: Option<&str>) -> String {
+    let notice = error
+        .map(|message| notice_html(Some(("error", message.to_owned()))))
+        .unwrap_or_default();
+    format!(
+        r#"{notice}<p class="muted">Sign in with an admin token (<code>VECTRA_ADMIN_TOKEN</code> or a stored admin-scope token).</p>
+<form method="post" action="/admin/login" class="grid">
+<input type="password" name="token" placeholder="admin token" autocomplete="current-password" required>
+<button>Sign in</button></form>"#
+    )
+}
+
+fn notice_html(notice: Option<(&'static str, String)>) -> String {
+    notice
+        .map(|(kind, message)| {
+            format!(
+                r#"<p class="note {kind}">{}</p>"#,
+                escape(&message)
+            )
+        })
+        .unwrap_or_default()
+}
+
+fn message_page(state: &AppState, title: &str, status: StatusCode, message: &str) -> Response {
+    html_response(
+        status,
+        layout(
+            state,
+            title,
+            format!(
+                r#"<p class="note error">{}</p><p><a href="/admin">Back to dashboard</a></p>"#,
+                escape(message)
+            ),
+        ),
+        &[],
+    )
+}
+
+fn database_page(state: &AppState, title: &str, error: sqlx::Error) -> Response {
+    tracing::error!(%error, title, "admin UI database operation failed");
+    message_page(
+        state,
+        title,
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "Database operation failed.",
+    )
+}
+
+fn layout(state: &AppState, title: &str, body: String) -> String {
+    let logout = if auth::enabled(state) {
+        r#"<form method="post" action="/admin/logout" class="inline"><button class="ghost">Sign out</button></form>"#
+    } else {
+        ""
+    };
+    format!(
+        r#"<!doctype html><html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>{title} · Vectra</title><style>{STYLE}</style></head><body>
+<header><strong>Vectra</strong><nav><a href="/admin">Dashboard</a><a href="/admin/repositories">Repositories</a>
+<a href="/admin/tokens">Tokens</a><a href="/admin/maintenance">Maintenance</a></nav>{logout}</header>
+<main><h1>{title}</h1>{body}</main>
+<footer class="muted">Storage: <code>{storage}</code> · <a href="/metrics">Metrics</a> · <a href="/api/v1/repositories">API</a></footer>
+</body></html>"#,
+        title = escape(title),
+        storage = escape(&state.config.storage_path),
+    )
+}
+
+const STYLE: &str = r#"
+:root{color-scheme:dark;font:16px system-ui;background:#10151d;color:#e8edf5}
+body{max-width:1000px;margin:0 auto;padding:24px}
+header{display:flex;gap:24px;align-items:center;padding:12px 0;border-bottom:1px solid #2b3a4d;flex-wrap:wrap}
+header nav{display:flex;gap:16px;flex:1}
+a{color:#8ac7ff}
+main{background:#192331;border:1px solid #2b3a4d;border-radius:12px;padding:24px;margin-top:24px}
+footer{margin:16px 0;font-size:14px}
+.muted{color:#9eafc4}
+code,pre{color:#9bd5c2}
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(180px,1fr));gap:12px;align-items:center;margin-bottom:16px}
+input,select,button{font:inherit;padding:10px;border-radius:8px;border:1px solid #2b3a4d;background:#10151d;color:inherit}
+button{cursor:pointer;background:#24405e;border-color:#356089}
+button.danger{background:#4a2328;border-color:#7c3941}
+button.ghost{background:transparent}
+.inline{display:inline}
+table{width:100%;border-collapse:collapse;margin:16px 0}
+th,td{text-align:left;padding:10px 8px;border-bottom:1px solid #2b3a4d}
+.cards{display:grid;grid-template-columns:repeat(auto-fit,minmax(140px,1fr));gap:12px;margin:16px 0}
+.card{display:flex;flex-direction:column;gap:4px;background:#10151d;border:1px solid #2b3a4d;border-radius:10px;padding:16px}
+.card strong{font-size:28px}
+.card span{color:#9eafc4;font-size:14px}
+.note{padding:12px;border-radius:8px;margin:12px 0;border:1px solid #2b3a4d;background:#10151d}
+.note.ok{border-color:#2f6b4f}
+.note.error{border-color:#7c3941}
+.note.warn{border-color:#7a652c}
+pre{background:#10151d;border:1px solid #2b3a4d;border-radius:8px;padding:16px;overflow:auto}
+pre.token{font-size:15px;word-break:break-all}
+.actions{display:flex;gap:12px;flex-wrap:wrap;margin:16px 0}
+"#;
+
+fn html_response(status: StatusCode, body: String, cookies: &[String]) -> Response {
+    with_cookies((status, Html(body)).into_response(), cookies)
+}
+
+fn redirect(location: &'static str, cookies: &[String]) -> Response {
+    with_cookies(
+        (StatusCode::SEE_OTHER, [(header::LOCATION, location)]).into_response(),
+        cookies,
+    )
+}
+
+fn with_cookies(mut response: Response, cookies: &[String]) -> Response {
+    for cookie in cookies {
+        if let Ok(value) = HeaderValue::from_str(cookie) {
+            response.headers_mut().append(header::SET_COOKIE, value);
+        }
+    }
+    response
+}
+
+fn cookie_token(headers: &HeaderMap) -> Option<String> {
+    let cookie = headers.get(header::COOKIE)?.to_str().ok()?;
+    cookie.split(';').find_map(|pair| {
+        let (name, value) = pair.trim().split_once('=')?;
+        (name == ADMIN_COOKIE).then(|| decode_uri_component(value.trim()))
+    })
+}
+
+fn session_cookie(token: &str, secure: bool) -> String {
+    format!(
+        "{ADMIN_COOKIE}={}; HttpOnly; SameSite=Strict; Path=/admin; Max-Age={SESSION_SECONDS}{}",
+        encode_uri_component(token),
+        if secure { "; Secure" } else { "" }
+    )
+}
+
+fn request_is_secure(headers: &HeaderMap) -> bool {
+    headers
+        .get("x-forwarded-proto")
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.split(',').next())
+        .is_some_and(|value| value.trim() == "https")
+}
+
+fn encode_uri_component(value: &str) -> String {
+    let mut encoded = String::with_capacity(value.len());
+    for byte in value.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
+            encoded.push(byte as char);
+        } else {
+            encoded.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    encoded
+}
+
+fn decode_uri_component(value: &str) -> String {
+    let bytes = value.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'%'
+            && index + 2 < bytes.len()
+            && let (Some(high), Some(low)) = (hex_value(bytes[index + 1]), hex_value(bytes[index + 2]))
+        {
+            decoded.push(high * 16 + low);
+            index += 3;
+            continue;
+        }
+        decoded.push(bytes[index]);
+        index += 1;
+    }
+    String::from_utf8_lossy(&decoded).into_owned()
+}
+
+fn hex_value(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn escape(value: &str) -> String {
+    value
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&#39;")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::Config;
+    use axum::body::Body;
+    use http_body_util::BodyExt;
+    use tempfile::TempDir;
+    use tower::ServiceExt;
+
+    async fn test_app(admin_token: Option<&str>) -> (TempDir, AppState, Router) {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let config = Config {
+            host: "127.0.0.1".to_owned(),
+            port: 0,
+            log_level: "info".to_owned(),
+            storage_path: dir.path().join("blobs").to_string_lossy().into_owned(),
+            database_path: dir.path().join("vectra.db").to_string_lossy().into_owned(),
+            allow_private_upstreams: false,
+            admin_token: admin_token.map(str::to_owned),
+            gc_enabled: false,
+            gc_grace_seconds: 0,
+            gc_interval_seconds: 3600,
+            upstream_concurrency: 8,
+            upstream_retries: 0,
+            upstream_retry_base_ms: 1,
+            upstream_circuit_threshold: 5,
+            upstream_circuit_cooldown_seconds: 30,
+        };
+        let state = AppState::new(config).await.expect("state");
+        let app = crate::api::router(&state)
+            .merge(router(&state))
+            .with_state(state.clone());
+        (dir, state, app)
+    }
+
+    fn get(uri: &str, cookie: Option<&str>) -> Request<Body> {
+        let mut builder = Request::builder().uri(uri);
+        if let Some(cookie) = cookie {
+            builder = builder.header(header::COOKIE, cookie);
+        }
+        builder.body(Body::empty()).expect("request")
+    }
+
+    fn post_form(uri: &str, form: &str, cookie: Option<&str>) -> Request<Body> {
+        let mut builder = Request::builder()
+            .method("POST")
+            .uri(uri)
+            .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded");
+        if let Some(cookie) = cookie {
+            builder = builder.header(header::COOKIE, cookie);
+        }
+        builder.body(Body::from(form.to_owned())).expect("request")
+    }
+
+    async fn send(app: &Router, request: Request<Body>) -> Response {
+        app.clone().oneshot(request).await.expect("response")
+    }
+
+    async fn body(response: Response) -> String {
+        let bytes = response
+            .into_body()
+            .collect()
+            .await
+            .expect("body")
+            .to_bytes();
+        String::from_utf8(bytes.to_vec()).expect("utf-8 body")
+    }
+
+    fn session_from(response: &Response) -> Option<String> {
+        response
+            .headers()
+            .get_all(header::SET_COOKIE)
+            .iter()
+            .find_map(|value| {
+                let value = value.to_str().ok()?;
+                value
+                    .starts_with("vectra_admin=")
+                    .then(|| value.split(';').next().unwrap_or_default().to_owned())
+            })
+    }
+
+    #[tokio::test]
+    async fn login_guards_pages_and_repository_forms_work() {
+        let (_dir, state, app) = test_app(Some("admin-secret")).await;
+
+        let response = send(&app, get("/admin", None)).await;
+        assert_eq!(response.status(), StatusCode::SEE_OTHER);
+        assert_eq!(response.headers()[header::LOCATION], "/admin/login");
+
+        let response = send(&app, post_form("/admin/login", "token=wrong", None)).await;
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+
+        let response = send(
+            &app,
+            post_form("/admin/login", "token=admin-secret", None),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::SEE_OTHER);
+        assert_eq!(response.headers()[header::LOCATION], "/admin");
+        let cookie = session_from(&response).expect("session cookie");
+
+        let response = send(&app, get("/admin", Some(&cookie))).await;
+        assert_eq!(response.status(), StatusCode::OK);
+
+        let form = "name=npmjs&format=npm&kind=proxy&upstream=https%3A%2F%2Fregistry.npmjs.org";
+        let response = send(
+            &app,
+            post_form("/admin/repositories", form, Some(&cookie)),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::SEE_OTHER);
+
+        let response = send(&app, get("/admin/repositories", Some(&cookie))).await;
+        let html = body(response).await;
+        assert!(html.contains("npmjs"), "{html}");
+
+        let response = send(
+            &app,
+            post_form("/admin/repositories", form, Some(&cookie)),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        assert!(body(response).await.contains("already exists"));
+
+        let id: String = sqlx::query_scalar("SELECT id FROM repositories WHERE name = 'npmjs'")
+            .fetch_one(&state.db)
+            .await
+            .expect("repository id");
+        let response = send(
+            &app,
+            post_form(
+                &format!("/admin/repositories/{id}/delete"),
+                "",
+                Some(&cookie),
+            ),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::SEE_OTHER);
+        let remaining: i64 = sqlx::query_scalar("SELECT count(*) FROM repositories")
+            .fetch_one(&state.db)
+            .await
+            .expect("count");
+        assert_eq!(remaining, 0);
+    }
+
+    #[tokio::test]
+    async fn token_creation_shows_plaintext_once_and_starts_a_session() {
+        let (_dir, state, app) = test_app(None).await;
+
+        let response = send(&app, get("/admin", None)).await;
+        assert_eq!(response.status(), StatusCode::OK);
+
+        let response = send(
+            &app,
+            post_form("/admin/tokens", "name=ci&scope=admin&repository_id=", None),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let cookie = session_from(&response).expect("session cookie");
+        let html = body(response).await;
+        assert!(html.contains("vct_"), "plaintext token must be shown once");
+
+        let stored: i64 = sqlx::query_scalar("SELECT count(*) FROM auth_tokens")
+            .fetch_one(&state.db)
+            .await
+            .expect("count tokens");
+        assert_eq!(stored, 1);
+
+        let response = send(&app, get("/admin/tokens", None)).await;
+        assert_eq!(response.status(), StatusCode::SEE_OTHER);
+
+        let response = send(&app, get("/admin/tokens", Some(&cookie))).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let html = body(response).await;
+        assert!(!html.contains("vct_"), "plaintext must not be listed again");
+        assert!(html.contains("ci"));
+    }
+
+    #[tokio::test]
+    async fn repository_tokens_cannot_open_the_admin_ui() {
+        let (_dir, state, app) = test_app(Some("admin-secret")).await;
+        let repository_id = "repo-1";
+        sqlx::query(
+            "INSERT INTO repositories (id, name, format, kind) VALUES (?, 'npm', 'npm', 'proxy')",
+        )
+        .bind(repository_id)
+        .execute(&state.db)
+        .await
+        .expect("repository");
+        let secret = "vct_repository_scoped";
+        sqlx::query(
+            "INSERT INTO auth_tokens (id, name, token_hash, scope, repository_id) VALUES ('t1', 'repo', ?, 'repository', ?)",
+        )
+        .bind(crate::auth::token_hash(secret))
+        .bind(repository_id)
+        .execute(&state.db)
+        .await
+        .expect("token");
+
+        let cookie = format!("vectra_admin={secret}");
+        let response = send(&app, get("/admin", Some(&cookie))).await;
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+
+        let response = send(&app, post_form("/admin/login", &format!("token={secret}"), None)).await;
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        assert!(session_from(&response).is_none());
+    }
+
+    #[tokio::test]
+    async fn cross_site_form_posts_are_rejected_in_open_mode() {
+        let (_dir, state, app) = test_app(None).await;
+        let form = "name=evil&scope=admin&repository_id=";
+        for site in ["cross-site", "same-site"] {
+            let mut request = post_form("/admin/tokens", form, None);
+            request.headers_mut().insert("sec-fetch-site", HeaderValue::from_static(site));
+            assert_eq!(send(&app, request).await.status(), StatusCode::FORBIDDEN, "{site}");
+        }
+        let stored: i64 = sqlx::query_scalar("SELECT count(*) FROM auth_tokens")
+            .fetch_one(&state.db)
+            .await
+            .expect("count tokens");
+        assert_eq!(stored, 0, "a foreign site must not enable authentication");
+
+        let mut request = post_form("/admin/tokens", form, None);
+        request.headers_mut().insert("sec-fetch-site", HeaderValue::from_static("same-origin"));
+        assert_eq!(send(&app, request).await.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn maintenance_forms_run_and_report() {
+        let (_dir, state, app) = test_app(None).await;
+        let blob = state
+            .storage
+            .put(&b"garbage object"[..], None)
+            .await
+            .expect("blob");
+
+        let response = send(&app, post_form("/admin/maintenance/gc", "", None)).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert!(body(response).await.contains("deleted_blobs"));
+        assert!(!state.storage.exists(&blob.digest).await.expect("exists"));
+    }
+
+    #[test]
+    fn session_cookie_values_round_trip() {
+        let value = "vct_test;/ weird token=1";
+        let encoded = encode_uri_component(value);
+        assert!(!encoded.contains(';'));
+        assert!(!encoded.contains(' '));
+        assert_eq!(decode_uri_component(&encoded), value);
+    }
+}

@@ -7,7 +7,7 @@ Update it whenever a milestone lands.
 - Branch: `main`
 - Recent commits: `e7c3406` npm CLI e2e and CI, followed by upstream hardening,
   `Accept`-variant caching, bearer-token authentication, reference-aware garbage
-  collection, upstream resilience and audit/repair tooling
+  collection, upstream resilience, audit/repair tooling and the admin UI
 
 ## Summary
 
@@ -33,6 +33,8 @@ PyPI, Go and Cargo routes are still HTTP 501 placeholders.
 - [x] Token management API (`GET`/`POST`/`DELETE /api/v1/tokens`)
 - [x] CI workflow: locked check and tests on push/PR, plus an npm end-to-end job
 - [x] Gated npm CLI integration test (`tests/npm_cli.rs`) with real `npm install`
+- [x] Server-rendered admin UI: dashboard, repositories, tokens and maintenance
+  actions with admin-token login and an HttpOnly session cookie
 - [x] Dockerfile and Docker Compose deployment with persistent `/data`
 - [x] Readiness check that pings the database
 
@@ -69,13 +71,15 @@ PyPI, Go and Cargo routes are still HTTP 501 placeholders.
 - [x] Bounded retries with exponential backoff and jitter; `Retry-After` honoured
 - [x] Per-`host:port` circuit breaker with a single half-open probe
 - [x] Per-`host:port` concurrency limit shared by metadata and tarball requests
+- [x] Metrics: `vectra_npm_cache_requests_total{kind,result}` and the
+  `vectra_upstream_request_duration_seconds{upstream,outcome}` histogram
 
 ### Verification performed
-- `cargo build`, `cargo check`, `cargo test` pass; 44 unit tests green
+- `cargo build`, `cargo check`, `cargo test` pass; 50 unit tests green
   (10 storage, GC and repair, 7 upstream resilience, 7 npm adapter,
   3 cache policy, 3 upstream network policy, 5 authentication, 8 repository,
-  token and maintenance API, 1 observability) plus one gated npm CLI
-  end-to-end test
+  token and maintenance API, 1 observability, 6 admin UI) plus one gated npm
+  CLI end-to-end test
 - Real upstream `registry.npmjs.org`: metadata 200, `If-None-Match` 304,
   unknown package 404, `POST` 405, `../etc/passwd` 400, scoped package 200
 - Real `npm install left-pad` and `npm install @isaacs/string-locale-compare`
@@ -110,6 +114,17 @@ PyPI, Go and Cargo routes are still HTTP 501 placeholders.
 - Repair unit tests cover pruning unreferenced missing/corrupt blobs, keeping
   referenced breakage, repointing a wrong `storage_key`, and grace-gated orphan
   and temporary-file sweeps; `/metrics` exposes the audit gauges and counters
+- Admin UI runtime: open mode serves `/admin`; creating a token enables auth and
+  signs the browser in; without the cookie pages redirect to `/admin/login`;
+  a repository token gets 403; repository create/delete and maintenance forms
+  work; token plaintext is shown once and never listed again
+- The upstream retry test checks that every attempt lands in the latency
+  histogram (two `5xx`, one `2xx`); the observability test checks the cache
+  counter and histogram are exported
+- Admin UI tests cover login guards, form validation errors, token creation and
+  session start, repository-token rejection at the guard and at login,
+  cross-site form rejection in open mode, maintenance actions and the
+  cookie value codec
 - Full and abbreviated metadata are cached under separate variants and returned
   with the matching `Content-Type`, `Vary: Accept` and a variant `ETag`
 - An upstream URL pointing at a literal private address is rejected with 422;
@@ -138,25 +153,24 @@ PyPI, Go and Cargo routes are still HTTP 501 placeholders.
 | Deletion | Repository deletion cascades metadata; blob bytes become collectable only after the grace period, and generic owner types other than `npm_tarball` are never reference-pruned |
 | Integrity | Audit/repair cannot restore missing or corrupt bytes: referenced breakage is reported as unrepaired and left in place, and repair has to re-hash every catalogued object |
 | Protocols | PyPI, Go GOPROXY and Cargo still return 501 |
-| UI | Dashboard is a placeholder; no Admin UI |
+| UI | No user accounts, CSRF tokens or login rate limiting; the session cookie carries the admin token, pages are not paginated and HTMX is not used yet |
 | Tests | npm CLI e2e requires network and runs in CI; no load or crash-recovery suite |
 | Ops | No backup/restore, retention policy or OpenTelemetry |
 
 ## Next steps
 
 ### P1 — reliability and security
-1. Admin UI groundwork: repository, token and maintenance pages.
-2. Metrics for npm cache hit/miss and upstream latency.
+1. Pagination and search for the admin lists.
 
 ### P2 — protocol coverage
-3. PyPI Proxy (metadata + files), then Cargo Sparse Registry/publishing.
-4. Go GOPROXY-compatible proxy.
-5. npm Hosted and Group repositories once publishing and auth exist.
+2. PyPI Proxy (metadata + files), then Cargo Sparse Registry/publishing.
+3. Go GOPROXY-compatible proxy.
+4. npm Hosted and Group repositories once publishing and auth exist.
 
 ### P3 — management and production
-6. RBAC, audit logs and OIDC.
-7. Backup/restore, retention, load tests, benchmark against Nexus/Verdaccio.
-8. PostgreSQL backend and S3-compatible storage for clustered deployments.
+5. RBAC, audit logs and OIDC.
+6. Backup/restore, retention, load tests, benchmark against Nexus/Verdaccio.
+7. PostgreSQL backend and S3-compatible storage for clustered deployments.
 
 ## Phase map (from `docs/vectra-technical-specification.md`)
 

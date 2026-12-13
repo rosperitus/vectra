@@ -104,11 +104,21 @@ pub async fn authorize(
     headers: &HeaderMap,
     repository: Option<&str>,
 ) -> Result<Principal, AuthError> {
+    authorize_token(state, token_from_headers(headers), repository).await
+}
+
+/// Same as [`authorize`] for a token that did not arrive in an
+/// `Authorization` header (for example the admin UI session cookie).
+pub async fn authorize_token(
+    state: &AppState,
+    token: Option<&str>,
+    repository: Option<&str>,
+) -> Result<Principal, AuthError> {
     if !enabled(state) {
         return Ok(Principal::Admin);
     }
 
-    let token = token_from_headers(headers).ok_or(AuthError::Unauthorized)?;
+    let token = token.ok_or(AuthError::Unauthorized)?;
 
     if let Some(admin_token) = &state.config.admin_token
         && constant_time_eq(token.as_bytes(), admin_token.as_bytes())

@@ -13,7 +13,7 @@ use std::io;
 use sha2::Digest;
 use tokio_util::io::{ReaderStream, StreamReader};
 
-use crate::{cache::{CacheConfig, CachePolicy}, net::ensure_allowed_host, state::AppState, storage::StorageError, upstream::UpstreamError};
+use crate::{cache::{CacheConfig, CachePolicy}, net::ensure_allowed_host, observability::{record_cache, CacheResult}, state::AppState, storage::StorageError, upstream::UpstreamError};
 
 #[derive(Debug, Deserialize)]
 struct RepositoryConfig {
@@ -237,6 +237,7 @@ async fn load_metadata(
         cached
     };
     if let Some(value) = cached.as_ref().filter(|v| v.fresh == 1) {
+        record_cache("metadata", CacheResult::Hit);
         return Ok(value.metadata_json.clone());
     }
 
@@ -268,17 +269,18 @@ async fn load_metadata(
                 StatusCode::BAD_GATEWAY
             };
             tracing::warn!(%error, package, "npm metadata upstream request failed");
-            return if policy.stale_on_error {
-                cached.map(|v| v.metadata_json).ok_or(status)
-            } else {
-                Err(status)
-            };
+            if policy.stale_on_error && let Some(value) = cached {
+                record_cache("metadata", CacheResult::Stale);
+                return Ok(value.metadata_json);
+            }
+            return Err(status);
         }
     };
     if response.status() == StatusCode::NOT_MODIFIED {
         if let Some(value) = cached {
             sqlx::query("UPDATE npm_package_cache SET expires_at = strftime('%Y-%m-%dT%H:%M:%fZ','now', ?), updated_at = strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE repository_id = ? AND package_name = ? AND variant = ?")
                 .bind(&expires).bind(&repo.id).bind(package).bind(&value.variant).execute(&state.db).await.map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+            record_cache("metadata", CacheResult::Revalidated);
             return Ok(value.metadata_json);
         }
         return Err(StatusCode::BAD_GATEWAY);
@@ -288,6 +290,7 @@ async fn load_metadata(
         if response.status().is_server_error() && policy.stale_on_error
             && let Some(value) = cached
         {
+            record_cache("metadata", CacheResult::Stale);
             return Ok(value.metadata_json);
         }
         return Err(StatusCode::BAD_GATEWAY);
@@ -300,6 +303,7 @@ async fn load_metadata(
     let raw = serde_json::to_string(&json).map_err(|_| StatusCode::BAD_GATEWAY)?;
     sqlx::query("INSERT INTO npm_package_cache(repository_id, package_name, variant, metadata_json, etag, last_modified, expires_at) VALUES (?, ?, ?, ?, ?, ?, strftime('%Y-%m-%dT%H:%M:%fZ','now', ?)) ON CONFLICT(repository_id, package_name, variant) DO UPDATE SET metadata_json=excluded.metadata_json, etag=excluded.etag, last_modified=excluded.last_modified, expires_at=excluded.expires_at, updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')")
         .bind(&repo.id).bind(package).bind(variant.as_str()).bind(&raw).bind(etag).bind(last_modified).bind(&expires).execute(&state.db).await.map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    record_cache("metadata", CacheResult::Miss);
     Ok(raw)
 }
 
@@ -349,6 +353,7 @@ async fn serve_tarball(
     if let Ok(Some(cached)) = cached
         && let Ok((metadata, file)) = state.storage.open(&cached.digest).await
     {
+        record_cache("tarball", CacheResult::Hit);
         return blob_response(file, metadata.size, cached.content_type.as_deref(), method);
     }
 
@@ -393,6 +398,7 @@ async fn serve_tarball(
     if let Err(error) = state.storage.add_reference(&blob.digest, "npm_tarball", &format!("{}:{}:{}", repo.id, package, filename)).await {
         tracing::error!(%error, "failed to add npm tarball blob reference");
     }
+    record_cache("tarball", CacheResult::Miss);
     match state.storage.open(&blob.digest).await {
         Ok((metadata, file)) => blob_response(file, metadata.size, content_type.as_deref(), method),
         Err(_) => response(StatusCode::INTERNAL_SERVER_ERROR, "stored tarball could not be opened"),

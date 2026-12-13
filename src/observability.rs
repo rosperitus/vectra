@@ -1,8 +1,8 @@
 use axum::{http::StatusCode, response::IntoResponse};
-use prometheus::{Encoder, IntCounterVec, IntGauge, IntGaugeVec, Opts, TextEncoder};
+use prometheus::{Encoder, HistogramOpts, HistogramVec, IntCounterVec, IntGauge, IntGaugeVec, Opts, TextEncoder};
 use std::{
     sync::OnceLock,
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt, EnvFilter};
 
@@ -30,6 +30,8 @@ struct Metrics {
     audit_objects: IntGaugeVec,
     audit_timestamp: IntGauge,
     repair_actions: IntCounterVec,
+    cache_requests: IntCounterVec,
+    upstream_duration: HistogramVec,
 }
 
 fn registry() -> &'static Metrics {
@@ -56,10 +58,28 @@ fn registry() -> &'static Metrics {
             &["action"],
         )
         .expect("valid repair counter");
+        let cache_requests = IntCounterVec::new(
+            Opts::new(
+                "vectra_npm_cache_requests_total",
+                "npm cache lookups by kind (metadata, tarball) and result (hit, miss, revalidated, stale)",
+            ),
+            &["kind", "result"],
+        )
+        .expect("valid cache counter");
+        let upstream_duration = HistogramVec::new(
+            HistogramOpts::new(
+                "vectra_upstream_request_duration_seconds",
+                "Time to response headers for each upstream attempt, retries included",
+            ),
+            &["upstream", "outcome"],
+        )
+        .expect("valid upstream histogram");
         for collector in [
             Box::new(audit_objects.clone()) as Box<dyn prometheus::core::Collector>,
             Box::new(audit_timestamp.clone()),
             Box::new(repair_actions.clone()),
+            Box::new(cache_requests.clone()),
+            Box::new(upstream_duration.clone()),
         ] {
             prometheus::default_registry()
                 .register(collector)
@@ -69,8 +89,51 @@ fn registry() -> &'static Metrics {
             audit_objects,
             audit_timestamp,
             repair_actions,
+            cache_requests,
+            upstream_duration,
         }
     })
+}
+
+/// How a cache lookup was answered. Lookups that end in an error response are
+/// not counted here; the upstream histogram records those attempts.
+#[derive(Clone, Copy)]
+pub enum CacheResult {
+    /// Served from a fresh cache entry without contacting the upstream.
+    Hit,
+    /// Fetched from the upstream and stored.
+    Miss,
+    /// The upstream answered `304`; the cached entry was extended.
+    Revalidated,
+    /// The upstream failed and an expired entry was served instead.
+    Stale,
+}
+
+pub fn record_cache(kind: &'static str, result: CacheResult) {
+    let result = match result {
+        CacheResult::Hit => "hit",
+        CacheResult::Miss => "miss",
+        CacheResult::Revalidated => "revalidated",
+        CacheResult::Stale => "stale",
+    };
+    registry().cache_requests.with_label_values(&[kind, result]).inc();
+}
+
+/// `upstream` is the `host:port` circuit key, so cardinality is bounded by the
+/// configured upstreams. `outcome` is a status class or `error`.
+pub fn record_upstream(upstream: &str, outcome: &'static str, elapsed: Duration) {
+    registry()
+        .upstream_duration
+        .with_label_values(&[upstream, outcome])
+        .observe(elapsed.as_secs_f64());
+}
+
+#[cfg(test)]
+pub fn upstream_samples(upstream: &str, outcome: &str) -> u64 {
+    registry()
+        .upstream_duration
+        .with_label_values(&[upstream, outcome])
+        .get_sample_count()
 }
 
 /// Publishes the state from the latest audit. Metrics describe the last run,
@@ -147,5 +210,14 @@ mod tests {
         assert!(text.contains("vectra_storage_audit_last_run_timestamp_seconds"));
         assert!(text.contains("vectra_storage_repair_actions_total"));
         assert!(text.contains(r#"state="missing""#));
+
+        record_cache("metadata", CacheResult::Revalidated);
+        record_upstream("registry.example:443", "2xx", Duration::from_millis(5));
+        assert_eq!(upstream_samples("registry.example:443", "2xx"), 1);
+        let mut buffer = Vec::new();
+        encoder.encode(&prometheus::gather(), &mut buffer).expect("encode metrics");
+        let text = String::from_utf8(buffer).expect("utf-8 metrics");
+        assert!(text.contains(r#"vectra_npm_cache_requests_total{kind="metadata",result="revalidated"} 1"#), "{text}");
+        assert!(text.contains("vectra_upstream_request_duration_seconds_bucket"));
     }
 }

@@ -1,6 +1,7 @@
 use axum::{
     extract::{Path, State},
     http::StatusCode,
+    response::{IntoResponse, Response},
     routing::{delete, get, post},
     Json, Router,
 };
@@ -51,15 +52,21 @@ pub fn router(state: &AppState) -> Router<AppState> {
     Router::new().route("/system/health", get(health)).merge(control_plane)
 }
 
-#[derive(Serialize)]
-struct ErrorResponse {
-    error: String,
+/// Control-plane failure: rendered as `{"error": message}` by the JSON API
+/// and as a notice by the admin UI.
+pub(crate) struct ApiError {
+    pub(crate) status: StatusCode,
+    pub(crate) message: String,
 }
 
-type ApiError = (StatusCode, Json<ErrorResponse>);
+impl IntoResponse for ApiError {
+    fn into_response(self) -> Response {
+        (self.status, Json(serde_json::json!({ "error": self.message }))).into_response()
+    }
+}
 
 fn api_error(status: StatusCode, message: impl Into<String>) -> ApiError {
-    (status, Json(ErrorResponse { error: message.into() }))
+    ApiError { status, message: message.into() }
 }
 
 fn unprocessable(message: String) -> ApiError {
@@ -84,12 +91,12 @@ fn is_unique_violation(error: &sqlx::Error) -> bool {
 }
 
 #[derive(Deserialize)]
-struct CreateRepository {
-    name: String,
-    format: String,
-    kind: String,
+pub(crate) struct CreateRepository {
+    pub(crate) name: String,
+    pub(crate) format: String,
+    pub(crate) kind: String,
     #[serde(default = "empty_config")]
-    config: Value,
+    pub(crate) config: Value,
 }
 
 #[derive(Deserialize)]
@@ -115,13 +122,13 @@ struct RepositoryRow {
 }
 
 #[derive(Serialize)]
-struct RepositoryResponse {
-    id: String,
-    name: String,
-    format: String,
-    kind: String,
-    config: Value,
-    created_at: String,
+pub(crate) struct RepositoryResponse {
+    pub(crate) id: String,
+    pub(crate) name: String,
+    pub(crate) format: String,
+    pub(crate) kind: String,
+    pub(crate) config: Value,
+    pub(crate) created_at: String,
 }
 
 #[derive(Serialize)]
@@ -158,17 +165,18 @@ async fn fetch_repository(
     .map_err(|error| database_error(error, "failed to load repository"))
 }
 
-async fn list_repositories(
-    State(state): State<AppState>,
-) -> Result<Json<RepositoryList>, ApiError> {
+pub(crate) async fn load_repositories(state: &AppState) -> Result<Vec<RepositoryResponse>, ApiError> {
     let rows = sqlx::query_as::<_, RepositoryRow>(
         "SELECT id, name, format, kind, config, created_at FROM repositories ORDER BY name",
     )
     .fetch_all(&state.db)
     .await
     .map_err(|error| database_error(error, "failed to list repositories"))?;
+    Ok(rows.into_iter().map(into_response).collect())
+}
 
-    let items: Vec<_> = rows.into_iter().map(into_response).collect();
+async fn list_repositories(State(state): State<AppState>) -> Result<Json<RepositoryList>, ApiError> {
+    let items = load_repositories(&state).await?;
     let total = items.len();
     Ok(Json(RepositoryList { items, total }))
 }
@@ -177,6 +185,13 @@ async fn create_repository(
     State(state): State<AppState>,
     Json(input): Json<CreateRepository>,
 ) -> Result<(StatusCode, Json<RepositoryResponse>), ApiError> {
+    Ok((StatusCode::CREATED, Json(insert_repository(&state, input).await?)))
+}
+
+pub(crate) async fn insert_repository(
+    state: &AppState,
+    input: CreateRepository,
+) -> Result<RepositoryResponse, ApiError> {
     let name = input.name.trim();
     validate_name(name)?;
     validate_format(&input.format)?;
@@ -206,10 +221,10 @@ async fn create_repository(
         Err(error) => return Err(database_error(error, "failed to create repository")),
     }
 
-    let row = fetch_repository(&state, &id)
+    let row = fetch_repository(state, &id)
         .await?
         .ok_or_else(|| api_error(StatusCode::INTERNAL_SERVER_ERROR, "created repository is missing"))?;
-    Ok((StatusCode::CREATED, Json(into_response(row))))
+    Ok(into_response(row))
 }
 
 async fn get_repository(
@@ -280,23 +295,28 @@ async fn delete_repository(
     State(state): State<AppState>,
     Path(id): Path<String>,
 ) -> Result<StatusCode, ApiError> {
+    remove_repository(&state, &id).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+pub(crate) async fn remove_repository(state: &AppState, id: &str) -> Result<(), ApiError> {
     let result = sqlx::query("DELETE FROM repositories WHERE id = ?")
-        .bind(&id)
+        .bind(id)
         .execute(&state.db)
         .await
         .map_err(|error| database_error(error, "failed to delete repository"))?;
     if result.rows_affected() == 0 {
         return Err(api_error(StatusCode::NOT_FOUND, "repository not found"));
     }
-    Ok(StatusCode::NO_CONTENT)
+    Ok(())
 }
 
 #[derive(Deserialize)]
-struct CreateToken {
-    name: String,
+pub(crate) struct CreateToken {
+    pub(crate) name: String,
     #[serde(default = "default_token_scope")]
-    scope: String,
-    repository_id: Option<String>,
+    pub(crate) scope: String,
+    pub(crate) repository_id: Option<String>,
 }
 
 fn default_token_scope() -> String {
@@ -304,20 +324,20 @@ fn default_token_scope() -> String {
 }
 
 #[derive(Serialize, sqlx::FromRow)]
-struct TokenRow {
-    id: String,
-    name: String,
-    scope: String,
-    repository_id: Option<String>,
-    created_at: String,
+pub(crate) struct TokenRow {
+    pub(crate) id: String,
+    pub(crate) name: String,
+    pub(crate) scope: String,
+    pub(crate) repository_id: Option<String>,
+    pub(crate) created_at: String,
 }
 
 #[derive(Serialize)]
-struct CreatedToken {
+pub(crate) struct CreatedToken {
     #[serde(flatten)]
-    details: TokenRow,
+    pub(crate) details: TokenRow,
     /// Plaintext token, returned only once at creation time.
-    token: String,
+    pub(crate) token: String,
 }
 
 #[derive(Serialize)]
@@ -336,13 +356,17 @@ fn generate_token() -> String {
     )
 }
 
-async fn list_tokens(State(state): State<AppState>) -> Result<Json<TokenList>, ApiError> {
-    let items = sqlx::query_as::<_, TokenRow>(
+pub(crate) async fn load_tokens(state: &AppState) -> Result<Vec<TokenRow>, ApiError> {
+    sqlx::query_as::<_, TokenRow>(
         "SELECT id, name, scope, repository_id, created_at FROM auth_tokens ORDER BY name",
     )
     .fetch_all(&state.db)
     .await
-    .map_err(|error| database_error(error, "failed to list tokens"))?;
+    .map_err(|error| database_error(error, "failed to list tokens"))
+}
+
+async fn list_tokens(State(state): State<AppState>) -> Result<Json<TokenList>, ApiError> {
+    let items = load_tokens(&state).await?;
     let total = items.len();
     Ok(Json(TokenList { items, total }))
 }
@@ -351,6 +375,10 @@ async fn create_token(
     State(state): State<AppState>,
     Json(input): Json<CreateToken>,
 ) -> Result<(StatusCode, Json<CreatedToken>), ApiError> {
+    Ok((StatusCode::CREATED, Json(insert_token(&state, input).await?)))
+}
+
+pub(crate) async fn insert_token(state: &AppState, input: CreateToken) -> Result<CreatedToken, ApiError> {
     let name = input.name.trim();
     validate_name(name)?;
     if !TOKEN_SCOPES.contains(&input.scope.as_str()) {
@@ -407,7 +435,7 @@ async fn create_token(
         }
         Err(error) => return Err(database_error(error, "failed to create token")),
     }
-    crate::auth::mark_enabled(&state);
+    crate::auth::mark_enabled(state);
 
     let row = sqlx::query_as::<_, TokenRow>(
         "SELECT id, name, scope, repository_id, created_at FROM auth_tokens WHERE id = ?",
@@ -416,22 +444,27 @@ async fn create_token(
     .fetch_one(&state.db)
     .await
     .map_err(|error| database_error(error, "failed to load created token"))?;
-    Ok((StatusCode::CREATED, Json(CreatedToken { details: row, token: secret })))
+    Ok(CreatedToken { details: row, token: secret })
 }
 
 async fn delete_token(
     State(state): State<AppState>,
     Path(id): Path<String>,
 ) -> Result<StatusCode, ApiError> {
+    remove_token(&state, &id).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+pub(crate) async fn remove_token(state: &AppState, id: &str) -> Result<(), ApiError> {
     let result = sqlx::query("DELETE FROM auth_tokens WHERE id = ?")
-        .bind(&id)
+        .bind(id)
         .execute(&state.db)
         .await
         .map_err(|error| database_error(error, "failed to delete token"))?;
     if result.rows_affected() == 0 {
         return Err(api_error(StatusCode::NOT_FOUND, "token not found"));
     }
-    Ok(StatusCode::NO_CONTENT)
+    Ok(())
 }
 
 async fn run_gc(

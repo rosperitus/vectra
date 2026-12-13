@@ -6,7 +6,7 @@ Vectra is a modular monolith. Control Plane and Data Plane are separate logical 
 - HTTP server: Axum on Tokio.
 - Management API: `/api/v1`.
 - Data Plane protocol boundaries: `/npm/*`, `/pypi/*`, `/go/*`, `/cargo/*`.
-- Embedded server-rendered UI: no separate frontend runtime.
+- Embedded server-rendered UI and admin pages: no separate frontend runtime.
 - Metadata database: SQLite through SQLx.
 - Artifact storage: filesystem-backed, content-addressed SHA-256 blobs with streaming writes and atomic publication.
 - Metrics: Prometheus endpoint.
