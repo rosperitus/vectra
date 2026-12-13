@@ -72,6 +72,10 @@ clients.
 - [x] Path traversal rejection, configurable metadata byte cap, redirects disabled
 - [x] HTTPS-only upstream with no embedded credentials
 - [x] Metadata cached per `Accept` variant (default, full, abbreviated) with `Vary: Accept`
+- [x] Upstream metadata fetched gzip-compressed; the byte cap counts decoded
+  bytes while reading
+- [x] Metadata sent gzip-compressed to clients that accept it; prepared
+  documents (rewritten, hashed, compressed) kept in memory while fresh
 - [x] `Accept` forwarded upstream for full and abbreviated metadata
 - [x] DNS resolver rejects private, loopback, link-local and special-use addresses
 - [x] Tarball URL policy checks scheme, host, port and credentials
@@ -135,8 +139,8 @@ clients.
   optional SHA-256 check (`fetch_to_blob`) shared by PyPI, Cargo and Go
 
 ### Verification performed
-- `cargo build`, `cargo check`, `cargo test` pass; 74 unit tests green
-  (11 storage, GC and repair, 7 upstream resilience, 7 npm adapter, 5 PyPI adapter, 2 hosted PyPI, 4 Cargo adapter, 3 hosted Cargo, 3 Go adapter,
+- `cargo build`, `cargo check`, `cargo test` pass; 76 unit tests green
+  (11 storage, GC and repair, 7 upstream resilience, 9 npm adapter, 5 PyPI adapter, 2 hosted PyPI, 4 Cargo adapter, 3 hosted Cargo, 3 Go adapter,
   3 cache policy, 3 upstream network policy, 8 authentication, 10 repository,
   token and maintenance API, 1 observability, 7 admin UI) plus one gated npm
   CLI end-to-end test
@@ -172,6 +176,17 @@ clients.
   depending on it from the hosted registry, with crates.io replaced by the
   Vectra proxy, built and ran. `cargo yank` and `cargo yank --undo` updated the
   index; GC then deleted nothing and audit verified every object
+- CI benchmark, `next` + `react` + `react-dom` (66 packages in the lock
+  file), release build, empty npm cache and `node_modules` on every run:
+  `npm ci` 20–22 s from registry.npmjs.org, 3.5 s through a warm Vectra
+  (npm alone from its own offline cache: 3.2 s); `npm install` without a lock
+  file 19–22 s direct, 4.7–6.5 s through Vectra; the first install through an
+  empty Vectra 22–25 s. Two fixes came out of it: `next`'s 26 MB abbreviated
+  packument exceeded the old 16 MiB metadata limit (`413`), and upstream
+  metadata was fetched uncompressed (25.8 MB instead of 2 MB for `next`), which
+  made a cold install take 36–38 s. Serving prepared, gzip-compressed metadata
+  then cut a warm `next` metadata hit from ~0.25 s and 26 MB to ~1 ms and
+  2.1 MB, and `npm install` without a lock file to 4.2–4.3 s
 - Real `npm install left-pad` and `npm install @isaacs/string-locale-compare`
   succeed through the proxy; second requests are served from the cache
 - Repository API: create 201, list/get 200, patch 200, delete 204, duplicate 409,

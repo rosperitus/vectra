@@ -1,4 +1,5 @@
 use axum::{
+    body::Bytes,
     body::Body,
     extract::State,
     http::{header, HeaderMap, HeaderValue, Method, Response, StatusCode, Uri},
@@ -9,7 +10,7 @@ use futures_util::TryStreamExt;
 use serde::Deserialize;
 use serde_json::Value;
 use sqlx::FromRow;
-use std::io;
+use std::{collections::{HashMap, VecDeque}, io, sync::{Arc, Mutex as StdMutex}, time::{Duration, Instant}};
 use sha2::Digest;
 use tokio_util::io::{ReaderStream, StreamReader};
 
@@ -94,6 +95,8 @@ struct CachedMetadata {
     etag: Option<String>,
     last_modified: Option<String>,
     fresh: i64,
+    /// Seconds until `expires_at`, zero once expired.
+    fresh_seconds: f64,
 }
 
 #[derive(Debug, FromRow)]
@@ -156,23 +159,173 @@ async fn npm_dispatch(
         return serve_tarball(&state, &repository, &settings, &package_name, tail, &method, variant).await;
     }
 
-    let metadata = match load_metadata(&state, &repository, &settings, &package_name, variant, false).await {
-        Ok(value) => value,
-        Err(status) => return response(status, "npm upstream request failed"),
-    };
-    let mut json: Value = match serde_json::from_str(&metadata) {
-        Ok(value) => value,
-        Err(_) => return response(StatusCode::BAD_GATEWAY, "invalid metadata from npm upstream"),
-    };
+    let base = request_base(&state, &headers);
+    match prepared_metadata(&state, &repository, &settings, &package_name, variant, base).await {
+        Ok(document) => {
+            prepared_response(&headers, &method, variant.content_type(), &document, settings.cache.client_max_age_seconds)
+        }
+        Err(status) => response(status, "npm upstream request failed"),
+    }
+}
+
+/// npm metadata as sent for one request base: tarball URLs rewritten, its
+/// ETag and a gzip copy. Building one costs a parse, a rewrite, a hash and a
+/// compression of the whole document (about 0.3 s for `next`, 26 MB), so
+/// documents are kept until their cache row stops being fresh.
+pub(crate) struct PreparedDocument {
+    body: Bytes,
+    gzip: Bytes,
+    /// SHA-256 of `body`, hex.
+    digest: String,
+    fresh_until: Instant,
+}
+
+impl PreparedDocument {
+    fn size(&self) -> usize {
+        self.body.len() + self.gzip.len()
+    }
+}
+
+/// Prepared documents held in memory within a byte budget.
+// ponytail: oldest-first eviction; switch to LRU if the hit rate on many hot packages suffers.
+pub(crate) struct PreparedCache {
+    budget: usize,
+    inner: StdMutex<PreparedEntries>,
+}
+
+impl Default for PreparedCache {
+    fn default() -> Self {
+        Self { budget: PREPARED_BUDGET_BYTES, inner: StdMutex::default() }
+    }
+}
+
+#[derive(Default)]
+struct PreparedEntries {
+    documents: HashMap<String, Arc<PreparedDocument>>,
+    order: VecDeque<String>,
+    bytes: usize,
+}
+
+const PREPARED_BUDGET_BYTES: usize = 256 * 1024 * 1024;
+
+impl PreparedCache {
+    fn get(&self, key: &str) -> Option<Arc<PreparedDocument>> {
+        let entries = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        entries.documents.get(key).filter(|document| document.fresh_until > Instant::now()).cloned()
+    }
+
+    fn insert(&self, key: String, document: Arc<PreparedDocument>) {
+        let size = document.size();
+        if size > self.budget {
+            return;
+        }
+        let mut entries = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(old) = entries.documents.remove(&key) {
+            entries.bytes -= old.size();
+            entries.order.retain(|existing| *existing != key);
+        }
+        while entries.bytes + size > self.budget {
+            let Some(oldest) = entries.order.pop_front() else { break };
+            if let Some(old) = entries.documents.remove(&oldest) {
+                entries.bytes -= old.size();
+            }
+        }
+        entries.bytes += size;
+        entries.order.push_back(key.clone());
+        entries.documents.insert(key, document);
+    }
+}
+
+/// The prepared metadata document for `package`, from memory while its cache
+/// row is fresh, otherwise rebuilt from [`load_metadata`]. The key includes
+/// the request base, which comes from the `Host` header; the budget bounds
+/// what varied hosts can make it hold.
+async fn prepared_metadata(
+    state: &AppState, repo: &RepositoryRecord, settings: &RepositorySettings, package: &str,
+    variant: MetadataVariant, base: String,
+) -> Result<Arc<PreparedDocument>, StatusCode> {
+    let key = format!("{}\n{}\n{}\n{base}", repo.id, variant.as_str(), package);
+    if let Some(document) = state.prepared.get(&key) {
+        record_cache("npm", "metadata", CacheResult::Hit);
+        return Ok(document);
+    }
+    let lock = state.cache_lock(&format!("npm:prepared:{key}"));
+    let _guard = lock.lock().await;
+    if let Some(document) = state.prepared.get(&key) {
+        record_cache("npm", "metadata", CacheResult::Hit);
+        return Ok(document);
+    }
+    let (raw, fresh_for) = load_metadata(state, repo, settings, package, variant, false).await?;
+    let package = package.to_owned();
+    let document = tokio::task::spawn_blocking(move || prepare_document(&raw, &package, &base, fresh_for))
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)??;
+    let document = Arc::new(document);
+    if !fresh_for.is_zero() {
+        state.prepared.insert(key, document.clone());
+    }
+    Ok(document)
+}
+
+fn prepare_document(raw: &str, package: &str, base: &str, fresh_for: Duration) -> Result<PreparedDocument, StatusCode> {
+    use std::io::Write;
+    let mut json: Value = serde_json::from_str(raw).map_err(|_| StatusCode::BAD_GATEWAY)?;
     // npm clients require absolute tarball URLs; relative paths are treated as
     // local filesystem paths and break `npm install`.
-    let base = request_base(&state, &headers);
-    rewrite_tarball_urls(&mut json, &package_name, &base);
-    let bytes = match serde_json::to_vec(&json) {
-        Ok(value) => value,
-        Err(_) => return response(StatusCode::INTERNAL_SERVER_ERROR, "metadata serialization failed"),
+    rewrite_tarball_urls(&mut json, package, base);
+    let body = serde_json::to_vec(&json).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let mut encoder = flate2::write::GzEncoder::new(Vec::with_capacity(body.len() / 8), flate2::Compression::default());
+    encoder.write_all(&body).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let gzip = encoder.finish().map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    Ok(PreparedDocument {
+        digest: hex::encode(sha2::Sha256::digest(&body)),
+        body: body.into(),
+        gzip: gzip.into(),
+        fresh_until: Instant::now() + fresh_for,
+    })
+}
+
+/// Sends a prepared document, gzip-encoded to clients that accept it. Each
+/// encoding has its own strong ETag; `If-None-Match` matches either, since
+/// both carry the same document.
+fn prepared_response(
+    headers: &HeaderMap, method: &Method, content_type: &'static str, document: &PreparedDocument, max_age: u64,
+) -> Response<Body> {
+    let gzip = accepts_gzip(headers);
+    let identity_tag = format!("\"{}\"", document.digest);
+    let gzip_tag = format!("\"{}-gz\"", document.digest);
+    let matches = headers.get(header::IF_NONE_MATCH).and_then(|v| v.to_str().ok()).is_some_and(|v| {
+        v.split(',').map(str::trim).any(|candidate| candidate == identity_tag || candidate == gzip_tag || candidate == "*")
+    });
+    let builder = Response::builder()
+        .header(header::ETAG, if gzip { &gzip_tag } else { &identity_tag })
+        .header(header::CACHE_CONTROL, format!("public, max-age={max_age}"))
+        .header(header::VARY, "Accept, Accept-Encoding");
+    if matches {
+        return builder.status(StatusCode::NOT_MODIFIED).body(Body::empty()).unwrap_or_else(|_| Response::new(Body::empty()));
+    }
+    let (builder, body) = if gzip {
+        (builder.header(header::CONTENT_ENCODING, "gzip"), document.gzip.clone())
+    } else {
+        (builder, document.body.clone())
     };
-    document_response(&headers, &method, variant.content_type(), bytes, settings.cache.client_max_age_seconds)
+    builder
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, content_type)
+        .header(header::CONTENT_LENGTH, body.len().to_string())
+        .body(if *method == Method::HEAD { Body::empty() } else { Body::from(body) })
+        .unwrap_or_else(|_| response(StatusCode::INTERNAL_SERVER_ERROR, "response build failed"))
+}
+
+/// Whether `Accept-Encoding` lists gzip with a nonzero weight.
+fn accepts_gzip(headers: &HeaderMap) -> bool {
+    let Some(value) = headers.get(header::ACCEPT_ENCODING).and_then(|v| v.to_str().ok()) else { return false };
+    value.split(',').any(|coding| {
+        let mut parts = coding.split(';').map(str::trim);
+        let named = parts.next().is_some_and(|name| name.eq_ignore_ascii_case("gzip"));
+        let refused = parts.any(|param| param.strip_prefix("q=").and_then(|q| q.parse::<f32>().ok()) == Some(0.0));
+        named && !refused
+    })
 }
 
 /// Index document response shared by the protocol adapters: a content ETag,
@@ -232,22 +385,23 @@ fn parse_settings(config: &str, allow_private_upstreams: bool) -> Result<Reposit
 async fn load_metadata(
     state: &AppState, repo: &RepositoryRecord, settings: &RepositorySettings, package: &str,
     variant: MetadataVariant, search_all_variants: bool,
-) -> Result<String, StatusCode> {
+) -> Result<(String, Duration), StatusCode> {
     let key = format!("npm:metadata:{}:{}:{}", repo.id, variant.as_str(), package);
     let lock = state.cache_lock(&key);
     let _guard = lock.lock().await;
     let policy = settings.cache;
     let upstream = &settings.upstream;
     let expires = policy.expires_modifier();
+    let fresh_for = Duration::from_secs(policy.metadata_ttl_seconds);
 
     let cached = sqlx::query_as::<_, CachedMetadata>(
-        "SELECT variant, metadata_json, etag, last_modified, CASE WHEN expires_at > strftime('%Y-%m-%dT%H:%M:%fZ','now') THEN 1 ELSE 0 END AS fresh FROM npm_package_cache WHERE repository_id = ? AND package_name = ? AND variant = ?"
+        "SELECT variant, metadata_json, etag, last_modified, CASE WHEN expires_at > strftime('%Y-%m-%dT%H:%M:%fZ','now') THEN 1 ELSE 0 END AS fresh, MAX(0.0, (julianday(expires_at) - julianday('now')) * 86400.0) AS fresh_seconds FROM npm_package_cache WHERE repository_id = ? AND package_name = ? AND variant = ?"
     ).bind(&repo.id).bind(package).bind(variant.as_str()).fetch_optional(&state.db).await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     // Tarball lookups may reuse metadata cached under a different Accept variant.
     let cached = if cached.is_none() && search_all_variants {
         sqlx::query_as::<_, CachedMetadata>(
-            "SELECT variant, metadata_json, etag, last_modified, CASE WHEN expires_at > strftime('%Y-%m-%dT%H:%M:%fZ','now') THEN 1 ELSE 0 END AS fresh FROM npm_package_cache WHERE repository_id = ? AND package_name = ? ORDER BY expires_at DESC LIMIT 1"
+            "SELECT variant, metadata_json, etag, last_modified, CASE WHEN expires_at > strftime('%Y-%m-%dT%H:%M:%fZ','now') THEN 1 ELSE 0 END AS fresh, MAX(0.0, (julianday(expires_at) - julianday('now')) * 86400.0) AS fresh_seconds FROM npm_package_cache WHERE repository_id = ? AND package_name = ? ORDER BY expires_at DESC LIMIT 1"
         ).bind(&repo.id).bind(package).fetch_optional(&state.db).await
             .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
     } else {
@@ -255,7 +409,7 @@ async fn load_metadata(
     };
     if let Some(value) = cached.as_ref().filter(|v| v.fresh == 1) {
         record_cache("npm", "metadata", CacheResult::Hit);
-        return Ok(value.metadata_json.clone());
+        return Ok((value.metadata_json.clone(), Duration::from_secs_f64(value.fresh_seconds)));
     }
 
     // npm expects scoped package names as one escaped path segment.
@@ -288,7 +442,7 @@ async fn load_metadata(
             tracing::warn!(%error, package, "npm metadata upstream request failed");
             if policy.stale_on_error && let Some(value) = cached {
                 record_cache("npm", "metadata", CacheResult::Stale);
-                return Ok(value.metadata_json);
+                return Ok((value.metadata_json, Duration::ZERO));
             }
             return Err(status);
         }
@@ -298,7 +452,7 @@ async fn load_metadata(
             sqlx::query("UPDATE npm_package_cache SET expires_at = strftime('%Y-%m-%dT%H:%M:%fZ','now', ?), updated_at = strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE repository_id = ? AND package_name = ? AND variant = ?")
                 .bind(&expires).bind(&repo.id).bind(package).bind(&value.variant).execute(&state.db).await.map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
             record_cache("npm", "metadata", CacheResult::Revalidated);
-            return Ok(value.metadata_json);
+            return Ok((value.metadata_json, fresh_for));
         }
         return Err(StatusCode::BAD_GATEWAY);
     }
@@ -308,20 +462,34 @@ async fn load_metadata(
             && let Some(value) = cached
         {
             record_cache("npm", "metadata", CacheResult::Stale);
-            return Ok(value.metadata_json);
+            return Ok((value.metadata_json, Duration::ZERO));
         }
         return Err(StatusCode::BAD_GATEWAY);
     }
     let etag = response.headers().get(header::ETAG).and_then(|v| v.to_str().ok()).map(str::to_owned);
     let last_modified = response.headers().get(header::LAST_MODIFIED).and_then(|v| v.to_str().ok()).map(str::to_owned);
-    let body = response.bytes().await.map_err(|_| StatusCode::BAD_GATEWAY)?;
-    if body.len() > policy.metadata_max_bytes() { return Err(StatusCode::PAYLOAD_TOO_LARGE); }
+    let body = read_capped(response, policy.metadata_max_bytes()).await?;
     let json: Value = serde_json::from_slice(&body).map_err(|_| StatusCode::BAD_GATEWAY)?;
     let raw = serde_json::to_string(&json).map_err(|_| StatusCode::BAD_GATEWAY)?;
     sqlx::query("INSERT INTO npm_package_cache(repository_id, package_name, variant, metadata_json, etag, last_modified, expires_at) VALUES (?, ?, ?, ?, ?, ?, strftime('%Y-%m-%dT%H:%M:%fZ','now', ?)) ON CONFLICT(repository_id, package_name, variant) DO UPDATE SET metadata_json=excluded.metadata_json, etag=excluded.etag, last_modified=excluded.last_modified, expires_at=excluded.expires_at, updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')")
         .bind(&repo.id).bind(package).bind(variant.as_str()).bind(&raw).bind(etag).bind(last_modified).bind(&expires).execute(&state.db).await.map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     record_cache("npm", "metadata", CacheResult::Miss);
-    Ok(raw)
+    Ok((raw, fresh_for))
+}
+
+/// Reads an upstream body, stopping once it exceeds `max` bytes. Bodies arrive
+/// gzip-decoded, so the limit applies to what is held in memory and a small
+/// compressed body cannot expand without bound.
+async fn read_capped(response: reqwest::Response, max: usize) -> Result<Vec<u8>, StatusCode> {
+    let mut stream = response.bytes_stream();
+    let mut body = Vec::new();
+    while let Some(chunk) = stream.try_next().await.map_err(|_| StatusCode::BAD_GATEWAY)? {
+        if body.len() + chunk.len() > max {
+            return Err(StatusCode::PAYLOAD_TOO_LARGE);
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(body)
 }
 
 /// An upstream index document cached in `table`, which has the columns
@@ -427,10 +595,7 @@ pub(crate) async fn load_index(
     let header_value = |name| upstream.headers().get(name).and_then(|v| v.to_str().ok()).map(str::to_owned);
     let etag = header_value(header::ETAG);
     let last_modified = header_value(header::LAST_MODIFIED);
-    let body = upstream.bytes().await.map_err(|_| StatusCode::BAD_GATEWAY)?;
-    if body.len() > policy.metadata_max_bytes() {
-        return Err(StatusCode::PAYLOAD_TOO_LARGE);
-    }
+    let body = read_capped(upstream, policy.metadata_max_bytes()).await?;
     let document = accept_body(&body).ok_or_else(|| {
         tracing::warn!(format, key, "upstream index document has an unexpected format");
         StatusCode::BAD_GATEWAY
@@ -544,7 +709,7 @@ async fn serve_tarball(
     }
 
     let raw = match load_metadata(state, repo, settings, package, variant, true).await {
-        Ok(value) => value,
+        Ok((value, _)) => value,
         Err(status) => return response(status, "unable to load package metadata"),
     };
     let json: Value = match serde_json::from_str(&raw) { Ok(v) => v, Err(_) => return response(StatusCode::BAD_GATEWAY, "invalid package metadata") };
@@ -635,6 +800,89 @@ fn encode_package_name(package: &str) -> String { package.replace('/', "%2F") }
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn prepared_documents_are_sent_gzipped_and_kept_while_fresh() {
+        use http_body_util::BodyExt;
+        use std::io::Read;
+        let with = |name: header::HeaderName, value: &str| {
+            let mut headers = HeaderMap::new();
+            headers.insert(name, value.parse().unwrap());
+            headers
+        };
+        assert!(accepts_gzip(&with(header::ACCEPT_ENCODING, "gzip, deflate, br")));
+        assert!(accepts_gzip(&with(header::ACCEPT_ENCODING, "br;q=1.0, GZIP;q=0.5")));
+        assert!(!accepts_gzip(&with(header::ACCEPT_ENCODING, "gzip;q=0, br")));
+        assert!(!accepts_gzip(&with(header::ACCEPT_ENCODING, "identity")));
+
+        let raw = r#"{"name":"demo","versions":{"1.0.0":{"dist":{"tarball":"https://registry.npmjs.org/demo/-/demo-1.0.0.tgz"}}}}"#;
+        let document = prepare_document(raw, "demo", "http://vectra:8080", Duration::from_secs(60)).unwrap();
+        let identity = String::from_utf8(document.body.to_vec()).unwrap();
+        assert!(identity.contains("http://vectra:8080/npm/demo/-/demo-1.0.0.tgz"), "{identity}");
+
+        let response = prepared_response(&with(header::ACCEPT_ENCODING, "gzip"), &Method::GET, "application/json", &document, 60);
+        assert_eq!(response.headers()[header::CONTENT_ENCODING], "gzip");
+        assert_eq!(response.headers()[header::VARY], "Accept, Accept-Encoding");
+        let gzip_tag = response.headers()[header::ETAG].to_str().unwrap().to_owned();
+        let compressed = response.into_body().collect().await.unwrap().to_bytes();
+        let mut decoded = String::new();
+        flate2::read::GzDecoder::new(&compressed[..]).read_to_string(&mut decoded).unwrap();
+        assert_eq!(decoded, identity);
+
+        let plain = prepared_response(&HeaderMap::new(), &Method::GET, "application/json", &document, 60);
+        assert!(plain.headers().get(header::CONTENT_ENCODING).is_none());
+        let identity_tag = plain.headers()[header::ETAG].to_str().unwrap().to_owned();
+        assert_ne!(identity_tag, gzip_tag, "each encoding has its own strong ETag");
+        for tag in [&identity_tag, &gzip_tag] {
+            let revalidate = prepared_response(&with(header::IF_NONE_MATCH, tag), &Method::GET, "application/json", &document, 60);
+            assert_eq!(revalidate.status(), StatusCode::NOT_MODIFIED);
+        }
+
+        let cache = PreparedCache { budget: 300, inner: StdMutex::default() };
+        let sized = |bytes: usize, fresh_for: Duration| Arc::new(PreparedDocument {
+            body: vec![0; bytes].into(), gzip: Bytes::new(), digest: String::new(), fresh_until: Instant::now() + fresh_for,
+        });
+        let third = 100;
+        for key in ["a", "b", "c"] {
+            cache.insert(key.to_owned(), sized(third, Duration::from_secs(60)));
+        }
+        cache.insert("d".to_owned(), sized(third, Duration::from_secs(60)));
+        assert!(cache.get("a").is_none(), "the oldest document makes room");
+        assert!(cache.get("b").is_some() && cache.get("d").is_some());
+        cache.insert("expired".to_owned(), sized(1, Duration::ZERO));
+        assert!(cache.get("expired").is_none(), "documents are only served while fresh");
+        cache.insert("huge".to_owned(), sized(301, Duration::from_secs(60)));
+        assert!(cache.get("huge").is_none() && cache.get("d").is_some(), "an oversized document is not kept");
+    }
+
+    #[tokio::test]
+    async fn upstream_bodies_are_gzip_decoded_and_capped_after_decoding() {
+        use std::io::Write;
+        let document = format!("{{\"padding\":\"{}\"}}", "0".repeat(100_000));
+        let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        encoder.write_all(document.as_bytes()).unwrap();
+        let compressed = encoder.finish().unwrap();
+        assert!(compressed.len() < 1_000, "the fixture compresses well");
+
+        let served = compressed.clone();
+        let app = axum::Router::new().route("/doc", axum::routing::get(move |headers: HeaderMap| {
+            let served = served.clone();
+            async move {
+                let asked = headers.get(header::ACCEPT_ENCODING).and_then(|v| v.to_str().ok()).unwrap_or_default().to_owned();
+                assert!(asked.contains("gzip"), "metadata is requested compressed");
+                ([(header::CONTENT_ENCODING, "gzip")], served)
+            }
+        }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/doc", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+
+        let body = read_capped(client.get(&url).send().await.unwrap(), 200_000).await.unwrap();
+        assert_eq!(body, document.as_bytes());
+        let capped = read_capped(client.get(&url).send().await.unwrap(), 50_000).await;
+        assert_eq!(capped, Err(StatusCode::PAYLOAD_TOO_LARGE), "the limit counts decoded bytes");
+    }
 
     #[test]
     fn decodes_scoped_package_name() {

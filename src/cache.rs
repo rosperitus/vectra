@@ -4,7 +4,8 @@ use serde_json::Value;
 pub const DEFAULT_METADATA_TTL_SECONDS: u64 = 300;
 pub const MAX_METADATA_TTL_SECONDS: u64 = 86_400;
 
-pub const DEFAULT_METADATA_MAX_BYTES: u64 = 16 * 1024 * 1024;
+/// `next` alone publishes a 26 MB abbreviated packument (thousands of canaries).
+pub const DEFAULT_METADATA_MAX_BYTES: u64 = 64 * 1024 * 1024;
 pub const MIN_METADATA_MAX_BYTES: u64 = 1024;
 pub const MAX_METADATA_MAX_BYTES: u64 = 256 * 1024 * 1024;
 
@@ -127,7 +128,7 @@ mod tests {
         let policy = CachePolicy::from_config(&CacheConfig::default());
         assert_eq!(policy, CachePolicy::default());
         assert_eq!(policy.metadata_ttl_seconds, 300);
-        assert_eq!(policy.metadata_max_bytes, 16 * 1024 * 1024);
+        assert_eq!(policy.metadata_max_bytes, 64 * 1024 * 1024);
         assert_eq!(policy.client_max_age_seconds, 60);
         assert!(policy.stale_on_error);
         assert_eq!(policy.expires_modifier(), "+300 seconds");

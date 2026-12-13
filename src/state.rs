@@ -12,6 +12,8 @@ pub struct AppState {
     pub auth_enabled: Arc<AtomicBool>,
     pub upstream: Arc<UpstreamResilience>,
     pub auth_limiter: Arc<FailureLimiter>,
+    /// npm metadata documents ready to send; see [`crate::data_plane::PreparedCache`].
+    pub prepared: Arc<crate::data_plane::PreparedCache>,
     cache_locks: Arc<StdMutex<HashMap<String, Weak<AsyncMutex<()>>>>>,
 }
 
@@ -84,6 +86,7 @@ impl AppState {
             auth_enabled: Arc::new(AtomicBool::new(auth_enabled)),
             upstream: Arc::new(upstream),
             auth_limiter: Arc::new(auth_limiter),
+            prepared: Arc::default(),
             cache_locks: Arc::new(StdMutex::new(HashMap::new())),
         })
     }

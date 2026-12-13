@@ -234,7 +234,7 @@ packages through the proxy and verifies the blob cache. CI runs it on Node 22.
 
 The npm endpoint supports package metadata reads and tarball downloads for exactly one configured npm proxy repository. Repository `config` may contain `{"upstream":{"url":"https://registry.npmjs.org"}}` (or `{"upstream_url":"https://registry.npmjs.org"}`). If no upstream is configured, the public npm registry is used. Non-HTTPS upstreams and upstreams on private or loopback addresses are rejected, redirects are disabled, and tarball URLs must use the configured upstream host and port.
 
-Metadata is cached per `Accept` representation (default, full, abbreviated) with upstream `ETag` / `Last-Modified` revalidation. Each response carries `Vary: Accept` and a variant-specific `ETag`. Stale metadata is served when the upstream is unavailable or returns a server error. Concurrent misses for the same metadata or tarball key are coalesced with per-key locks. Client metadata responses include a Vectra-generated `ETag` and support `If-None-Match`. Tarballs are streamed into the content-addressed Storage Engine and reused on subsequent requests. Scoped package names are supported. Only `GET` and `HEAD` are accepted.
+Metadata is cached per `Accept` representation (default, full, abbreviated) with upstream `ETag` / `Last-Modified` revalidation. Each response carries `Vary: Accept` and a variant-specific `ETag`. Stale metadata is served when the upstream is unavailable or returns a server error. Concurrent misses for the same metadata or tarball key are coalesced with per-key locks. Client metadata responses include a Vectra-generated `ETag` and support `If-None-Match`. Upstream metadata is requested gzip-compressed (the size cap applies to the decoded document), and clients that send `Accept-Encoding: gzip` get it compressed with `Vary: Accept, Accept-Encoding` and a per-encoding `ETag`: `next`'s abbreviated document is 2 MB instead of 26 MB. Documents ready to send (tarball URLs rewritten, `ETag`, gzip copy) are kept in memory, up to 256 MiB oldest-first, while their cache row is fresh, so a hit does not re-parse or re-compress the document. Tarballs are streamed into the content-addressed Storage Engine and reused on subsequent requests. Scoped package names are supported. Only `GET` and `HEAD` are accepted.
 
 Upstream requests go through a dedicated DNS resolver that drops private, loopback, link-local, multicast and documentation addresses, and validates the addresses returned to the connector, which blocks DNS rebinding. Tarball URLs from metadata are accepted only when they use HTTPS, the configured upstream host and port, and no embedded credentials. Set `VECTRA_ALLOW_PRIVATE_UPSTREAMS=1` to relax the address policy when proxying an internal registry.
 
@@ -249,7 +249,7 @@ The repository `config.cache` object tunes the metadata cache:
 | Field | Default | Bounds |
 |---|---|---|
 | `metadata_ttl_seconds` | `300` | 0–86400 |
-| `metadata_max_bytes` | `16777216` (16 MiB) | 1024–268435456 (256 MiB) |
+| `metadata_max_bytes` | `67108864` (64 MiB) | 1024–268435456 (256 MiB) |
 | `client_max_age_seconds` | `60` | 0–31536000 |
 | `stale_on_error` | `true` | boolean |
 
