@@ -23,7 +23,7 @@ use tracing::info;
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    let config = config::Config::from_env();
+    let config = config::Config::from_env().map_err(|error| format!("invalid configuration: {error}"))?;
     observability::init(&config.log_level);
     cache::CachePolicy::set_defaults(config.cache_defaults);
 

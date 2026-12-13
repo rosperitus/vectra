@@ -124,7 +124,7 @@ When authentication is enabled, `/admin/login` exchanges an admin token for an
 HttpOnly, `SameSite=Strict` cookie scoped to `/admin` and valid for 12 hours.
 `Authorization: Bearer` still works for scripts. Creating an admin token from
 the UI signs the browser in automatically; repository-scoped tokens get `403`.
-The cookie is marked `Secure` when `X-Forwarded-Proto: https` is present.
+The cookie is marked `Secure` when Vectra is reached over HTTPS: `VECTRA_PUBLIC_URL` starts with `https://`, or `X-Forwarded-Proto: https` is present.
 
 CSRF protection comes from the SameSite cookie and, also in open mode, from
 rejecting browser `POST`s whose `Sec-Fetch-Site` is not `same-origin`. There
@@ -140,8 +140,41 @@ address. After `VECTRA_AUTH_FAILURE_LIMIT` failures (default `10`, `0`
 disables) within a minute, that client's credentialed requests get `429` with
 `Retry-After` until the minute ends, even with a valid token. Requests without
 a credential, such as `/health` and `/metrics`, are never refused. IPv6 clients
-are counted per /64. The address is the TCP peer, so behind a reverse proxy all
-clients share one budget; `X-Forwarded-For` is not trusted.
+are counted per /64. The address is the TCP peer, or, behind a proxy listed
+in `VECTRA_TRUSTED_PROXIES`, the client named by `X-Forwarded-For` (see
+[Behind a reverse proxy](#behind-a-reverse-proxy)).
+
+### Behind a reverse proxy
+
+CI runners usually reach Vectra through nginx, a load balancer or an ingress
+that terminates TLS. Two settings make that work:
+
+- `VECTRA_PUBLIC_URL=https://vectra.example.com` fixes the origin of every link
+  Vectra hands out (npm tarballs, PyPI files, Cargo `dl` and `api`), whatever
+  `Host` the proxy forwards. Vectra must be served from the root of that host;
+  a path prefix is rejected at startup. Without it the origin comes from
+  `X-Forwarded-Proto`, `X-Forwarded-Host` and `Host`, which any client may set,
+  but they only shape that client's own links.
+- `VECTRA_TRUSTED_PROXIES=10.0.0.0/8,fd00::/8` lists the proxies (addresses or
+  CIDR ranges). For a request from one of them the client is the nearest
+  `X-Forwarded-For` hop that is not a trusted proxy, so each runner gets its own
+  failed-credential budget. Entries to the left of that hop are ignored because
+  a client could forge them, and requests from other peers never use the header.
+  Without the setting all clients behind a proxy share one budget, and one
+  runner with a wrong token can lock out the rest for a minute.
+
+An invalid value in either variable stops the server at startup.
+
+```nginx
+location / {
+    proxy_pass http://vectra:8080;
+    proxy_set_header Host $host;
+    proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+    proxy_set_header X-Forwarded-Proto $scheme;
+    client_max_body_size 128m;   # PyPI uploads up to 100 MiB, crates up to 32 MiB
+    proxy_buffering off;         # stream large tarballs
+}
+```
 
 ## Storage Engine
 
@@ -233,6 +266,8 @@ The named `vectra_data` volume persists both the SQLite database and artifact st
 | `VECTRA_UPSTREAM_CIRCUIT_THRESHOLD` | `5` | Consecutive failed requests before the circuit opens |
 | `VECTRA_UPSTREAM_CIRCUIT_COOLDOWN_SECONDS` | `30` | Open period before one half-open probe is allowed |
 | `VECTRA_AUTH_FAILURE_LIMIT` | `10` | Failed credentials per client per minute before `429`; `0` disables |
+| `VECTRA_PUBLIC_URL` | unset | Origin for every link Vectra hands out, e.g. `https://vectra.example.com` |
+| `VECTRA_TRUSTED_PROXIES` | unset | Comma-separated proxy addresses or CIDR ranges whose `X-Forwarded-For` is read |
 | `RUST_LOG` | `info` | Logging filter |
 
 ## Layout
@@ -272,7 +307,7 @@ Upstream requests go through a dedicated DNS resolver that drops private, loopba
 
 Every outbound request (metadata and tarball) is wrapped by the resilience layer. Transient transport errors and `408`, `429`, `500`, `502`, `503` and `504` responses are retried with exponential backoff and jitter; `Retry-After` is honoured up to 10 seconds. A `host:port` gets one circuit breaker: after `VECTRA_UPSTREAM_CIRCUIT_THRESHOLD` consecutive failed requests the circuit opens for the cooldown, requests fail fast, and a single half-open probe decides whether to close it again. Concurrency is bounded per `host:port` with `VECTRA_UPSTREAM_CONCURRENCY` permits. While a circuit is open, metadata and tarball requests return `503` (or stale cached metadata when enabled) instead of hammering the upstream.
 
-Tarball URLs in metadata are rewritten to absolute URLs pointing at Vectra. The origin is taken from the request `Host` header and `X-Forwarded-Proto` (default `http`), so a reverse proxy that terminates TLS must forward both headers.
+Tarball URLs in metadata are rewritten to absolute URLs pointing at Vectra. The origin is `VECTRA_PUBLIC_URL` when set, otherwise taken from `X-Forwarded-Proto` (default `http`) and `X-Forwarded-Host` or `Host`; see [Behind a reverse proxy](#behind-a-reverse-proxy).
 
 ### Cache policy
 

@@ -242,6 +242,8 @@ mod tests {
             cache_max_idle_days: 0,
             cache_defaults: crate::cache::CachePolicy::default(),
             prepared_cache_bytes: 256 * 1024 * 1024,
+            trusted_proxies: Vec::new(),
+            public_url: None,
         };
         let state = AppState::new(config).await.expect("state");
         sqlx::query("INSERT INTO repositories (id, name, format, kind) VALUES ('r1', 'internal', 'pypi', 'hosted')")

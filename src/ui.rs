@@ -140,7 +140,7 @@ async fn login(
         Ok(auth::Principal::Admin) => {
             return redirect(
                 "/admin",
-                &[session_cookie(token, request_is_secure(&headers))],
+                &[session_cookie(token, request_is_secure(&state, &headers))],
             );
         }
         // A repository token is rejected as Forbidden when no repository is named.
@@ -326,7 +326,7 @@ async fn create_token_form(
             if created.details.scope == "admin" {
                 cookies.push(session_cookie(
                     &created.token,
-                    request_is_secure(&headers),
+                    request_is_secure(&state, &headers),
                 ));
             }
             let notice = if was_open && created.details.scope != "admin" {
@@ -698,12 +698,10 @@ fn session_cookie(token: &str, secure: bool) -> String {
     )
 }
 
-fn request_is_secure(headers: &HeaderMap) -> bool {
-    headers
-        .get("x-forwarded-proto")
-        .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.split(',').next())
-        .is_some_and(|value| value.trim() == "https")
+/// Whether the browser reached Vectra over HTTPS, so the session cookie can be
+/// marked `Secure`.
+fn request_is_secure(state: &AppState, headers: &HeaderMap) -> bool {
+    crate::data_plane::request_base(state, headers).starts_with("https://")
 }
 
 fn encode_uri_component(value: &str) -> String {
@@ -787,6 +785,8 @@ mod tests {
             cache_max_idle_days: 0,
             cache_defaults: crate::cache::CachePolicy::default(),
             prepared_cache_bytes: 256 * 1024 * 1024,
+            trusted_proxies: Vec::new(),
+            public_url: None,
         };
         let state = AppState::new(config).await.expect("state");
         let app = crate::api::router(&state)

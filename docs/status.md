@@ -68,7 +68,8 @@ clients.
 - [x] Per-key request coalescing for concurrent metadata and tarball misses
 - [x] Scoped package names (`@scope%2Fname`)
 - [x] Tarball streaming into the blob store, cached and reused afterwards
-- [x] Absolute tarball URLs built from `Host` and `X-Forwarded-Proto`
+- [x] Absolute tarball URLs from `VECTRA_PUBLIC_URL`, or `X-Forwarded-Proto`,
+  `X-Forwarded-Host` and `Host`
 - [x] Path traversal rejection, configurable metadata byte cap, redirects disabled
 - [x] HTTPS-only upstream with no embedded credentials
 - [x] Metadata cached per `Accept` variant (default, full, abbreviated) with `Vary: Accept`
@@ -138,6 +139,15 @@ clients.
 - [x] One index cache (`load_index`) and one upstream-to-blob download with
   optional SHA-256 check (`fetch_to_blob`) shared by PyPI, Cargo and Go
 
+### Reverse proxy deployment
+- [x] `VECTRA_PUBLIC_URL`: one origin for every link (npm, PyPI, Cargo), path
+  prefixes rejected at startup; the admin cookie is `Secure` behind HTTPS
+- [x] `VECTRA_TRUSTED_PROXIES` (addresses or CIDR ranges): the failed-credential
+  limit keys on the nearest untrusted `X-Forwarded-For` hop; other peers'
+  headers are ignored
+- [x] `X-Forwarded-Host` honoured for links when no public URL is set
+- [x] Invalid proxy or URL settings stop the server at startup
+
 ### Proxy cache eviction
 - [x] `VECTRA_CACHE_MAX_BYTES`: least recently served proxy files dropped until
   the cache fits; `VECTRA_CACHE_MAX_IDLE_DAYS`: files and index documents
@@ -153,9 +163,9 @@ clients.
   `VECTRA_STALE_ON_ERROR`; `VECTRA_PREPARED_CACHE_BYTES` for prepared npm metadata
 
 ### Verification performed
-- `cargo build`, `cargo check`, `cargo test` pass; 78 unit tests green
-  (12 storage, GC, eviction and repair, 1 configuration, 7 upstream resilience, 9 npm adapter, 5 PyPI adapter, 2 hosted PyPI, 4 Cargo adapter, 3 hosted Cargo, 3 Go adapter,
-  3 cache policy, 3 upstream network policy, 8 authentication, 10 repository,
+- `cargo build`, `cargo check`, `cargo test` pass; 82 unit tests green
+  (12 storage, GC, eviction and repair, 2 configuration, 7 upstream resilience, 10 npm adapter, 5 PyPI adapter, 2 hosted PyPI, 4 Cargo adapter, 3 hosted Cargo, 3 Go adapter,
+  3 cache policy, 4 upstream network policy, 9 authentication, 10 repository,
   token and maintenance API, 1 observability, 7 admin UI) plus one gated npm
   CLI end-to-end test
 - Real upstream `registry.npmjs.org`: metadata 200, `If-None-Match` 304,
@@ -190,6 +200,13 @@ clients.
   depending on it from the hosted registry, with crates.io replaced by the
   Vectra proxy, built and ran. `cargo yank` and `cargo yank --undo` updated the
   index; GC then deleted nothing and audit verified every object
+- Behind a simulated proxy (`VECTRA_TRUSTED_PROXIES=127.0.0.1`, limit 3):
+  runner A got 401 three times and then 429, also with the right token and
+  with a forged leftmost `X-Forwarded-For`, while runner B through the same
+  proxy got 200. With `VECTRA_PUBLIC_URL=https://vectra.example.com` npm
+  tarball URLs and the Cargo `config.json` used that origin despite a forged
+  `Host`, and the admin login cookie was `Secure`. Invalid settings stopped
+  startup with a message
 - Eviction on a live server with the demo data: with a 100 MiB cap the
   148 MB npm cache of the `next` install shrank to 62 MiB (two least recently
   used files dropped and collected); a hosted PyPI file was kept; `npm ci`
@@ -212,7 +229,7 @@ clients.
 - Repository API: create 201, list/get 200, patch 200, delete 204, duplicate 409,
   invalid format 422; the npm proxy picks up a repository created through the API
   and returns 503 after it is deleted
-- Tarball absolute URL honors `Host` and `X-Forwarded-Proto`
+- Tarball absolute URL honors `VECTRA_PUBLIC_URL`, `X-Forwarded-Proto`, `X-Forwarded-Host` and `Host`
 - Cache policy from repository config: metadata `Cache-Control` honors
   `client_max_age_seconds`, a 4 KiB cap returns 413, TTL expiry triggers
   revalidation, and an out-of-range TTL is rejected with 422
@@ -285,7 +302,7 @@ clients.
 | Integrity | Audit/repair cannot restore missing or corrupt bytes: referenced breakage is reported as unrepaired and left in place, and repair has to re-hash every catalogued object |
 | Protocols | Go is proxy-only, does not proxy the checksum database and needs HTTPS for authenticated clients; Cargo hosted has publish and yank but no owners or search API and does not inspect `.crate` contents; the Cargo proxy does not read the upstream `config.json`; groups are not supported for any format; PyPI hosted has upload but no yank or delete and does not inspect uploaded metadata, and uv cannot use two same-host indexes with different repository tokens; the PyPI proxy has no PEP 658 metadata files or root project list, and the upstream must support PEP 691 JSON |
 | UI | No user accounts or CSRF tokens; the session cookie carries the admin token and HTMX is not used yet |
-| Auth limit | Keyed by the TCP peer and kept per process: behind a reverse proxy all clients share one budget, and a restart resets the counters |
+| Auth limit | Keyed by the TCP peer or, behind `VECTRA_TRUSTED_PROXIES`, the `X-Forwarded-For` client (RFC 7239 `Forwarded` is not read); kept per process, so a restart resets the counters |
 | Tests | npm CLI e2e requires network and runs in CI; no load or crash-recovery suite |
 | Ops | No backup/restore, retention policy or OpenTelemetry |
 

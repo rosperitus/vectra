@@ -25,11 +25,29 @@ pub struct Config {
     pub cache_defaults: crate::cache::CachePolicy,
     /// Memory for npm metadata documents kept ready to send.
     pub prepared_cache_bytes: u64,
+    /// Peers whose `X-Forwarded-For` names the client.
+    pub trusted_proxies: Vec<crate::net::IpRange>,
+    /// Origin used in every link Vectra hands out, e.g. `https://vectra.example.com`.
+    pub public_url: Option<String>,
 }
 
 impl Config {
-    pub fn from_env() -> Self {
-        Self {
+    pub fn from_env() -> Result<Self, String> {
+        let trusted_proxies = env_optional("VECTRA_TRUSTED_PROXIES")
+            .map(|value| {
+                value
+                    .split(',')
+                    .map(str::trim)
+                    .filter(|entry| !entry.is_empty())
+                    .map(|entry| entry.parse().map_err(|error| format!("VECTRA_TRUSTED_PROXIES: {error}")))
+                    .collect::<Result<Vec<_>, _>>()
+            })
+            .transpose()?
+            .unwrap_or_default();
+        let public_url = env_optional("VECTRA_PUBLIC_URL")
+            .map(|value| public_origin(&value).map_err(|error| format!("VECTRA_PUBLIC_URL: {error}")))
+            .transpose()?;
+        Ok(Self {
             host: env_or("VECTRA_HOST", "0.0.0.0"),
             port: std::env::var("VECTRA_PORT")
                 .ok()
@@ -53,7 +71,9 @@ impl Config {
             cache_max_idle_days: env_u64("VECTRA_CACHE_MAX_IDLE_DAYS", 0),
             cache_defaults: cache_defaults(),
             prepared_cache_bytes: env_bytes("VECTRA_PREPARED_CACHE_BYTES", 256 * 1024 * 1024),
-        }
+            trusted_proxies,
+            public_url,
+        })
     }
 
     pub fn eviction_policy(&self) -> crate::storage::EvictionPolicy {
@@ -74,6 +94,22 @@ fn cache_defaults() -> crate::cache::CachePolicy {
         stale_on_error: env_optional("VECTRA_STALE_ON_ERROR").map(|_| env_flag("VECTRA_STALE_ON_ERROR")),
     };
     crate::cache::CachePolicy::with_defaults(&config, crate::cache::CachePolicy::default())
+}
+
+/// `https://host[:port]` with nothing after it: Vectra serves from the root, so
+/// a path prefix would produce links it cannot answer.
+fn public_origin(value: &str) -> Result<String, String> {
+    let url = reqwest::Url::parse(value).map_err(|error| format!("`{value}` is not a URL: {error}"))?;
+    if !matches!(url.scheme(), "http" | "https") || url.host_str().is_none() {
+        return Err(format!("`{value}` must be an http or https URL with a host"));
+    }
+    if !url.username().is_empty() || url.password().is_some() || url.query().is_some() || url.fragment().is_some() {
+        return Err(format!("`{value}` must not carry credentials, a query or a fragment"));
+    }
+    if url.path() != "/" {
+        return Err(format!("`{value}` has a path; Vectra must be served from the root of its host"));
+    }
+    Ok(url.origin().ascii_serialization())
 }
 
 fn env_bytes(key: &str, default: u64) -> u64 {
@@ -99,7 +135,18 @@ fn parse_bytes(value: &str) -> Option<u64> {
 
 #[cfg(test)]
 mod tests {
-    use super::parse_bytes;
+    use super::{parse_bytes, public_origin};
+
+    #[test]
+    fn public_url_is_an_origin() {
+        assert_eq!(public_origin("https://vectra.example.com").unwrap(), "https://vectra.example.com");
+        assert_eq!(public_origin("https://Vectra.Example.com:443/").unwrap(), "https://vectra.example.com");
+        assert_eq!(public_origin("http://10.0.0.5:8080/").unwrap(), "http://10.0.0.5:8080");
+        for bad in ["vectra.example.com", "ftp://vectra.example.com", "https://vectra.example.com/registry",
+                    "https://user:pw@vectra.example.com", "https://vectra.example.com/?a=1"] {
+            assert!(public_origin(bad).is_err(), "{bad}");
+        }
+    }
 
     #[test]
     fn parses_byte_sizes() {

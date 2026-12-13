@@ -11,6 +11,9 @@ services:
       VECTRA_STORAGE_PATH: /data/blobs
       VECTRA_DATABASE_PATH: /data/vectra.db
       VECTRA_ADMIN_TOKEN: ${VECTRA_ADMIN_TOKEN:-}
+      # Behind a reverse proxy: the public origin and the proxy addresses.
+      VECTRA_PUBLIC_URL: ${VECTRA_PUBLIC_URL:-}
+      VECTRA_TRUSTED_PROXIES: ${VECTRA_TRUSTED_PROXIES:-}
       # Proxy cache limits, e.g. VECTRA_CACHE_MAX_BYTES=50GiB; 0 disables.
       VECTRA_CACHE_MAX_BYTES: ${VECTRA_CACHE_MAX_BYTES:-0}
       VECTRA_CACHE_MAX_IDLE_DAYS: ${VECTRA_CACHE_MAX_IDLE_DAYS:-0}

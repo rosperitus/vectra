@@ -656,17 +656,29 @@ pub(crate) async fn fetch_to_blob(
     Ok((blob, content_type))
 }
 
-/// Builds the absolute origin npm clients should use for rewritten tarball URLs.
-/// Reverse proxies terminate TLS, so honor X-Forwarded-Proto when present.
+/// The origin clients should use in the links Vectra hands out (tarballs,
+/// files, the Cargo `dl` and `api` URLs): `VECTRA_PUBLIC_URL` when set,
+/// otherwise built from the request. Reverse proxies terminate TLS and may
+/// rewrite the host, so `X-Forwarded-Proto` and `X-Forwarded-Host` are honoured.
+/// They are taken from any client: they only shape the links in that client's
+/// own response.
 pub(crate) fn request_base(state: &AppState, headers: &HeaderMap) -> String {
-    let scheme = headers.get("x-forwarded-proto").and_then(|v| v.to_str().ok())
-        .map(|v| v.split(',').next().unwrap_or(v).trim())
-        .filter(|v| *v == "http" || *v == "https")
-        .unwrap_or("http");
-    let host = headers.get(header::HOST).and_then(|v| v.to_str().ok()).filter(|v| !v.is_empty());
-    match host {
+    base_url(state.config.public_url.as_deref(), state.config.port, headers)
+}
+
+fn base_url(public_url: Option<&str>, port: u16, headers: &HeaderMap) -> String {
+    if let Some(public_url) = public_url {
+        return public_url.to_owned();
+    }
+    let first = |name: &str| {
+        headers.get(name).and_then(|v| v.to_str().ok())
+            .map(|v| v.split(',').next().unwrap_or(v).trim().to_owned())
+            .filter(|v| !v.is_empty())
+    };
+    let scheme = first("x-forwarded-proto").filter(|v| v == "http" || v == "https").unwrap_or_else(|| "http".to_owned());
+    match first("x-forwarded-host").or_else(|| first(header::HOST.as_str())) {
         Some(host) => format!("{scheme}://{host}"),
-        None => format!("{scheme}://localhost:{}", state.config.port),
+        None => format!("{scheme}://localhost:{port}"),
     }
 }
 
@@ -798,6 +810,18 @@ fn encode_package_name(package: &str) -> String { package.replace('/', "%2F") }
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn link_base_prefers_the_public_url_then_forwarded_headers() {
+        let mut headers = HeaderMap::new();
+        headers.insert(header::HOST, "10.0.0.5:8080".parse().unwrap());
+        assert_eq!(base_url(None, 8080, &headers), "http://10.0.0.5:8080");
+        headers.insert("x-forwarded-proto", "https, http".parse().unwrap());
+        headers.insert("x-forwarded-host", "vectra.example.com".parse().unwrap());
+        assert_eq!(base_url(None, 8080, &headers), "https://vectra.example.com");
+        assert_eq!(base_url(Some("https://registry.example.com"), 8080, &headers), "https://registry.example.com");
+        assert_eq!(base_url(None, 9000, &HeaderMap::new()), "http://localhost:9000");
+    }
 
     #[tokio::test]
     async fn prepared_documents_are_sent_gzipped_and_kept_while_fresh() {

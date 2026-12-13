@@ -274,16 +274,11 @@ fn presents_credential(request: &Request) -> bool {
 }
 
 /// Outer layer for the whole application: every `401` given to a request that
-/// presented a credential counts as a failure of the peer address. Requests
-/// without a credential (health checks, metrics scrapes) are never refused.
-/// The peer comes from the socket, so behind a reverse proxy all clients share
-/// one budget.
-// ponytail: socket peer only; add a trusted-proxy setting for X-Forwarded-For when deployed behind one.
+/// presented a credential counts as a failure of the client address (see
+/// [`client_address`]). Requests without a credential (health checks, metrics
+/// scrapes) are never refused.
 pub async fn limit_failed_auth(State(state): State<AppState>, request: Request, next: Next) -> Response<Body> {
-    let client = request
-        .extensions()
-        .get::<ConnectInfo<SocketAddr>>()
-        .map(|ConnectInfo(address)| address.ip());
+    let client = client_address(&request, &state.config.trusted_proxies);
     let Some(client) = client.filter(|_| presents_credential(&request)) else {
         return next.run(request).await;
     };
@@ -295,6 +290,39 @@ pub async fn limit_failed_auth(State(state): State<AppState>, request: Request, 
         state.auth_limiter.record_failure(client);
     }
     response
+}
+
+/// The address a request comes from: the socket peer, unless the peer is one
+/// of `VECTRA_TRUSTED_PROXIES`. Then `X-Forwarded-For` is read from the right,
+/// skipping trusted hops, and the first other address is the client; hops to
+/// its left could be forged by the client, so they are never used. An
+/// unreadable hop ends the walk at the last trusted one.
+// ponytail: X-Forwarded-For only; read RFC 7239 `Forwarded` if a proxy sends only that.
+fn client_address(request: &Request, trusted: &[crate::net::IpRange]) -> Option<IpAddr> {
+    let peer = request.extensions().get::<ConnectInfo<SocketAddr>>()?.0.ip();
+    let is_trusted = |ip: IpAddr| trusted.iter().any(|range| range.contains(ip));
+    if !is_trusted(peer) {
+        return Some(peer);
+    }
+    let hops: Vec<&str> = request
+        .headers()
+        .get_all("x-forwarded-for")
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .flat_map(|value| value.split(','))
+        .map(str::trim)
+        .collect();
+    let mut client = peer;
+    for hop in hops.iter().rev() {
+        let Some(ip) = hop.parse::<IpAddr>().ok().or_else(|| hop.parse::<SocketAddr>().ok().map(|a| a.ip())) else {
+            break;
+        };
+        client = ip;
+        if !is_trusted(ip) {
+            break;
+        }
+    }
+    Some(client)
 }
 
 fn too_many_failures(wait: Duration) -> Response<Body> {
@@ -357,9 +385,39 @@ mod tests {
             cache_max_idle_days: 0,
             cache_defaults: crate::cache::CachePolicy::default(),
             prepared_cache_bytes: 256 * 1024 * 1024,
+            trusted_proxies: Vec::new(),
+            public_url: None,
         };
         let state = AppState::new(config).await.expect("state");
         (dir, state)
+    }
+
+    #[test]
+    fn forwarded_for_names_the_client_only_behind_a_trusted_proxy() {
+        let trusted: Vec<crate::net::IpRange> = vec!["10.0.0.0/8".parse().unwrap()];
+        let request = |peer: &str, forwarded: &[&str]| {
+            let mut request = Request::builder().uri("/");
+            for value in forwarded {
+                request = request.header("x-forwarded-for", *value);
+            }
+            let mut request = request.body(Body::empty()).unwrap();
+            request.extensions_mut().insert(ConnectInfo(peer.parse::<SocketAddr>().unwrap()));
+            request
+        };
+        let client = |peer: &str, forwarded: &[&str]| {
+            client_address(&request(peer, forwarded), &trusted).map(|ip| ip.to_string())
+        };
+        let ip = |value: &str| Some(value.to_owned());
+
+        // The leftmost entry was sent by the client and is ignored; the nearest
+        // untrusted hop is the client.
+        assert_eq!(client("10.0.0.5:4000", &["198.51.100.9, 203.0.113.7, 10.0.0.9"]), ip("203.0.113.7"));
+        assert_eq!(client("10.0.0.5:4000", &["198.51.100.9", "203.0.113.7:5555"]), ip("203.0.113.7"), "headers are joined in order");
+        assert_eq!(client("192.0.2.1:4000", &["203.0.113.7"]), ip("192.0.2.1"), "untrusted peers cannot pick an address");
+        assert_eq!(client("10.0.0.5:4000", &[]), ip("10.0.0.5"));
+        assert_eq!(client("10.0.0.5:4000", &["garbage, 10.0.0.9"]), ip("10.0.0.9"), "an unreadable hop stops at the last proxy");
+        assert_eq!(client_address(&Request::new(Body::empty()), &trusted), None, "no socket, no limit");
+        assert_eq!(client_address(&request("10.0.0.5:4000", &["203.0.113.7"]), &[]), Some("10.0.0.5".parse().unwrap()));
     }
 
     #[test]

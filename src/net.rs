@@ -2,6 +2,48 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 
 use reqwest::dns::{Addrs, Name, Resolve, Resolving};
 
+/// An address range: `10.0.0.0/8`, `2001:db8::/32` or a single address.
+/// IPv4-mapped IPv6 addresses match the IPv4 ranges.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct IpRange {
+    network: IpAddr,
+    prefix: u32,
+}
+
+impl std::str::FromStr for IpRange {
+    type Err = String;
+
+    fn from_str(value: &str) -> Result<Self, String> {
+        let invalid = || format!("`{value}` is not an IP address or CIDR range");
+        let (address, prefix) = match value.trim().split_once('/') {
+            Some((address, prefix)) => (address, Some(prefix)),
+            None => (value.trim(), None),
+        };
+        let network = address.parse::<IpAddr>().map_err(|_| invalid())?.to_canonical();
+        let bits = if network.is_ipv4() { 32 } else { 128 };
+        let prefix = match prefix {
+            Some(prefix) => prefix.parse::<u32>().ok().filter(|prefix| *prefix <= bits).ok_or_else(invalid)?,
+            None => bits,
+        };
+        Ok(Self { network, prefix })
+    }
+}
+
+impl IpRange {
+    pub fn contains(&self, ip: IpAddr) -> bool {
+        // The differing bits must all lie past the prefix.
+        match (self.network, ip.to_canonical()) {
+            (IpAddr::V4(network), IpAddr::V4(ip)) => {
+                (u32::from(network) ^ u32::from(ip)).checked_shr(32 - self.prefix).unwrap_or(0) == 0
+            }
+            (IpAddr::V6(network), IpAddr::V6(ip)) => {
+                (u128::from(network) ^ u128::from(ip)).checked_shr(128 - self.prefix).unwrap_or(0) == 0
+            }
+            _ => false,
+        }
+    }
+}
+
 /// DNS resolver that refuses to connect to private, loopback, link-local,
 /// multicast and documentation addresses. Validation happens on the addresses
 /// that are handed to the connector, so a rebinding response cannot swap in a
@@ -117,6 +159,24 @@ fn is_public_v6(ip: Ipv6Addr) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn matches_address_ranges() {
+        let range = |value: &str| value.parse::<IpRange>().unwrap();
+        let ip = |value: &str| value.parse::<IpAddr>().unwrap();
+        assert!(range("10.0.0.0/8").contains(ip("10.255.1.2")));
+        assert!(!range("10.0.0.0/8").contains(ip("11.0.0.1")));
+        assert!(range("10.0.0.0/8").contains(ip("::ffff:10.1.2.3")), "IPv4-mapped addresses match");
+        assert!(range("192.168.1.5").contains(ip("192.168.1.5")));
+        assert!(!range("192.168.1.5").contains(ip("192.168.1.6")));
+        assert!(range("0.0.0.0/0").contains(ip("8.8.8.8")));
+        assert!(range("2001:db8::/32").contains(ip("2001:db8:1::5")));
+        assert!(!range("2001:db8::/32").contains(ip("2001:db9::5")));
+        assert!(!range("2001:db8::/32").contains(ip("10.0.0.1")));
+        for bad in ["", "10.0.0.0/33", "fd00::/129", "example.com", "10.0.0.0/x"] {
+            assert!(bad.parse::<IpRange>().is_err(), "{bad}");
+        }
+    }
 
     #[test]
     fn rejects_private_and_special_use_addresses() {

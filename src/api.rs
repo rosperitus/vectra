@@ -694,6 +694,8 @@ mod tests {
             cache_max_idle_days: 0,
             cache_defaults: crate::cache::CachePolicy::default(),
             prepared_cache_bytes: 256 * 1024 * 1024,
+            trusted_proxies: Vec::new(),
+            public_url: None,
         };
         let state = AppState::new(config).await.expect("state");
         let app = router(&state).with_state(state.clone());
