@@ -141,6 +141,9 @@ async fn npm_dispatch(
         }
     };
     let variant = MetadataVariant::from_headers(&headers);
+    if let Err(error) = crate::auth::guard_repository(&state, &headers, &repository.id).await {
+        return error;
+    }
     let settings = match parse_settings(&repository.config, state.config.allow_private_upstreams) {
         Ok(settings) => settings,
         Err(error) => {

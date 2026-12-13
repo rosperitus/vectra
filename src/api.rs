@@ -1,7 +1,7 @@
 use axum::{
     extract::{Path, State},
     http::StatusCode,
-    routing::get,
+    routing::{delete, get},
     Json, Router,
 };
 use serde::{Deserialize, Serialize};
@@ -32,14 +32,20 @@ pub async fn ready(State(state): State<AppState>) -> StatusCode {
     }
 }
 
-pub fn router() -> Router<AppState> {
-    Router::new()
-        .route("/system/health", get(health))
+pub fn router(state: &AppState) -> Router<AppState> {
+    let control_plane = Router::new()
         .route("/repositories", get(list_repositories).post(create_repository))
         .route(
             "/repositories/{id}",
             get(get_repository).patch(update_repository).delete(delete_repository),
         )
+        .route("/tokens", get(list_tokens).post(create_token))
+        .route("/tokens/{id}", delete(delete_token))
+        .route_layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            crate::auth::require_admin,
+        ));
+    Router::new().route("/system/health", get(health)).merge(control_plane)
 }
 
 #[derive(Serialize)]
@@ -282,6 +288,149 @@ async fn delete_repository(
     Ok(StatusCode::NO_CONTENT)
 }
 
+#[derive(Deserialize)]
+struct CreateToken {
+    name: String,
+    #[serde(default = "default_token_scope")]
+    scope: String,
+    repository_id: Option<String>,
+}
+
+fn default_token_scope() -> String {
+    "admin".to_owned()
+}
+
+#[derive(Serialize, sqlx::FromRow)]
+struct TokenRow {
+    id: String,
+    name: String,
+    scope: String,
+    repository_id: Option<String>,
+    created_at: String,
+}
+
+#[derive(Serialize)]
+struct CreatedToken {
+    #[serde(flatten)]
+    details: TokenRow,
+    /// Plaintext token, returned only once at creation time.
+    token: String,
+}
+
+#[derive(Serialize)]
+struct TokenList {
+    items: Vec<TokenRow>,
+    total: usize,
+}
+
+const TOKEN_SCOPES: [&str; 2] = ["admin", "repository"];
+
+fn generate_token() -> String {
+    format!(
+        "vct_{}{}",
+        uuid::Uuid::new_v4().simple(),
+        uuid::Uuid::new_v4().simple()
+    )
+}
+
+async fn list_tokens(State(state): State<AppState>) -> Result<Json<TokenList>, ApiError> {
+    let items = sqlx::query_as::<_, TokenRow>(
+        "SELECT id, name, scope, repository_id, created_at FROM auth_tokens ORDER BY name",
+    )
+    .fetch_all(&state.db)
+    .await
+    .map_err(|error| database_error(error, "failed to list tokens"))?;
+    let total = items.len();
+    Ok(Json(TokenList { items, total }))
+}
+
+async fn create_token(
+    State(state): State<AppState>,
+    Json(input): Json<CreateToken>,
+) -> Result<(StatusCode, Json<CreatedToken>), ApiError> {
+    let name = input.name.trim();
+    validate_name(name)?;
+    if !TOKEN_SCOPES.contains(&input.scope.as_str()) {
+        return Err(unprocessable(format!(
+            "unsupported token scope '{}'; expected one of: {}",
+            input.scope,
+            TOKEN_SCOPES.join(", ")
+        )));
+    }
+
+    let repository_id = match input.scope.as_str() {
+        "repository" => {
+            let repository_id = input
+                .repository_id
+                .ok_or_else(|| unprocessable("repository scope requires repository_id".to_owned()))?;
+            let exists: i64 =
+                sqlx::query_scalar("SELECT count(*) FROM repositories WHERE id = ?")
+                    .bind(&repository_id)
+                    .fetch_one(&state.db)
+                    .await
+                    .map_err(|error| database_error(error, "failed to load repository"))?;
+            if exists == 0 {
+                return Err(unprocessable("repository_id does not exist".to_owned()));
+            }
+            Some(repository_id)
+        }
+        _ => {
+            if input.repository_id.is_some() {
+                return Err(unprocessable(
+                    "admin scope must not include repository_id".to_owned(),
+                ));
+            }
+            None
+        }
+    };
+
+    let id = uuid::Uuid::new_v4().to_string();
+    let secret = generate_token();
+    let result = sqlx::query(
+        "INSERT INTO auth_tokens (id, name, token_hash, scope, repository_id) VALUES (?, ?, ?, ?, ?)",
+    )
+    .bind(&id)
+    .bind(name)
+    .bind(crate::auth::token_hash(&secret))
+    .bind(&input.scope)
+    .bind(&repository_id)
+    .execute(&state.db)
+    .await;
+
+    match result {
+        Ok(_) => {}
+        Err(error) if is_unique_violation(&error) => {
+            return Err(api_error(StatusCode::CONFLICT, "token name already exists"));
+        }
+        Err(error) => return Err(database_error(error, "failed to create token")),
+    }
+    crate::auth::mark_enabled(&state);
+
+    let row = sqlx::query_as::<_, TokenRow>(
+        "SELECT id, name, scope, repository_id, created_at FROM auth_tokens WHERE id = ?",
+    )
+    .bind(&id)
+    .fetch_one(&state.db)
+    .await
+    .map_err(|error| database_error(error, "failed to load created token"))?;
+    Ok((StatusCode::CREATED, Json(CreatedToken { details: row, token: secret })))
+}
+
+async fn delete_token(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<StatusCode, ApiError> {
+    let result = sqlx::query("DELETE FROM auth_tokens WHERE id = ?")
+        .bind(&id)
+        .execute(&state.db)
+        .await
+        .map_err(|error| database_error(error, "failed to delete token"))?;
+    if result.rows_affected() == 0 {
+        return Err(api_error(StatusCode::NOT_FOUND, "token not found"));
+    }
+    Ok(StatusCode::NO_CONTENT)
+}
+
 fn validate_name(name: &str) -> Result<(), ApiError> {
     if name.is_empty() {
         return Err(unprocessable("name must not be empty".to_owned()));
@@ -365,7 +514,10 @@ mod tests {
     use tempfile::TempDir;
     use tower::ServiceExt;
 
-    async fn test_app() -> (TempDir, Router) {
+    async fn test_app_with(
+        admin_token: Option<&str>,
+        allow_private_upstreams: bool,
+    ) -> (TempDir, AppState, Router) {
         let dir = tempfile::tempdir().expect("temp dir");
         let config = crate::config::Config {
             host: "127.0.0.1".to_owned(),
@@ -373,14 +525,33 @@ mod tests {
             log_level: "error".to_owned(),
             storage_path: dir.path().join("blobs").to_string_lossy().into_owned(),
             database_path: dir.path().join("vectra.db").to_string_lossy().into_owned(),
-            allow_private_upstreams: false,
+            allow_private_upstreams,
+            admin_token: admin_token.map(str::to_owned),
         };
         let state = AppState::new(config).await.expect("state");
-        (dir, router().with_state(state))
+        let app = router(&state).with_state(state.clone());
+        (dir, state, app)
+    }
+
+    async fn test_app() -> (TempDir, AppState, Router) {
+        test_app_with(None, false).await
     }
 
     async fn send(app: &Router, method: Method, uri: &str, body: Option<Value>) -> (StatusCode, Value) {
+        send_auth(app, method, uri, body, None).await
+    }
+
+    async fn send_auth(
+        app: &Router,
+        method: Method,
+        uri: &str,
+        body: Option<Value>,
+        token: Option<&str>,
+    ) -> (StatusCode, Value) {
         let mut builder = Request::builder().method(method).uri(uri);
+        if let Some(token) = token {
+            builder = builder.header(header::AUTHORIZATION, format!("Bearer {token}"));
+        }
         let payload = match body {
             Some(value) => {
                 builder = builder.header(header::CONTENT_TYPE, "application/json");
@@ -395,14 +566,15 @@ mod tests {
         let value = if bytes.is_empty() {
             Value::Null
         } else {
-            serde_json::from_slice(&bytes).expect("json response")
+            serde_json::from_slice(&bytes)
+                .unwrap_or_else(|_| Value::String(String::from_utf8_lossy(&bytes).into_owned()))
         };
         (status, value)
     }
 
     #[tokio::test]
     async fn repository_crud_roundtrip() {
-        let (_dir, app) = test_app().await;
+        let (_dir, _state, app) = test_app().await;
 
         let (status, created) = send(
             &app,
@@ -454,7 +626,7 @@ mod tests {
 
     #[tokio::test]
     async fn rejects_invalid_repositories() {
-        let (_dir, app) = test_app().await;
+        let (_dir, _state, app) = test_app().await;
 
         let cases = [
             (json!({"name": "x", "format": "maven", "kind": "proxy"}), StatusCode::UNPROCESSABLE_ENTITY),
@@ -516,7 +688,7 @@ mod tests {
 
     #[tokio::test]
     async fn update_requires_fields_and_repository() {
-        let (_dir, app) = test_app().await;
+        let (_dir, _state, app) = test_app().await;
 
         let (status, _) = send(
             &app,
@@ -551,5 +723,166 @@ mod tests {
         )
         .await;
         assert_eq!(status, StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn tokens_require_admin_and_roundtrip() {
+        let admin = "bootstrap-admin";
+        let (_dir, _state, app) = test_app_with(Some(admin), false).await;
+
+        let (status, _) = send(&app, Method::GET, "/repositories", None).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        let (status, _) = send_auth(&app, Method::GET, "/repositories", None, Some("wrong")).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        let (status, _) = send_auth(&app, Method::GET, "/repositories", None, Some(admin)).await;
+        assert_eq!(status, StatusCode::OK);
+
+        let (status, created) = send_auth(
+            &app,
+            Method::POST,
+            "/tokens",
+            Some(json!({"name": "ci-admin", "scope": "admin"})),
+            Some(admin),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "body: {created}");
+        let id = created["id"].as_str().expect("id").to_owned();
+        let token = created["token"].as_str().expect("token").to_owned();
+        assert!(token.starts_with("vct_"), "unexpected token format: {token}");
+        assert_eq!(created["scope"], "admin");
+        assert!(created["repository_id"].is_null());
+
+        let (status, listed) = send_auth(&app, Method::GET, "/tokens", None, Some(admin)).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(listed["total"], 1);
+        assert_eq!(listed["items"][0]["name"], "ci-admin");
+        assert!(listed["items"][0].get("token").is_none());
+
+        let (status, _) = send_auth(&app, Method::GET, "/repositories", None, Some(&token)).await;
+        assert_eq!(status, StatusCode::OK);
+
+        let (status, _) = send_auth(
+            &app,
+            Method::POST,
+            "/tokens",
+            Some(json!({"name": "ci-admin", "scope": "admin"})),
+            Some(admin),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT);
+
+        let (status, _) = send_auth(&app, Method::DELETE, &format!("/tokens/{id}"), None, Some(admin)).await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        let (status, _) = send_auth(&app, Method::GET, "/repositories", None, Some(&token)).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        let (status, _) = send_auth(&app, Method::DELETE, &format!("/tokens/{id}"), None, Some(admin)).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn repository_tokens_are_limited_to_their_repository() {
+        let admin = "bootstrap-admin";
+        let (_dir, state, app) = test_app_with(Some(admin), true).await;
+
+        let (status, npm_repo) = send_auth(
+            &app,
+            Method::POST,
+            "/repositories",
+            Some(json!({
+                "name": "npm",
+                "format": "npm",
+                "kind": "proxy",
+                "config": {"upstream": {"url": "https://127.0.0.1:1"}}
+            })),
+            Some(admin),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "body: {npm_repo}");
+        let npm_id = npm_repo["id"].as_str().expect("npm id").to_owned();
+
+        let (status, other_repo) = send_auth(
+            &app,
+            Method::POST,
+            "/repositories",
+            Some(json!({"name": "pypi", "format": "pypi", "kind": "proxy"})),
+            Some(admin),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED);
+        let other_id = other_repo["id"].as_str().expect("pypi id").to_owned();
+
+        let (status, npm_token) = send_auth(
+            &app,
+            Method::POST,
+            "/tokens",
+            Some(json!({"name": "npm-reader", "scope": "repository", "repository_id": npm_id})),
+            Some(admin),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "body: {npm_token}");
+        let npm_token = npm_token["token"].as_str().expect("npm token").to_owned();
+
+        let (status, other_token) = send_auth(
+            &app,
+            Method::POST,
+            "/tokens",
+            Some(json!({"name": "pypi-reader", "scope": "repository", "repository_id": other_id})),
+            Some(admin),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED);
+        let other_token = other_token["token"].as_str().expect("pypi token").to_owned();
+
+        // A repository token must not reach the control plane.
+        let (status, _) = send_auth(&app, Method::GET, "/repositories", None, Some(&npm_token)).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+
+        let app = Router::new()
+            .nest("/api/v1", router(&state))
+            .merge(crate::data_plane::router())
+            .with_state(state);
+
+        let (status, _) = send(&app, Method::GET, "/npm/left-pad", None).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        let (status, _) =
+            send_auth(&app, Method::GET, "/npm/left-pad", None, Some(&other_token)).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        // The proxy reaches the (unreachable) upstream only after authorization.
+        let (status, _) = send_auth(&app, Method::GET, "/npm/left-pad", None, Some(&npm_token)).await;
+        assert_eq!(status, StatusCode::BAD_GATEWAY);
+    }
+
+    #[tokio::test]
+    async fn rejects_invalid_tokens() {
+        let admin = "bootstrap-admin";
+        let (_dir, _state, app) = test_app_with(Some(admin), false).await;
+
+        let (status, repo) = send_auth(
+            &app,
+            Method::POST,
+            "/repositories",
+            Some(json!({"name": "npm", "format": "npm", "kind": "proxy"})),
+            Some(admin),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED);
+        let repo_id = repo["id"].as_str().expect("id").to_owned();
+
+        let cases = [
+            json!({"name": "", "scope": "admin"}),
+            json!({"name": "x", "scope": "root"}),
+            json!({"name": "x", "scope": "repository"}),
+            json!({"name": "x", "scope": "repository", "repository_id": "missing"}),
+            json!({"name": "x", "scope": "admin", "repository_id": repo_id}),
+        ];
+        for payload in cases {
+            let (status, body) =
+                send_auth(&app, Method::POST, "/tokens", Some(payload.clone()), Some(admin)).await;
+            assert_eq!(
+                status,
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "payload: {payload}, body: {body}"
+            );
+        }
     }
 }

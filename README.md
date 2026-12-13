@@ -12,10 +12,11 @@ Initial Rust service scaffold for the Vectra package and artifact registry.
 - SQLite blob catalog and idempotent logical blob references
 - Read-only storage audit: verifies catalogued objects and reports missing, corrupt, orphaned and temporary files
 - Initial read-only npm Proxy adapter with metadata and tarball caching
+- Bearer-token authentication with admin and repository-scoped API tokens
 - Route boundaries for PyPI, Go Modules and Cargo (still placeholders)
 - Dockerfile and Docker Compose deployment with persistent `/data` volume
 
-**Important:** npm Proxy is an initial read-only implementation, not production-complete. PyPI, Go Modules and Cargo routes still return HTTP 501. Authentication and publish/hosted flows are not implemented. Storage Engine is an internal service; no unauthenticated generic blob HTTP endpoint is exposed.
+**Important:** npm Proxy is an initial read-only implementation, not production-complete. PyPI, Go Modules and Cargo routes still return HTTP 501. Publish/hosted flows, RBAC and OIDC are not implemented. Storage Engine is an internal service; no unauthenticated generic blob HTTP endpoint is exposed.
 
 ## Project status
 
@@ -57,7 +58,44 @@ Validation returns `422`: names are 1–128 characters of ASCII letters, digits,
 `proxy`, `hosted`, `group`; `config` must be a JSON object. If `upstream.url` or
 `upstream_url` is present, it must be an HTTPS URL without embedded credentials.
 Duplicate names return `409`. Deleting a repository cascades to its npm cache
-rows; orphaned blobs are left for the future garbage collector.
+rows and API tokens; orphaned blobs are left for the future garbage collector.
+
+## Authentication and API tokens
+
+Authentication is disabled until a credential exists: when
+`VECTRA_ADMIN_TOKEN` is unset and the database holds no tokens, every endpoint
+is open (the local-development default). Setting `VECTRA_ADMIN_TOKEN` or
+creating the first token enables enforcement immediately:
+
+- `Authorization: Bearer <token>` on every control-plane and data-plane request.
+- The environment token is a bootstrap admin credential and is not stored.
+- `401` responses carry `WWW-Authenticate: Bearer`.
+
+Admin tokens manage repositories and tokens. Repository tokens only read the
+data plane of their repository; the control plane returns `403`. Only a
+SHA-256 hash of each token is stored, so a token value is shown once at
+creation.
+
+| Method | Path | Result |
+|---|---|---|
+| `GET` | `/api/v1/tokens` | `{items, total}` without token values |
+| `POST` | `/api/v1/tokens` | `201` with the plaintext `token` |
+| `DELETE` | `/api/v1/tokens/{id}` | `204` or `404` |
+
+```json
+{"name": "ci", "scope": "admin"}
+{"name": "npm-reader", "scope": "repository", "repository_id": "<repo id>"}
+```
+
+Point npm at a repository token through `.npmrc`:
+
+```ini
+registry=http://127.0.0.1:8080/npm/
+//127.0.0.1:8080/npm/:_authToken=vct_...
+```
+
+Deleting the last token keeps enforcement on for the current process; clear
+stored tokens and unset `VECTRA_ADMIN_TOKEN` to return to open mode.
 
 ## Storage Engine
 
@@ -92,13 +130,14 @@ The named `vectra_data` volume persists both the SQLite database and artifact st
 | `VECTRA_STORAGE_PATH` | `./data/blobs` | Blob storage directory |
 | `VECTRA_DATABASE_PATH` | `./data/vectra.db` | SQLite database file |
 | `VECTRA_ALLOW_PRIVATE_UPSTREAMS` | unset | Allow upstreams on private/loopback addresses (internal registries only) |
+| `VECTRA_ADMIN_TOKEN` | unset | Bootstrap admin bearer token; enables authentication when set |
 | `RUST_LOG` | `info` | Logging filter |
 
 ## Layout
 
 ```text
-src/{main,config,state,api,data_plane,net,storage,cache,observability,ui}.rs
-migrations/{0001_initial,0002_blob_references,0003_npm_proxy_cache,0004_npm_metadata_variants}.sql
+src/{main,config,state,api,auth,data_plane,net,storage,cache,observability,ui}.rs
+migrations/{0001_initial,0002_blob_references,0003_npm_proxy_cache,0004_npm_metadata_variants,0005_auth_tokens}.sql
 deployments/compose/docker-compose.yml
 docs/{status,architecture,storage-engine,vectra-technical-specification}.md
 tests/npm_cli.rs
@@ -108,9 +147,8 @@ tests/npm_cli.rs
 
 ## Next implementation steps
 1. Reference-aware garbage collection with a grace period and crash-safe deletion.
-2. Authentication/authorization foundation.
-3. Upstream resilience: retries, circuit breaking, per-upstream concurrency limits.
-4. Implement Cargo sparse registry and Go GOPROXY, then PyPI adapter.
+2. Upstream resilience: retries, circuit breaking, per-upstream concurrency limits.
+3. Implement Cargo sparse registry and Go GOPROXY, then PyPI adapter.
 
 ## Tests
 

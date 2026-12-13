@@ -5,8 +5,8 @@ Update it whenever a milestone lands.
 
 - Last updated: 2026-12-13
 - Branch: `main`
-- Recent commits: `e7c3406` npm CLI e2e and CI, plus upstream hardening and
-  `Accept`-variant caching on top
+- Recent commits: `e7c3406` npm CLI e2e and CI, followed by upstream hardening,
+  `Accept`-variant caching and the bearer-token authentication foundation
 
 ## Summary
 
@@ -23,9 +23,13 @@ PyPI, Go and Cargo routes are still HTTP 501 placeholders.
 - [x] Route tree: `/`, `/health`, `/ready`, `/metrics`, `/api/v1/*`, protocol prefixes
 - [x] SQLite via SQLx with WAL, foreign keys, busy timeout, automatic migrations
 - [x] Migrations `0001_initial`, `0002_blob_references`, `0003_npm_proxy_cache`,
-  `0004_npm_metadata_variants`
+  `0004_npm_metadata_variants`, `0005_auth_tokens`
 - [x] Prometheus metrics endpoint and structured logging (`RUST_LOG`)
 - [x] Repository management API: list, create, get, update and delete with validation
+- [x] Bearer-token authentication for control and data planes, enabled by
+  `VECTRA_ADMIN_TOKEN` or the first stored token
+- [x] Admin and repository-scoped API tokens, stored as SHA-256 hashes only
+- [x] Token management API (`GET`/`POST`/`DELETE /api/v1/tokens`)
 - [x] CI workflow: locked check and tests on push/PR, plus an npm end-to-end job
 - [x] Gated npm CLI integration test (`tests/npm_cli.rs`) with real `npm install`
 - [x] Dockerfile and Docker Compose deployment with persistent `/data`
@@ -56,9 +60,10 @@ PyPI, Go and Cargo routes are still HTTP 501 placeholders.
 - [x] `VECTRA_ALLOW_PRIVATE_UPSTREAMS` escape hatch for internal registries
 
 ### Verification performed
-- `cargo build`, `cargo check`, `cargo test` pass; 19 unit tests green
+- `cargo build`, `cargo check`, `cargo test` pass; 27 unit tests green
   (3 storage, 7 npm adapter, 3 cache policy, 3 upstream network policy,
-  3 repository API) plus one gated npm CLI end-to-end test
+  5 authentication, 6 repository and token API) plus one gated npm CLI
+  end-to-end test
 - Real upstream `registry.npmjs.org`: metadata 200, `If-None-Match` 304,
   unknown package 404, `POST` 405, `../etc/passwd` 400, scoped package 200
 - Real `npm install left-pad` and `npm install @isaacs/string-locale-compare`
@@ -71,8 +76,15 @@ PyPI, Go and Cargo routes are still HTTP 501 placeholders.
   `client_max_age_seconds`, a 4 KiB cap returns 413, TTL expiry triggers
   revalidation, and an out-of-range TTL is rejected with 422
 - npm CLI integration test (`VECTRA_NPM_E2E=1 cargo test --test npm_cli`)
-  installs `left-pad` and a scoped package, validates the 304 ETag path and
-  asserts two cached tarballs and blobs
+  enables `VECTRA_ADMIN_TOKEN`, installs `left-pad` and a scoped package with a
+  repository token from `.npmrc`, validates the 304 ETag path and asserts two
+  cached tarballs and blobs
+- Auth: anonymous control-plane and npm requests return 401 with
+  `WWW-Authenticate: Bearer`; a repository token gets 403 on the control plane
+  and 200 on its own data plane; the stored `token_hash` is 64 hex characters
+  and differs from the plaintext token
+- Restarting without `VECTRA_ADMIN_TOKEN` but with stored tokens keeps
+  enforcement on, and the environment token stops working
 - Full and abbreviated metadata are cached under separate variants and returned
   with the matching `Content-Type`, `Vary: Accept` and a variant `ETag`
 - An upstream URL pointing at a literal private address is rejected with 422;
@@ -86,7 +98,7 @@ PyPI, Go and Cargo routes are still HTTP 501 placeholders.
 | Area | Gap |
 |---|---|
 | Database | SQLite only; the specification targets PostgreSQL for clustered deployments |
-| Auth | No authentication or RBAC; adapters are unauthenticated |
+| Auth | Bearer tokens only: no user accounts, RBAC, OIDC, token expiry or rotation; repository tokens are read-only |
 | Cache | Metadata TTL, byte cap and client max-age are configurable; no size-based eviction or shared cache engine |
 | SSRF | IP-based egress filtering only: no allowlist per upstream, no proxy/egress firewall, and the private-address check can be disabled process-wide |
 | npm | Exactly one npm proxy repository supported; a second one yields 503 |
@@ -99,27 +111,26 @@ PyPI, Go and Cargo routes are still HTTP 501 placeholders.
 ## Next steps
 
 ### P1 — reliability and security
-1. Authentication/authorization foundation (tokens, repository-scoped access).
-2. Reference-aware garbage collection with grace period and a crash-safe
+1. Reference-aware garbage collection with grace period and a crash-safe
    reconciliation worker covering both `blob_references` and `artifacts`.
-3. Upstream resilience: retries with jitter, circuit breaking and per-upstream
+2. Upstream resilience: retries with jitter, circuit breaking and per-upstream
    concurrency limits.
 
 ### P2 — protocol coverage
-4. PyPI Proxy (metadata + files), then Cargo Sparse Registry/publishing.
-5. Go GOPROXY-compatible proxy.
-6. npm Hosted and Group repositories once publishing and auth exist.
+3. PyPI Proxy (metadata + files), then Cargo Sparse Registry/publishing.
+4. Go GOPROXY-compatible proxy.
+5. npm Hosted and Group repositories once publishing and auth exist.
 
 ### P3 — management and production
-7. Admin UI (SSR + HTMX), RBAC, audit logs, upstream configuration.
-8. Backup/restore, retention, load tests, benchmark against Nexus/Verdaccio.
-9. PostgreSQL backend and S3-compatible storage for clustered deployments.
+6. Admin UI (SSR + HTMX), RBAC, audit logs, upstream configuration.
+7. Backup/restore, retention, load tests, benchmark against Nexus/Verdaccio.
+8. PostgreSQL backend and S3-compatible storage for clustered deployments.
 
 ## Phase map (from `docs/vectra-technical-specification.md`)
 
 | Phase | Scope | Status |
 |---|---|---|
-| 1 | Core infrastructure (server, router, storage, repos API, metrics, logging, Docker) | Mostly done; shared cache engine, auth, Admin UI missing |
+| 1 | Core infrastructure (server, router, storage, repos API, auth, metrics, logging, Docker) | Mostly done; shared cache engine and Admin UI missing |
 | 2 | npm / PyPI / Go / Cargo ecosystems | npm read-only Proxy started; rest pending |
 | 3 | Performance and reliability | Not started (per-key coalescing exists) |
 | 4 | Management and production hardening | Not started |

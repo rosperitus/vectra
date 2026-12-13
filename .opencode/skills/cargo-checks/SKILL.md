@@ -31,14 +31,17 @@ SQLx. All commands run from the repository root.
 
 - `cargo fmt --check` is **not** a gate: the existing codebase is intentionally
   compact and not rustfmt-normalized.
-- `cargo test` should report 19 unit tests on the current tree: three storage
+- `cargo test` should report 27 unit tests on the current tree: three storage
   tests, seven npm adapter tests (decoding, traversal rejection, tarball URL
   security, `Accept` variants, cache policy parsing, insecure upstream
   rejection, tarball host/port policy), three cache policy tests, three
-  upstream-address policy tests and three repository API tests.
+  upstream-address policy tests, five authentication tests and six repository
+  and token API tests.
 - `tests/npm_cli.rs` is an opt-in end-to-end test. Without `VECTRA_NPM_E2E=1`
   it prints a skip notice and returns; with the variable set it needs `npm` and
   network access: `VECTRA_NPM_E2E=1 cargo test --test npm_cli -- --nocapture`.
+  The test enables `VECTRA_ADMIN_TOKEN` and authenticates npm with a
+  repository-scoped token from `.npmrc`.
 - If the lockfile changed unexpectedly, check whether the diff only adds
   transitive dependencies from a `Cargo.toml` edit.
 - No `--locked` in normal local builds; use it to prove reproducibility.

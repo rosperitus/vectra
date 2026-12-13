@@ -6,6 +6,10 @@
 //! ```bash
 //! VECTRA_NPM_E2E=1 cargo test --test npm_cli -- --nocapture
 //! ```
+//!
+//! Authentication is enabled through `VECTRA_ADMIN_TOKEN`: the control plane
+//! uses the bootstrap admin token and npm uses a repository-scoped token from
+//! `.npmrc`, so both scopes are exercised end to end.
 
 use std::{
     net::TcpListener,
@@ -16,6 +20,8 @@ use std::{
 
 use serde_json::json;
 use tempfile::TempDir;
+
+const ADMIN_TOKEN: &str = "e2e-bootstrap-admin-token";
 
 struct VectraServer {
     child: Child,
@@ -45,6 +51,7 @@ async fn npm_install_through_proxy() {
         listener.local_addr().expect("local addr").port()
     };
     let base = format!("http://127.0.0.1:{port}");
+    let registry = format!("{base}/npm");
 
     let log = std::fs::File::create(work.path().join("vectra.log")).expect("server log");
     let child = Command::new(env!("CARGO_BIN_EXE_vectra"))
@@ -52,6 +59,7 @@ async fn npm_install_through_proxy() {
         .env("VECTRA_PORT", port.to_string())
         .env("VECTRA_STORAGE_PATH", work.path().join("blobs"))
         .env("VECTRA_DATABASE_PATH", work.path().join("vectra.db"))
+        .env("VECTRA_ADMIN_TOKEN", ADMIN_TOKEN)
         .env("RUST_LOG", "warn")
         .stdout(Stdio::null())
         .stderr(log)
@@ -80,7 +88,19 @@ async fn npm_install_through_proxy() {
     }
 
     let response = http
+        .get(format!("{base}/api/v1/repositories"))
+        .send()
+        .await
+        .expect("unauthenticated request");
+    assert_eq!(
+        response.status(),
+        401,
+        "the control plane must reject anonymous requests when auth is enabled"
+    );
+
+    let response = http
         .post(format!("{base}/api/v1/repositories"))
+        .bearer_auth(ADMIN_TOKEN)
         .json(&json!({
             "name": "npmjs",
             "format": "npm",
@@ -93,9 +113,36 @@ async fn npm_install_through_proxy() {
     let status = response.status();
     let body = response.text().await.unwrap_or_default();
     assert_eq!(status, 201, "create repository failed: {body}");
+    let repository: serde_json::Value = serde_json::from_str(&body).expect("repository json");
+    let repository_id = repository["id"].as_str().expect("repository id").to_owned();
+
+    let response = http
+        .post(format!("{base}/api/v1/tokens"))
+        .bearer_auth(ADMIN_TOKEN)
+        .json(&json!({
+            "name": "npm-e2e",
+            "scope": "repository",
+            "repository_id": repository_id
+        }))
+        .send()
+        .await
+        .expect("create token");
+    let status = response.status();
+    let body = response.text().await.unwrap_or_default();
+    assert_eq!(status, 201, "create token failed: {body}");
+    let token: serde_json::Value = serde_json::from_str(&body).expect("token json");
+    let token = token["token"].as_str().expect("plaintext token").to_owned();
 
     let response = http
         .get(format!("{base}/npm/left-pad"))
+        .send()
+        .await
+        .expect("unauthenticated metadata request");
+    assert_eq!(response.status(), 401);
+
+    let response = http
+        .get(format!("{base}/npm/left-pad"))
+        .bearer_auth(&token)
         .send()
         .await
         .expect("metadata request");
@@ -117,19 +164,26 @@ async fn npm_install_through_proxy() {
 
     let response = http
         .get(format!("{base}/npm/left-pad"))
+        .bearer_auth(&token)
         .header(reqwest::header::IF_NONE_MATCH, etag)
         .send()
         .await
         .expect("conditional request");
     assert_eq!(response.status(), 304, "ETag revalidation failed");
 
+    std::fs::write(
+        client_dir.join(".npmrc"),
+        format!(
+            "registry={registry}/\n//127.0.0.1:{port}/npm/:_authToken={token}\nalways-auth=true\n"
+        ),
+    )
+    .expect("npmrc");
+
     let npm = std::env::var("NPM_BIN").unwrap_or_else(|_| "npm".to_owned());
     let install_dir = client_dir.clone();
     let install = tokio::task::spawn_blocking(move || {
         Command::new(npm)
             .args(["install", "left-pad@1.3.0", "@isaacs/string-locale-compare@1.1.0"])
-            .arg("--registry")
-            .arg(format!("{base}/npm"))
             .arg("--cache")
             .arg(npm_cache)
             .args(["--prefer-online", "--no-audit", "--no-fund"])

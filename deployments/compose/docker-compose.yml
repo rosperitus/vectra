@@ -10,6 +10,7 @@ services:
       VECTRA_PORT: 8080
       VECTRA_STORAGE_PATH: /data/blobs
       VECTRA_DATABASE_PATH: /data/vectra.db
+      VECTRA_ADMIN_TOKEN: ${VECTRA_ADMIN_TOKEN:-}
       RUST_LOG: info
     volumes:
       - vectra_data:/data

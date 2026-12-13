@@ -6,6 +6,7 @@ pub struct Config {
     pub storage_path: String,
     pub database_path: String,
     pub allow_private_upstreams: bool,
+    pub admin_token: Option<String>,
 }
 
 impl Config {
@@ -20,12 +21,20 @@ impl Config {
             storage_path: env_or("VECTRA_STORAGE_PATH", "./data/blobs"),
             database_path: env_or("VECTRA_DATABASE_PATH", "./data/vectra.db"),
             allow_private_upstreams: env_flag("VECTRA_ALLOW_PRIVATE_UPSTREAMS"),
+            admin_token: env_optional("VECTRA_ADMIN_TOKEN"),
         }
     }
 }
 
 fn env_or(key: &str, default: &str) -> String {
     std::env::var(key).unwrap_or_else(|_| default.to_owned())
+}
+
+fn env_optional(key: &str) -> Option<String> {
+    std::env::var(key)
+        .ok()
+        .map(|value| value.trim().to_owned())
+        .filter(|value| !value.is_empty())
 }
 
 fn env_flag(key: &str) -> bool {

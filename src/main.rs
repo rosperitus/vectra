@@ -1,4 +1,5 @@
 mod api;
+mod auth;
 mod cache;
 mod config;
 mod data_plane;
@@ -24,7 +25,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         .route("/health", get(api::health))
         .route("/ready", get(api::ready))
         .route("/metrics", get(observability::metrics))
-        .nest("/api/v1", api::router())
+        .nest("/api/v1", api::router(&state))
         .merge(data_plane::router())
         .with_state(state);
 

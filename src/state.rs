@@ -1,6 +1,6 @@
 use crate::{config::Config, storage::FilesystemBlobStorage};
 use sqlx::{sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous}, SqlitePool};
-use std::{collections::HashMap, path::Path, sync::{Arc, Mutex as StdMutex, Weak}, time::Duration};
+use std::{collections::HashMap, path::Path, sync::{atomic::AtomicBool, Arc, Mutex as StdMutex, Weak}, time::Duration};
 use tokio::sync::Mutex as AsyncMutex;
 
 #[derive(Clone)]
@@ -9,6 +9,7 @@ pub struct AppState {
     pub db: SqlitePool,
     pub storage: FilesystemBlobStorage,
     pub http: reqwest::Client,
+    pub auth_enabled: Arc<AtomicBool>,
     cache_locks: Arc<StdMutex<HashMap<String, Weak<AsyncMutex<()>>>>>,
 }
 
@@ -61,6 +62,17 @@ impl AppState {
             .dns_resolver(resolver)
             .user_agent(concat!("Vectra/", env!("CARGO_PKG_VERSION")))
             .build()?;
-        Ok(Self { config: Arc::new(config), db, storage, http, cache_locks: Arc::new(StdMutex::new(HashMap::new())) })
+        let stored_tokens: i64 = sqlx::query_scalar("SELECT count(*) FROM auth_tokens")
+            .fetch_one(&db)
+            .await?;
+        let auth_enabled = config.admin_token.is_some() || stored_tokens > 0;
+        Ok(Self {
+            config: Arc::new(config),
+            db,
+            storage,
+            http,
+            auth_enabled: Arc::new(AtomicBool::new(auth_enabled)),
+            cache_locks: Arc::new(StdMutex::new(HashMap::new())),
+        })
     }
 }
