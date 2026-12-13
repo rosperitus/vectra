@@ -60,7 +60,11 @@ Validation returns `422`: names are 1–128 characters of ASCII letters, digits,
 `-`, `_`, `.`; `format` is one of `npm`, `pypi`, `go`, `cargo`; `kind` is one of
 `proxy`, `hosted`, `group`; `config` must be a JSON object. If `upstream.url` or
 `upstream_url` is present, it must be an HTTPS URL without embedded credentials.
-Duplicate names return `409`. Deleting a repository cascades to its npm cache
+Duplicate names return `409`.
+
+`GET /api/v1/repositories` and `GET /api/v1/tokens` accept `q` (case-insensitive
+substring of the name), `limit` and `offset`. Without `limit` every match is
+returned; `total` is always the number of matches across all pages. Deleting a repository cascades to its npm cache
 rows and API tokens; orphaned blobs are left for the future garbage collector.
 
 ## Authentication and API tokens
@@ -104,7 +108,8 @@ stored tokens and unset `VECTRA_ADMIN_TOKEN` to return to open mode.
 
 `/admin` is a server-rendered management interface with no frontend build:
 dashboard counters, repository create/delete, API token create/delete, and
-maintenance buttons for garbage collection, audit and repair.
+maintenance buttons for garbage collection, audit and repair. The repository and
+token lists are searchable by name and paged 50 rows at a time.
 
 When authentication is enabled, `/admin/login` exchanges an admin token for an
 HttpOnly, `SameSite=Strict` cookie scoped to `/admin` and valid for 12 hours.
@@ -188,8 +193,7 @@ tests/npm_cli.rs
 ```
 
 ## Next implementation steps
-1. Pagination and search for the admin lists.
-2. Implement Cargo sparse registry and Go GOPROXY, then PyPI adapter.
+1. Implement Cargo sparse registry and Go GOPROXY, then PyPI adapter.
 
 ## Tests
 

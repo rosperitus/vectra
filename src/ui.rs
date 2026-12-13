@@ -7,7 +7,7 @@
 //! also in open mode, by rejecting browser requests that are not same-origin.
 
 use axum::{
-    extract::{Form, Path, Request, State},
+    extract::{Form, Path, Query, Request, State},
     http::{header, HeaderMap, HeaderValue, StatusCode},
     middleware::Next,
     response::{Html, IntoResponse, Response},
@@ -22,6 +22,7 @@ use crate::{api, auth, state::AppState};
 
 const ADMIN_COOKIE: &str = "vectra_admin";
 const SESSION_SECONDS: u64 = 12 * 60 * 60;
+const PAGE_SIZE: u32 = 50;
 
 pub fn router(state: &AppState) -> Router<AppState> {
     let protected = Router::new()
@@ -190,8 +191,11 @@ async fn dashboard_page(State(state): State<AppState>) -> Response {
     html_response(StatusCode::OK, layout(&state, "Dashboard", body), &[])
 }
 
-async fn repositories_page(State(state): State<AppState>) -> Response {
-    render_repositories(&state, StatusCode::OK, None).await
+async fn repositories_page(
+    State(state): State<AppState>,
+    Query(query): Query<api::ListQuery>,
+) -> Response {
+    render_repositories(&state, StatusCode::OK, None, &query.q, query.offset).await
 }
 
 #[derive(Deserialize)]
@@ -222,7 +226,7 @@ async fn create_repository_form(
     match api::insert_repository(&state, input).await {
         Ok(_) => redirect("/admin/repositories", &[]),
         Err(error) => {
-            render_repositories(&state, error.status, Some(("error", error.message))).await
+            render_repositories(&state, error.status, Some(("error", error.message)), "", 0).await
         }
     }
 }
@@ -234,7 +238,7 @@ async fn delete_repository_form(
     match api::remove_repository(&state, &id).await {
         Ok(()) => redirect("/admin/repositories", &[]),
         Err(error) => {
-            render_repositories(&state, error.status, Some(("error", error.message))).await
+            render_repositories(&state, error.status, Some(("error", error.message)), "", 0).await
         }
     }
 }
@@ -243,13 +247,16 @@ async fn render_repositories(
     state: &AppState,
     status: StatusCode,
     notice: Option<(&'static str, String)>,
+    q: &str,
+    offset: u32,
 ) -> Response {
-    let repositories = match api::load_repositories(state).await {
+    let repositories = match api::load_repositories(state, &page_query(q, offset)).await {
         Ok(repositories) => repositories,
         Err(error) => return message_page(state, "Repositories", error.status, &error.message),
     };
+    let controls = list_controls("/admin/repositories", q, offset, &repositories);
     let mut rows = String::new();
-    for repository in &repositories {
+    for repository in &repositories.items {
         let id = escape(&repository.id);
         rows.push_str(&format!(
             r#"<tr><td><strong>{}</strong></td><td>{}</td><td>{}</td><td class="muted">{}</td>
@@ -263,10 +270,10 @@ onsubmit="return confirm('Delete repository {}?')"><button class="danger">Delete
         ));
     }
     if rows.is_empty() {
-        rows.push_str("<tr><td colspan=\"5\" class=\"muted\">No repositories yet.</td></tr>");
+        rows.push_str("<tr><td colspan=\"5\" class=\"muted\">No repositories found.</td></tr>");
     }
     let body = format!(
-        r#"{}<table><thead><tr><th>Name</th><th>Format</th><th>Kind</th><th>Created</th><th></th></tr></thead>
+        r#"{}{controls}<table><thead><tr><th>Name</th><th>Format</th><th>Kind</th><th>Created</th><th></th></tr></thead>
 <tbody>{rows}</tbody></table>
 <h2>Create repository</h2>
 <form method="post" action="/admin/repositories" class="grid">
@@ -280,8 +287,11 @@ onsubmit="return confirm('Delete repository {}?')"><button class="danger">Delete
     html_response(status, layout(state, "Repositories", body), &[])
 }
 
-async fn tokens_page(State(state): State<AppState>) -> Response {
-    render_tokens(&state, StatusCode::OK, None, None, &[]).await
+async fn tokens_page(
+    State(state): State<AppState>,
+    Query(query): Query<api::ListQuery>,
+) -> Response {
+    render_tokens(&state, StatusCode::OK, None, None, &[], &query.q, query.offset).await
 }
 
 #[derive(Deserialize)]
@@ -329,11 +339,13 @@ async fn create_token_form(
                 notice,
                 Some((&created.details.name, &created.token)),
                 &cookies,
+                "",
+                0,
             )
             .await
         }
         Err(error) => {
-            render_tokens(&state, error.status, Some(("error", error.message)), None, &[]).await
+            render_tokens(&state, error.status, Some(("error", error.message)), None, &[], "", 0).await
         }
     }
 }
@@ -342,7 +354,7 @@ async fn delete_token_form(State(state): State<AppState>, Path(id): Path<String>
     match api::remove_token(&state, &id).await {
         Ok(()) => redirect("/admin/tokens", &[]),
         Err(error) => {
-            render_tokens(&state, error.status, Some(("error", error.message)), None, &[]).await
+            render_tokens(&state, error.status, Some(("error", error.message)), None, &[], "", 0).await
         }
     }
 }
@@ -353,21 +365,28 @@ async fn render_tokens(
     notice: Option<(&'static str, String)>,
     created: Option<(&str, &str)>,
     cookies: &[String],
+    q: &str,
+    offset: u32,
 ) -> Response {
+    // Every repository is loaded: the names column and the scope picker need them.
+    let all = api::ListQuery::default();
+    let page = page_query(q, offset);
     let (tokens, repositories) = match tokio::try_join!(
-        api::load_tokens(state),
-        api::load_repositories(state)
+        api::load_tokens(state, &page),
+        api::load_repositories(state, &all)
     ) {
         Ok(loaded) => loaded,
         Err(error) => return message_page(state, "API tokens", error.status, &error.message),
     };
+    let repositories = repositories.items;
+    let controls = list_controls("/admin/tokens", q, offset, &tokens);
     let names: HashMap<&str, &str> = repositories
         .iter()
         .map(|repository| (repository.id.as_str(), repository.name.as_str()))
         .collect();
 
     let mut rows = String::new();
-    for token in &tokens {
+    for token in &tokens.items {
         let id = escape(&token.id);
         rows.push_str(&format!(
             r#"<tr><td><strong>{}</strong></td><td>{}</td><td>{}</td><td class="muted">{}</td>
@@ -387,7 +406,7 @@ onsubmit="return confirm('Delete token {}?')"><button class="danger">Delete</but
         ));
     }
     if rows.is_empty() {
-        rows.push_str("<tr><td colspan=\"5\" class=\"muted\">No tokens yet.</td></tr>");
+        rows.push_str("<tr><td colspan=\"5\" class=\"muted\">No tokens found.</td></tr>");
     }
 
     let mut options = String::new();
@@ -411,7 +430,7 @@ onsubmit="return confirm('Delete token {}?')"><button class="danger">Delete</but
         .unwrap_or_default();
 
     let body = format!(
-        r#"{}{created_html}<table><thead><tr><th>Name</th><th>Scope</th><th>Repository</th><th>Created</th><th></th></tr></thead>
+        r#"{}{created_html}{controls}<table><thead><tr><th>Name</th><th>Scope</th><th>Repository</th><th>Created</th><th></th></tr></thead>
 <tbody>{rows}</tbody></table>
 <h2>Create token</h2>
 <form method="post" action="/admin/tokens" class="grid">
@@ -491,6 +510,45 @@ async fn maintenance_action(
             &error.to_string(),
         ),
     }
+}
+
+fn page_query(q: &str, offset: u32) -> api::ListQuery {
+    api::ListQuery {
+        q: q.to_owned(),
+        limit: Some(PAGE_SIZE),
+        offset,
+    }
+}
+
+/// Search box, "1–50 of 120" and previous/next links for a paged list.
+fn list_controls<T>(path: &str, q: &str, offset: u32, page: &api::Page<T>) -> String {
+    let link = |offset: u32, label: &str| {
+        format!(
+            r#"<a href="{path}?q={}&amp;offset={offset}">{label}</a>"#,
+            encode_uri_component(q)
+        )
+    };
+    let shown = page.items.len() as i64;
+    let range = if shown == 0 {
+        String::new()
+    } else {
+        format!("{}–{} of {}", i64::from(offset) + 1, i64::from(offset) + shown, page.total)
+    };
+    let previous = if offset > 0 {
+        link(offset.saturating_sub(PAGE_SIZE), "← Previous")
+    } else {
+        String::new()
+    };
+    let next = if i64::from(offset) + shown < page.total {
+        link(offset.saturating_add(PAGE_SIZE), "Next →")
+    } else {
+        String::new()
+    };
+    format!(
+        r#"<form method="get" action="{path}" class="search"><input type="search" name="q" value="{}" placeholder="Search by name" aria-label="Search by name"><button>Search</button></form>
+<p class="pager muted">{range}{previous}{next}</p>"#,
+        escape(q)
+    )
 }
 
 fn login_form(error: Option<&str>) -> String {
@@ -590,6 +648,9 @@ th,td{text-align:left;padding:10px 8px;border-bottom:1px solid #2b3a4d}
 pre{background:#10151d;border:1px solid #2b3a4d;border-radius:8px;padding:16px;overflow:auto}
 pre.token{font-size:15px;word-break:break-all}
 .actions{display:flex;gap:12px;flex-wrap:wrap;margin:16px 0}
+.search{display:flex;gap:12px;margin:8px 0}
+.search input{flex:1}
+.pager a{margin-left:16px}
 "#;
 
 fn html_response(status: StatusCode, body: String, cookies: &[String]) -> Response {
@@ -828,6 +889,32 @@ mod tests {
             .await
             .expect("count");
         assert_eq!(remaining, 0);
+    }
+
+    #[tokio::test]
+    async fn repository_list_is_paged_and_searchable() {
+        let (_dir, state, app) = test_app(None).await;
+        for index in 0..51 {
+            sqlx::query("INSERT INTO repositories (id, name, format, kind) VALUES (?, ?, 'npm', 'hosted')")
+                .bind(format!("id-{index}"))
+                .bind(format!("repo-{index:02}"))
+                .execute(&state.db)
+                .await
+                .expect("repository");
+        }
+
+        let html = body(send(&app, get("/admin/repositories", None)).await).await;
+        assert!(html.contains("1–50 of 51"), "{html}");
+        assert!(html.contains("offset=50\">Next"), "{html}");
+        assert!(html.contains("repo-49") && !html.contains("repo-50"));
+
+        let html = body(send(&app, get("/admin/repositories?offset=50", None)).await).await;
+        assert!(html.contains("51–51 of 51") && html.contains("repo-50"), "{html}");
+        assert!(html.contains("offset=0\">← Previous") && !html.contains("Next"));
+
+        let html = body(send(&app, get("/admin/repositories?q=repo-0", None)).await).await;
+        assert!(html.contains("1–10 of 10"), "{html}");
+        assert!(html.contains(r#"value="repo-0""#));
     }
 
     #[tokio::test]

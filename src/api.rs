@@ -1,5 +1,5 @@
 use axum::{
-    extract::{Path, State},
+    extract::{Path, Query, State},
     http::StatusCode,
     response::{IntoResponse, Response},
     routing::{delete, get, post},
@@ -131,10 +131,35 @@ pub(crate) struct RepositoryResponse {
     pub(crate) created_at: String,
 }
 
+/// `?q=` filters by a case-insensitive substring of the name; `limit` and
+/// `offset` page through the matches. Without `limit` every match is returned.
+#[derive(Deserialize, Default)]
+pub(crate) struct ListQuery {
+    #[serde(default)]
+    pub(crate) q: String,
+    pub(crate) limit: Option<u32>,
+    #[serde(default)]
+    pub(crate) offset: u32,
+}
+
+impl ListQuery {
+    /// `LIKE` pattern for the search term, with wildcards in it escaped.
+    fn pattern(&self) -> String {
+        let term = self.q.trim().replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_");
+        format!("%{term}%")
+    }
+
+    /// SQLite treats a negative `LIMIT` as unbounded.
+    fn sql_limit(&self) -> i64 {
+        self.limit.map_or(-1, i64::from)
+    }
+}
+
+/// One page of a list plus the number of matches across all pages.
 #[derive(Serialize)]
-struct RepositoryList {
-    items: Vec<RepositoryResponse>,
-    total: usize,
+pub(crate) struct Page<T> {
+    pub(crate) items: Vec<T>,
+    pub(crate) total: i64,
 }
 
 fn into_response(row: RepositoryRow) -> RepositoryResponse {
@@ -165,20 +190,34 @@ async fn fetch_repository(
     .map_err(|error| database_error(error, "failed to load repository"))
 }
 
-pub(crate) async fn load_repositories(state: &AppState) -> Result<Vec<RepositoryResponse>, ApiError> {
+pub(crate) async fn load_repositories(
+    state: &AppState,
+    query: &ListQuery,
+) -> Result<Page<RepositoryResponse>, ApiError> {
+    let pattern = query.pattern();
     let rows = sqlx::query_as::<_, RepositoryRow>(
-        "SELECT id, name, format, kind, config, created_at FROM repositories ORDER BY name",
+        "SELECT id, name, format, kind, config, created_at FROM repositories \
+         WHERE name LIKE ? ESCAPE '\\' ORDER BY name LIMIT ? OFFSET ?",
     )
+    .bind(&pattern)
+    .bind(query.sql_limit())
+    .bind(query.offset)
     .fetch_all(&state.db)
     .await
     .map_err(|error| database_error(error, "failed to list repositories"))?;
-    Ok(rows.into_iter().map(into_response).collect())
+    let total = sqlx::query_scalar("SELECT count(*) FROM repositories WHERE name LIKE ? ESCAPE '\\'")
+        .bind(&pattern)
+        .fetch_one(&state.db)
+        .await
+        .map_err(|error| database_error(error, "failed to count repositories"))?;
+    Ok(Page { items: rows.into_iter().map(into_response).collect(), total })
 }
 
-async fn list_repositories(State(state): State<AppState>) -> Result<Json<RepositoryList>, ApiError> {
-    let items = load_repositories(&state).await?;
-    let total = items.len();
-    Ok(Json(RepositoryList { items, total }))
+async fn list_repositories(
+    State(state): State<AppState>,
+    Query(query): Query<ListQuery>,
+) -> Result<Json<Page<RepositoryResponse>>, ApiError> {
+    load_repositories(&state, &query).await.map(Json)
 }
 
 async fn create_repository(
@@ -340,11 +379,6 @@ pub(crate) struct CreatedToken {
     pub(crate) token: String,
 }
 
-#[derive(Serialize)]
-struct TokenList {
-    items: Vec<TokenRow>,
-    total: usize,
-}
 
 const TOKEN_SCOPES: [&str; 2] = ["admin", "repository"];
 
@@ -356,19 +390,31 @@ fn generate_token() -> String {
     )
 }
 
-pub(crate) async fn load_tokens(state: &AppState) -> Result<Vec<TokenRow>, ApiError> {
-    sqlx::query_as::<_, TokenRow>(
-        "SELECT id, name, scope, repository_id, created_at FROM auth_tokens ORDER BY name",
+pub(crate) async fn load_tokens(state: &AppState, query: &ListQuery) -> Result<Page<TokenRow>, ApiError> {
+    let pattern = query.pattern();
+    let items = sqlx::query_as::<_, TokenRow>(
+        "SELECT id, name, scope, repository_id, created_at FROM auth_tokens \
+         WHERE name LIKE ? ESCAPE '\\' ORDER BY name LIMIT ? OFFSET ?",
     )
+    .bind(&pattern)
+    .bind(query.sql_limit())
+    .bind(query.offset)
     .fetch_all(&state.db)
     .await
-    .map_err(|error| database_error(error, "failed to list tokens"))
+    .map_err(|error| database_error(error, "failed to list tokens"))?;
+    let total = sqlx::query_scalar("SELECT count(*) FROM auth_tokens WHERE name LIKE ? ESCAPE '\\'")
+        .bind(&pattern)
+        .fetch_one(&state.db)
+        .await
+        .map_err(|error| database_error(error, "failed to count tokens"))?;
+    Ok(Page { items, total })
 }
 
-async fn list_tokens(State(state): State<AppState>) -> Result<Json<TokenList>, ApiError> {
-    let items = load_tokens(&state).await?;
-    let total = items.len();
-    Ok(Json(TokenList { items, total }))
+async fn list_tokens(
+    State(state): State<AppState>,
+    Query(query): Query<ListQuery>,
+) -> Result<Json<Page<TokenRow>>, ApiError> {
+    load_tokens(&state, &query).await.map(Json)
 }
 
 async fn create_token(
@@ -646,6 +692,29 @@ mod tests {
                 .unwrap_or_else(|_| Value::String(String::from_utf8_lossy(&bytes).into_owned()))
         };
         (status, value)
+    }
+
+    #[tokio::test]
+    async fn repository_list_searches_and_pages() {
+        let (_dir, _state, app) = test_app().await;
+        for name in ["b_1", "bx1", "c1"] {
+            let payload = json!({"name": name, "format": "npm", "kind": "hosted"});
+            let (status, _) = send(&app, Method::POST, "/repositories", Some(payload)).await;
+            assert_eq!(status, StatusCode::CREATED);
+        }
+        let names = |body: &Value| -> Vec<String> {
+            body["items"].as_array().unwrap().iter().map(|item| item["name"].as_str().unwrap().to_owned()).collect()
+        };
+
+        let (_, all) = send(&app, Method::GET, "/repositories", None).await;
+        assert_eq!((names(&all).len(), all["total"].clone()), (3, json!(3)));
+
+        // `_` is a literal, not a LIKE wildcard; matching ignores ASCII case.
+        let (_, found) = send(&app, Method::GET, "/repositories?q=B_", None).await;
+        assert_eq!((names(&found), found["total"].clone()), (vec!["b_1".to_owned()], json!(1)));
+
+        let (_, page) = send(&app, Method::GET, "/repositories?limit=1&offset=1", None).await;
+        assert_eq!((names(&page), page["total"].clone()), (vec!["bx1".to_owned()], json!(3)));
     }
 
     #[tokio::test]
