@@ -66,10 +66,10 @@ async fn npm_install_through_proxy() {
 
     let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
     loop {
-        if let Ok(response) = http.get(format!("{base}/health")).send().await {
-            if response.status().is_success() {
-                break;
-            }
+        if let Ok(response) = http.get(format!("{base}/health")).send().await
+            && response.status().is_success()
+        {
+            break;
         }
         assert!(
             tokio::time::Instant::now() < deadline,

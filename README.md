@@ -91,13 +91,14 @@ The named `vectra_data` volume persists both the SQLite database and artifact st
 | `VECTRA_PORT` | `8080` | HTTP port |
 | `VECTRA_STORAGE_PATH` | `./data/blobs` | Blob storage directory |
 | `VECTRA_DATABASE_PATH` | `./data/vectra.db` | SQLite database file |
+| `VECTRA_ALLOW_PRIVATE_UPSTREAMS` | unset | Allow upstreams on private/loopback addresses (internal registries only) |
 | `RUST_LOG` | `info` | Logging filter |
 
 ## Layout
 
 ```text
-src/{main,config,state,api,data_plane,storage,cache,observability,ui}.rs
-migrations/{0001_initial,0002_blob_references,0003_npm_proxy_cache}.sql
+src/{main,config,state,api,data_plane,net,storage,cache,observability,ui}.rs
+migrations/{0001_initial,0002_blob_references,0003_npm_proxy_cache,0004_npm_metadata_variants}.sql
 deployments/compose/docker-compose.yml
 docs/{status,architecture,storage-engine,vectra-technical-specification}.md
 tests/npm_cli.rs
@@ -107,8 +108,8 @@ tests/npm_cli.rs
 
 ## Next implementation steps
 1. Reference-aware garbage collection with a grace period and crash-safe deletion.
-2. DNS-safe upstream resolution and `Accept` forwarding.
-3. Authentication/authorization foundation.
+2. Authentication/authorization foundation.
+3. Upstream resilience: retries, circuit breaking, per-upstream concurrency limits.
 4. Implement Cargo sparse registry and Go GOPROXY, then PyPI adapter.
 
 ## Tests
@@ -125,9 +126,11 @@ packages through the proxy and verifies the blob cache. CI runs it on Node 22.
 
 ## npm Proxy (read-only adapter)
 
-The npm endpoint supports package metadata reads and tarball downloads for exactly one configured npm proxy repository. Repository `config` may contain `{"upstream":{"url":"https://registry.npmjs.org"}}` (or `{"upstream_url":"https://registry.npmjs.org"}`). If no upstream is configured, the public npm registry is used. Non-HTTPS upstreams are rejected, redirects are disabled, and tarball URLs must use the configured upstream host.
+The npm endpoint supports package metadata reads and tarball downloads for exactly one configured npm proxy repository. Repository `config` may contain `{"upstream":{"url":"https://registry.npmjs.org"}}` (or `{"upstream_url":"https://registry.npmjs.org"}`). If no upstream is configured, the public npm registry is used. Non-HTTPS upstreams and upstreams on private or loopback addresses are rejected, redirects are disabled, and tarball URLs must use the configured upstream host and port.
 
-Metadata is cached for five minutes with upstream `ETag` / `Last-Modified` revalidation. Stale metadata is served when the upstream is unavailable or returns a server error. Concurrent misses for the same metadata or tarball key are coalesced with per-key locks. Client metadata responses include a Vectra-generated `ETag` and support `If-None-Match`. Tarballs are streamed into the content-addressed Storage Engine and reused on subsequent requests. Scoped package names are supported. Only `GET` and `HEAD` are accepted.
+Metadata is cached per `Accept` representation (default, full, abbreviated) with upstream `ETag` / `Last-Modified` revalidation. Each response carries `Vary: Accept` and a variant-specific `ETag`. Stale metadata is served when the upstream is unavailable or returns a server error. Concurrent misses for the same metadata or tarball key are coalesced with per-key locks. Client metadata responses include a Vectra-generated `ETag` and support `If-None-Match`. Tarballs are streamed into the content-addressed Storage Engine and reused on subsequent requests. Scoped package names are supported. Only `GET` and `HEAD` are accepted.
+
+Upstream requests go through a dedicated DNS resolver that drops private, loopback, link-local, multicast and documentation addresses, and validates the addresses returned to the connector, which blocks DNS rebinding. Tarball URLs from metadata are accepted only when they use HTTPS, the configured upstream host and port, and no embedded credentials. Set `VECTRA_ALLOW_PRIVATE_UPSTREAMS=1` to relax the address policy when proxying an internal registry.
 
 Tarball URLs in metadata are rewritten to absolute URLs pointing at Vectra. The origin is taken from the request `Host` header and `X-Forwarded-Proto` (default `http`), so a reverse proxy that terminates TLS must forward both headers.
 
@@ -144,4 +147,4 @@ The repository `config.cache` object tunes the metadata cache:
 
 Stale metadata is served after a transport failure or a 5xx response only when `stale_on_error` is enabled. Values are clamped when read from storage and rejected by the repository API when out of range. Tarball responses stay immutable (`max-age=31536000`) because their blob digest cannot change; there is no size-based eviction yet.
 
-This is still not production-complete: size-based eviction is not implemented, DNS pinning / rebinding defenses and a complete SSRF policy are not implemented, upstream tarball host policy is intentionally restrictive, and full npm CLI integration tests remain outstanding. Run `cargo check` and `cargo test` in an environment with stable Rust before deployment.
+This is still not production-complete: size-based eviction is not implemented, the SSRF policy is IP-based without a per-upstream allowlist, upstream retries and circuit breaking are missing, and upstream tarball host policy is intentionally restrictive. Run `cargo check` and `cargo test` in an environment with stable Rust before deployment.

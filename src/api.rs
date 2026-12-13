@@ -172,7 +172,7 @@ async fn create_repository(
     validate_name(name)?;
     validate_format(&input.format)?;
     validate_kind(&input.kind)?;
-    validate_config(&input.config).map_err(unprocessable)?;
+    validate_config(&input.config, state.config.allow_private_upstreams).map_err(unprocessable)?;
 
     let id = uuid::Uuid::new_v4().to_string();
     let config = serde_json::to_string(&input.config)
@@ -234,7 +234,7 @@ async fn update_repository(
     validate_kind(&kind)?;
     let config = match input.config {
         Some(value) => {
-            validate_config(&value).map_err(unprocessable)?;
+            validate_config(&value, state.config.allow_private_upstreams).map_err(unprocessable)?;
             serde_json::to_string(&value).map_err(|_| {
                 api_error(StatusCode::INTERNAL_SERVER_ERROR, "config serialization failed")
             })?
@@ -317,7 +317,7 @@ fn validate_kind(kind: &str) -> Result<(), ApiError> {
     )))
 }
 
-fn validate_config(config: &Value) -> Result<(), String> {
+fn validate_config(config: &Value, allow_private_upstreams: bool) -> Result<(), String> {
     let Value::Object(object) = config else {
         return Err("config must be a JSON object".to_owned());
     };
@@ -326,7 +326,7 @@ fn validate_config(config: &Value) -> Result<(), String> {
             return Err("upstream must be a JSON object".to_owned());
         };
         match upstream.get("url") {
-            Some(Value::String(url)) => validate_upstream_url(url)?,
+            Some(Value::String(url)) => validate_upstream_url(url, allow_private_upstreams)?,
             Some(_) => return Err("upstream.url must be a string".to_owned()),
             None => return Err("upstream.url is required".to_owned()),
         }
@@ -335,7 +335,7 @@ fn validate_config(config: &Value) -> Result<(), String> {
         let Value::String(url) = value else {
             return Err("upstream_url must be a string".to_owned());
         };
-        validate_upstream_url(url)?;
+        validate_upstream_url(url, allow_private_upstreams)?;
     }
     if let Some(cache) = object.get("cache") {
         crate::cache::validate_json(cache)?;
@@ -343,18 +343,16 @@ fn validate_config(config: &Value) -> Result<(), String> {
     Ok(())
 }
 
-fn validate_upstream_url(raw: &str) -> Result<(), String> {
+fn validate_upstream_url(raw: &str, allow_private_upstreams: bool) -> Result<(), String> {
     let url = reqwest::Url::parse(raw).map_err(|error| format!("invalid upstream URL: {error}"))?;
     if url.scheme() != "https" {
         return Err("upstream URL must use https".to_owned());
     }
-    if url.host_str().is_none() {
-        return Err("upstream URL must include a host".to_owned());
-    }
+    let host = url.host_str().ok_or_else(|| "upstream URL must include a host".to_owned())?;
     if !url.username().is_empty() || url.password().is_some() {
         return Err("upstream URL must not contain credentials".to_owned());
     }
-    Ok(())
+    crate::net::ensure_allowed_host(host, allow_private_upstreams)
 }
 
 #[cfg(test)]
@@ -375,6 +373,7 @@ mod tests {
             log_level: "error".to_owned(),
             storage_path: dir.path().join("blobs").to_string_lossy().into_owned(),
             database_path: dir.path().join("vectra.db").to_string_lossy().into_owned(),
+            allow_private_upstreams: false,
         };
         let state = AppState::new(config).await.expect("state");
         (dir, router().with_state(state))
@@ -470,6 +469,16 @@ mod tests {
             (
                 json!({"name": "x", "format": "npm", "kind": "proxy",
                        "config": {"upstream_url": "https://user:pass@registry.npmjs.org"}}),
+                StatusCode::UNPROCESSABLE_ENTITY,
+            ),
+            (
+                json!({"name": "x", "format": "npm", "kind": "proxy",
+                       "config": {"upstream": {"url": "https://10.0.0.5"}}}),
+                StatusCode::UNPROCESSABLE_ENTITY,
+            ),
+            (
+                json!({"name": "x", "format": "npm", "kind": "proxy",
+                       "config": {"upstream": {"url": "https://169.254.169.254"}}}),
                 StatusCode::UNPROCESSABLE_ENTITY,
             ),
             (

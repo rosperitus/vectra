@@ -30,10 +30,10 @@ impl AppState {
 impl AppState {
     pub async fn new(config: Config) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
         let database_path = Path::new(&config.database_path);
-        if let Some(parent) = database_path.parent() {
-            if !parent.as_os_str().is_empty() {
-                tokio::fs::create_dir_all(parent).await?;
-            }
+        if let Some(parent) = database_path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            tokio::fs::create_dir_all(parent).await?;
         }
 
         let options = SqliteConnectOptions::new()
@@ -53,10 +53,12 @@ impl AppState {
         tracing::info!(database = %config.database_path, "SQLite database connected and migrated");
 
         let storage = FilesystemBlobStorage::new(&config.storage_path, db.clone()).await?;
+        let resolver = Arc::new(crate::net::PublicOnlyResolver::new(config.allow_private_upstreams));
         let http = reqwest::Client::builder()
             .connect_timeout(Duration::from_secs(5))
             .timeout(Duration::from_secs(60))
             .redirect(reqwest::redirect::Policy::none())
+            .dns_resolver(resolver)
             .user_agent(concat!("Vectra/", env!("CARGO_PKG_VERSION")))
             .build()?;
         Ok(Self { config: Arc::new(config), db, storage, http, cache_locks: Arc::new(StdMutex::new(HashMap::new())) })

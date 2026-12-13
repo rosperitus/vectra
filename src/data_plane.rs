@@ -13,7 +13,7 @@ use std::io;
 use sha2::Digest;
 use tokio_util::io::{ReaderStream, StreamReader};
 
-use crate::{cache::{CacheConfig, CachePolicy}, state::AppState, storage::StorageError};
+use crate::{cache::{CacheConfig, CachePolicy}, net::ensure_allowed_host, state::AppState, storage::StorageError};
 
 #[derive(Debug, Deserialize)]
 struct RepositoryConfig {
@@ -26,6 +26,52 @@ struct RepositoryConfig {
 #[derive(Debug, Deserialize)]
 struct UpstreamConfig {
     url: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MetadataVariant {
+    Default,
+    Full,
+    Abbreviated,
+}
+
+impl MetadataVariant {
+    fn from_headers(headers: &HeaderMap) -> Self {
+        let Some(value) = headers.get(header::ACCEPT).and_then(|value| value.to_str().ok()) else {
+            return Self::Default;
+        };
+        let value = value.to_ascii_lowercase();
+        if value.contains("application/vnd.npm.install-v1+json") {
+            Self::Abbreviated
+        } else if value.contains("application/json") {
+            Self::Full
+        } else {
+            Self::Default
+        }
+    }
+
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Default => "default",
+            Self::Full => "full",
+            Self::Abbreviated => "abbreviated",
+        }
+    }
+
+    fn upstream_accept(self) -> Option<&'static str> {
+        match self {
+            Self::Default => None,
+            Self::Full => Some("application/json"),
+            Self::Abbreviated => Some("application/vnd.npm.install-v1+json"),
+        }
+    }
+
+    fn content_type(self) -> &'static str {
+        match self {
+            Self::Abbreviated => "application/vnd.npm.install-v1+json",
+            Self::Default | Self::Full => "application/json",
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -42,6 +88,7 @@ struct ProxyRepository {
 
 #[derive(Debug, FromRow)]
 struct CachedMetadata {
+    variant: String,
     metadata_json: String,
     etag: Option<String>,
     last_modified: Option<String>,
@@ -93,7 +140,8 @@ async fn npm_dispatch(
             return response(StatusCode::INTERNAL_SERVER_ERROR, "repository lookup failed");
         }
     };
-    let settings = match parse_settings(&repository.config) {
+    let variant = MetadataVariant::from_headers(&headers);
+    let settings = match parse_settings(&repository.config, state.config.allow_private_upstreams) {
         Ok(settings) => settings,
         Err(error) => {
             tracing::error!(%error, repository_id = %repository.id, "invalid npm repository configuration");
@@ -102,10 +150,10 @@ async fn npm_dispatch(
     };
 
     if let Some(tail) = raw_path.strip_prefix(package_path).and_then(|v| v.strip_prefix("/-/")) {
-        return serve_tarball(&state, &repository, &settings, &package_name, tail, &method).await;
+        return serve_tarball(&state, &repository, &settings, &package_name, tail, &method, variant).await;
     }
 
-    let metadata = match load_metadata(&state, &repository, &settings, &package_name).await {
+    let metadata = match load_metadata(&state, &repository, &settings, &package_name, variant, false).await {
         Ok(value) => value,
         Err(status) => return response(status, "npm upstream request failed"),
     };
@@ -127,12 +175,14 @@ async fn npm_dispatch(
         return Response::builder().status(StatusCode::NOT_MODIFIED)
             .header(header::ETAG, etag)
             .header(header::CACHE_CONTROL, &cache_control)
+            .header(header::VARY, "Accept")
             .body(Body::empty()).unwrap_or_else(|_| Response::new(Body::empty()));
     }
     let builder = Response::builder().status(StatusCode::OK)
-        .header(header::CONTENT_TYPE, "application/vnd.npm.install-v1+json")
+        .header(header::CONTENT_TYPE, variant.content_type())
         .header(header::ETAG, etag)
         .header(header::CACHE_CONTROL, &cache_control)
+        .header(header::VARY, "Accept")
         .header(header::CONTENT_LENGTH, bytes.len().to_string());
     builder.body(if method == Method::HEAD { Body::empty() } else { Body::from(bytes) })
         .unwrap_or_else(|_| response(StatusCode::INTERNAL_SERVER_ERROR, "response build failed"))
@@ -146,21 +196,24 @@ async fn find_npm_proxy(state: &AppState) -> Result<Option<ProxyRepository>, sql
     Ok(rows.into_iter().next())
 }
 
-fn parse_settings(config: &str) -> Result<RepositorySettings, String> {
+fn parse_settings(config: &str, allow_private_upstreams: bool) -> Result<RepositorySettings, String> {
     let parsed: RepositoryConfig = serde_json::from_str(config).map_err(|e| e.to_string())?;
     let raw = parsed.upstream.map(|u| u.url).or(parsed.upstream_url)
         .unwrap_or_else(|| "https://registry.npmjs.org".to_owned());
     let url = reqwest::Url::parse(&raw).map_err(|e| e.to_string())?;
-    if url.scheme() != "https" || url.host_str().is_none() || !url.username().is_empty() || url.password().is_some() {
+    if url.scheme() != "https" || !url.username().is_empty() || url.password().is_some() {
         return Err("upstream must be an HTTPS URL without embedded credentials".into());
     }
+    let host = url.host_str().ok_or_else(|| "upstream must include a host".to_owned())?;
+    ensure_allowed_host(host, allow_private_upstreams)?;
     Ok(RepositorySettings { upstream: url, cache: CachePolicy::from_config(&parsed.cache) })
 }
 
 async fn load_metadata(
     state: &AppState, repo: &ProxyRepository, settings: &RepositorySettings, package: &str,
+    variant: MetadataVariant, search_all_variants: bool,
 ) -> Result<String, StatusCode> {
-    let key = format!("npm:metadata:{}:{}", repo.id, package);
+    let key = format!("npm:metadata:{}:{}:{}", repo.id, variant.as_str(), package);
     let lock = state.cache_lock(&key);
     let _guard = lock.lock().await;
     let policy = settings.cache;
@@ -168,9 +221,18 @@ async fn load_metadata(
     let expires = policy.expires_modifier();
 
     let cached = sqlx::query_as::<_, CachedMetadata>(
-        "SELECT metadata_json, etag, last_modified, CASE WHEN expires_at > strftime('%Y-%m-%dT%H:%M:%fZ','now') THEN 1 ELSE 0 END AS fresh FROM npm_package_cache WHERE repository_id = ? AND package_name = ?"
-    ).bind(&repo.id).bind(package).fetch_optional(&state.db).await
+        "SELECT variant, metadata_json, etag, last_modified, CASE WHEN expires_at > strftime('%Y-%m-%dT%H:%M:%fZ','now') THEN 1 ELSE 0 END AS fresh FROM npm_package_cache WHERE repository_id = ? AND package_name = ? AND variant = ?"
+    ).bind(&repo.id).bind(package).bind(variant.as_str()).fetch_optional(&state.db).await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    // Tarball lookups may reuse metadata cached under a different Accept variant.
+    let cached = if cached.is_none() && search_all_variants {
+        sqlx::query_as::<_, CachedMetadata>(
+            "SELECT variant, metadata_json, etag, last_modified, CASE WHEN expires_at > strftime('%Y-%m-%dT%H:%M:%fZ','now') THEN 1 ELSE 0 END AS fresh FROM npm_package_cache WHERE repository_id = ? AND package_name = ? ORDER BY expires_at DESC LIMIT 1"
+        ).bind(&repo.id).bind(package).fetch_optional(&state.db).await
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+    } else {
+        cached
+    };
     if let Some(value) = cached.as_ref().filter(|v| v.fresh == 1) {
         return Ok(value.metadata_json.clone());
     }
@@ -179,6 +241,9 @@ async fn load_metadata(
     let upstream_path = package.replace('/', "%2F");
     let url = upstream.join(&upstream_path).map_err(|_| StatusCode::BAD_REQUEST)?;
     let mut request = state.http.get(url);
+    if let Some(accept) = variant.upstream_accept() {
+        request = request.header(header::ACCEPT, accept);
+    }
     if let Some(value) = &cached {
         if let Some(etag) = &value.etag { request = request.header(header::IF_NONE_MATCH, etag); }
         if let Some(last_modified) = &value.last_modified { request = request.header(header::IF_MODIFIED_SINCE, last_modified); }
@@ -196,16 +261,18 @@ async fn load_metadata(
     };
     if response.status() == StatusCode::NOT_MODIFIED {
         if let Some(value) = cached {
-            sqlx::query("UPDATE npm_package_cache SET expires_at = strftime('%Y-%m-%dT%H:%M:%fZ','now', ?), updated_at = strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE repository_id = ? AND package_name = ?")
-                .bind(&expires).bind(&repo.id).bind(package).execute(&state.db).await.map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+            sqlx::query("UPDATE npm_package_cache SET expires_at = strftime('%Y-%m-%dT%H:%M:%fZ','now', ?), updated_at = strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE repository_id = ? AND package_name = ? AND variant = ?")
+                .bind(&expires).bind(&repo.id).bind(package).bind(&value.variant).execute(&state.db).await.map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
             return Ok(value.metadata_json);
         }
         return Err(StatusCode::BAD_GATEWAY);
     }
     if response.status() == StatusCode::NOT_FOUND { return Err(StatusCode::NOT_FOUND); }
     if !response.status().is_success() {
-        if response.status().is_server_error() && policy.stale_on_error {
-            if let Some(value) = cached { return Ok(value.metadata_json); }
+        if response.status().is_server_error() && policy.stale_on_error
+            && let Some(value) = cached
+        {
+            return Ok(value.metadata_json);
         }
         return Err(StatusCode::BAD_GATEWAY);
     }
@@ -215,8 +282,8 @@ async fn load_metadata(
     if body.len() > policy.metadata_max_bytes() { return Err(StatusCode::PAYLOAD_TOO_LARGE); }
     let json: Value = serde_json::from_slice(&body).map_err(|_| StatusCode::BAD_GATEWAY)?;
     let raw = serde_json::to_string(&json).map_err(|_| StatusCode::BAD_GATEWAY)?;
-    sqlx::query("INSERT INTO npm_package_cache(repository_id, package_name, metadata_json, etag, last_modified, expires_at) VALUES (?, ?, ?, ?, ?, strftime('%Y-%m-%dT%H:%M:%fZ','now', ?)) ON CONFLICT(repository_id, package_name) DO UPDATE SET metadata_json=excluded.metadata_json, etag=excluded.etag, last_modified=excluded.last_modified, expires_at=excluded.expires_at, updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')")
-        .bind(&repo.id).bind(package).bind(&raw).bind(etag).bind(last_modified).bind(&expires).execute(&state.db).await.map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    sqlx::query("INSERT INTO npm_package_cache(repository_id, package_name, variant, metadata_json, etag, last_modified, expires_at) VALUES (?, ?, ?, ?, ?, ?, strftime('%Y-%m-%dT%H:%M:%fZ','now', ?)) ON CONFLICT(repository_id, package_name, variant) DO UPDATE SET metadata_json=excluded.metadata_json, etag=excluded.etag, last_modified=excluded.last_modified, expires_at=excluded.expires_at, updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')")
+        .bind(&repo.id).bind(package).bind(variant.as_str()).bind(&raw).bind(etag).bind(last_modified).bind(&expires).execute(&state.db).await.map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     Ok(raw)
 }
 
@@ -237,12 +304,11 @@ fn request_base(state: &AppState, headers: &HeaderMap) -> String {
 fn rewrite_tarball_urls(value: &mut Value, package: &str, base: &str) {
     match value {
         Value::Object(map) => {
-            if let Some(Value::String(url)) = map.get_mut("tarball") {
-                if let Ok(parsed) = reqwest::Url::parse(url) {
-                    if let Some(filename) = parsed.path_segments().and_then(|mut s| s.next_back()) {
-                        *url = format!("{base}/npm/{}/-/{}", encode_package_name(package), filename);
-                    }
-                }
+            if let Some(Value::String(url)) = map.get_mut("tarball")
+                && let Ok(parsed) = reqwest::Url::parse(url)
+                && let Some(filename) = parsed.path_segments().and_then(|mut s| s.next_back())
+            {
+                *url = format!("{base}/npm/{}/-/{}", encode_package_name(package), filename);
             }
             for child in map.values_mut() { rewrite_tarball_urls(child, package, base); }
         }
@@ -253,7 +319,7 @@ fn rewrite_tarball_urls(value: &mut Value, package: &str, base: &str) {
 
 async fn serve_tarball(
     state: &AppState, repo: &ProxyRepository, settings: &RepositorySettings,
-    package: &str, filename: &str, method: &Method,
+    package: &str, filename: &str, method: &Method, variant: MetadataVariant,
 ) -> Response<Body> {
     if filename.is_empty() || filename.contains('/') || filename.contains('\\') || filename == "." || filename == ".." {
         return response(StatusCode::BAD_REQUEST, "invalid tarball filename");
@@ -264,20 +330,20 @@ async fn serve_tarball(
     let cached = sqlx::query_as::<_, CachedTarball>(
         "SELECT digest, content_type FROM npm_tarball_cache WHERE repository_id = ? AND package_name = ? AND filename = ?"
     ).bind(&repo.id).bind(package).bind(filename).fetch_optional(&state.db).await;
-    if let Ok(Some(cached)) = cached {
-        if let Ok((metadata, file)) = state.storage.open(&cached.digest).await {
-            return blob_response(file, metadata.size, cached.content_type.as_deref(), method);
-        }
+    if let Ok(Some(cached)) = cached
+        && let Ok((metadata, file)) = state.storage.open(&cached.digest).await
+    {
+        return blob_response(file, metadata.size, cached.content_type.as_deref(), method);
     }
 
-    let raw = match load_metadata(state, repo, settings, package).await {
+    let raw = match load_metadata(state, repo, settings, package, variant, true).await {
         Ok(value) => value,
         Err(status) => return response(status, "unable to load package metadata"),
     };
     let json: Value = match serde_json::from_str(&raw) { Ok(v) => v, Err(_) => return response(StatusCode::BAD_GATEWAY, "invalid package metadata") };
     let Some(url) = find_tarball_url(&json, filename) else { return response(StatusCode::NOT_FOUND, "tarball not found in package metadata"); };
     let target = match reqwest::Url::parse(&url) { Ok(v) => v, Err(_) => return response(StatusCode::BAD_GATEWAY, "invalid upstream tarball URL") };
-    if target.scheme() != "https" || target.host_str() != settings.upstream.host_str() {
+    if !tarball_url_allowed(&settings.upstream, &target) {
         return response(StatusCode::BAD_GATEWAY, "upstream tarball host is not allowed");
     }
     let upstream_response = match state.http.get(target.clone()).send().await { Ok(v) => v, Err(_) => return response(StatusCode::BAD_GATEWAY, "tarball upstream unavailable") };
@@ -304,6 +370,14 @@ async fn serve_tarball(
     }
 }
 
+fn tarball_url_allowed(upstream: &reqwest::Url, target: &reqwest::Url) -> bool {
+    target.scheme() == "https"
+        && target.host_str() == upstream.host_str()
+        && target.port_or_known_default() == upstream.port_or_known_default()
+        && target.username().is_empty()
+        && target.password().is_none()
+}
+
 fn find_tarball_url(value: &Value, filename: &str) -> Option<String> {
     let versions = value.get("versions")?.as_object()?;
     versions.values().find_map(|version| {
@@ -318,7 +392,7 @@ fn blob_response(file: tokio::fs::File, size: i64, content_type: Option<&str>, m
     let mut builder = Response::builder().status(StatusCode::OK)
         .header(header::CONTENT_LENGTH, size.to_string())
         .header(header::CACHE_CONTROL, "public, max-age=31536000, immutable");
-    if let Some(value) = content_type { if let Ok(value) = HeaderValue::from_str(value) { builder = builder.header(header::CONTENT_TYPE, value); } }
+    if let Some(value) = content_type && let Ok(value) = HeaderValue::from_str(value) { builder = builder.header(header::CONTENT_TYPE, value); }
     let body = if *method == Method::HEAD { Body::empty() } else { Body::from_stream(ReaderStream::new(file)) };
     builder.body(body).unwrap_or_else(|_| response(StatusCode::INTERNAL_SERVER_ERROR, "response build failed"))
 }
@@ -365,6 +439,7 @@ mod tests {
     fn parses_cache_policy_and_defaults() {
         let settings = parse_settings(
             r#"{"cache":{"metadata_ttl_seconds":30,"metadata_max_bytes":2048,"client_max_age_seconds":5,"stale_on_error":false}}"#,
+            false,
         )
         .expect("settings");
         assert_eq!(settings.upstream.as_str(), "https://registry.npmjs.org/");
@@ -374,7 +449,7 @@ mod tests {
         assert!(!settings.cache.stale_on_error);
         assert_eq!(settings.cache.expires_modifier(), "+30 seconds");
 
-        let defaults = parse_settings("{}").expect("defaults");
+        let defaults = parse_settings("{}", false).expect("defaults");
         assert_eq!(defaults.cache.metadata_ttl_seconds, 300);
         assert_eq!(defaults.cache.client_max_age_seconds, 60);
         assert!(defaults.cache.stale_on_error);
@@ -382,7 +457,35 @@ mod tests {
 
     #[test]
     fn rejects_insecure_upstream() {
-        assert!(parse_settings(r#"{"upstream":{"url":"http://registry.npmjs.org"}}"#).is_err());
-        assert!(parse_settings(r#"{"upstream_url":"https://user:pass@registry.npmjs.org"}"#).is_err());
+        assert!(parse_settings(r#"{"upstream":{"url":"http://registry.npmjs.org"}}"#, false).is_err());
+        assert!(parse_settings(r#"{"upstream_url":"https://user:pass@registry.npmjs.org"}"#, false).is_err());
+        assert!(parse_settings(r#"{"upstream":{"url":"https://10.0.0.5"}}"#, false).is_err());
+        assert!(parse_settings(r#"{"upstream":{"url":"https://169.254.169.254"}}"#, false).is_err());
+        assert!(parse_settings(r#"{"upstream":{"url":"https://10.0.0.5"}}"#, true).is_ok());
+    }
+
+    #[test]
+    fn classifies_metadata_variants() {
+        let mut headers = HeaderMap::new();
+        assert_eq!(MetadataVariant::from_headers(&headers), MetadataVariant::Default);
+        headers.insert(header::ACCEPT, HeaderValue::from_static("application/vnd.npm.install-v1+json"));
+        assert_eq!(MetadataVariant::from_headers(&headers), MetadataVariant::Abbreviated);
+        headers.insert(header::ACCEPT, HeaderValue::from_static("application/json"));
+        assert_eq!(MetadataVariant::from_headers(&headers), MetadataVariant::Full);
+        headers.insert(header::ACCEPT, HeaderValue::from_static("*/*"));
+        assert_eq!(MetadataVariant::from_headers(&headers), MetadataVariant::Default);
+        assert_eq!(MetadataVariant::Abbreviated.content_type(), "application/vnd.npm.install-v1+json");
+        assert_eq!(MetadataVariant::Full.content_type(), "application/json");
+    }
+
+    #[test]
+    fn tarball_url_policy_checks_scheme_host_port_and_credentials() {
+        let upstream = reqwest::Url::parse("https://registry.npmjs.org").expect("upstream");
+        let allowed = |url: &str| tarball_url_allowed(&upstream, &reqwest::Url::parse(url).expect("url"));
+        assert!(allowed("https://registry.npmjs.org/pkg/-/pkg-1.0.0.tgz"));
+        assert!(!allowed("https://registry.npmjs.org:8443/pkg/-/pkg-1.0.0.tgz"));
+        assert!(!allowed("http://registry.npmjs.org/pkg/-/pkg-1.0.0.tgz"));
+        assert!(!allowed("https://user@registry.npmjs.org/pkg/-/pkg-1.0.0.tgz"));
+        assert!(!allowed("https://evil.example/pkg/-/pkg-1.0.0.tgz"));
     }
 }

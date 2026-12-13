@@ -76,46 +76,43 @@ pub fn validate_json(value: &Value) -> Result<(), String> {
         return Err("cache must be a JSON object".to_owned());
     };
 
-    if let Some(raw) = object.get("metadata_ttl_seconds") {
-        if raw
+    if let Some(raw) = object.get("metadata_ttl_seconds")
+        && raw
             .as_u64()
             .filter(|value| *value <= MAX_METADATA_TTL_SECONDS)
             .is_none()
-        {
-            return Err(format!(
-                "cache.metadata_ttl_seconds must be an integer between 0 and {MAX_METADATA_TTL_SECONDS}"
-            ));
-        }
+    {
+        return Err(format!(
+            "cache.metadata_ttl_seconds must be an integer between 0 and {MAX_METADATA_TTL_SECONDS}"
+        ));
     }
 
-    if let Some(raw) = object.get("metadata_max_bytes") {
-        if raw
+    if let Some(raw) = object.get("metadata_max_bytes")
+        && raw
             .as_u64()
             .filter(|value| (MIN_METADATA_MAX_BYTES..=MAX_METADATA_MAX_BYTES).contains(value))
             .is_none()
-        {
-            return Err(format!(
-                "cache.metadata_max_bytes must be an integer between {MIN_METADATA_MAX_BYTES} and {MAX_METADATA_MAX_BYTES}"
-            ));
-        }
+    {
+        return Err(format!(
+            "cache.metadata_max_bytes must be an integer between {MIN_METADATA_MAX_BYTES} and {MAX_METADATA_MAX_BYTES}"
+        ));
     }
 
-    if let Some(raw) = object.get("client_max_age_seconds") {
-        if raw
+    if let Some(raw) = object.get("client_max_age_seconds")
+        && raw
             .as_u64()
             .filter(|value| *value <= MAX_CLIENT_MAX_AGE_SECONDS)
             .is_none()
-        {
-            return Err(format!(
-                "cache.client_max_age_seconds must be an integer between 0 and {MAX_CLIENT_MAX_AGE_SECONDS}"
-            ));
-        }
+    {
+        return Err(format!(
+            "cache.client_max_age_seconds must be an integer between 0 and {MAX_CLIENT_MAX_AGE_SECONDS}"
+        ));
     }
 
-    if let Some(raw) = object.get("stale_on_error") {
-        if !raw.is_boolean() {
-            return Err("cache.stale_on_error must be a boolean".to_owned());
-        }
+    if let Some(raw) = object.get("stale_on_error")
+        && !raw.is_boolean()
+    {
+        return Err("cache.stale_on_error must be a boolean".to_owned());
     }
 
     Ok(())

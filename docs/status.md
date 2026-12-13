@@ -3,9 +3,10 @@
 Living document: what is implemented, what is verified, and what comes next.
 Update it whenever a milestone lands.
 
-- Last updated: 2026-12-12
+- Last updated: 2026-12-13
 - Branch: `main`
-- Recent commits: `a340b97` initial scaffold, `d53e505` npm proxy adapter
+- Recent commits: `e7c3406` npm CLI e2e and CI, plus upstream hardening and
+  `Accept`-variant caching on top
 
 ## Summary
 
@@ -21,7 +22,8 @@ PyPI, Go and Cargo routes are still HTTP 501 placeholders.
 - [x] Tokio + Axum HTTP server with graceful shutdown (Ctrl-C and SIGTERM)
 - [x] Route tree: `/`, `/health`, `/ready`, `/metrics`, `/api/v1/*`, protocol prefixes
 - [x] SQLite via SQLx with WAL, foreign keys, busy timeout, automatic migrations
-- [x] Migrations `0001_initial`, `0002_blob_references`, `0003_npm_proxy_cache`
+- [x] Migrations `0001_initial`, `0002_blob_references`, `0003_npm_proxy_cache`,
+  `0004_npm_metadata_variants`
 - [x] Prometheus metrics endpoint and structured logging (`RUST_LOG`)
 - [x] Repository management API: list, create, get, update and delete with validation
 - [x] CI workflow: locked check and tests on push/PR, plus an npm end-to-end job
@@ -47,10 +49,16 @@ PyPI, Go and Cargo routes are still HTTP 501 placeholders.
 - [x] Absolute tarball URLs built from `Host` and `X-Forwarded-Proto`
 - [x] Path traversal rejection, configurable metadata byte cap, redirects disabled
 - [x] HTTPS-only upstream with no embedded credentials
+- [x] Metadata cached per `Accept` variant (default, full, abbreviated) with `Vary: Accept`
+- [x] `Accept` forwarded upstream for full and abbreviated metadata
+- [x] DNS resolver rejects private, loopback, link-local and special-use addresses
+- [x] Tarball URL policy checks scheme, host, port and credentials
+- [x] `VECTRA_ALLOW_PRIVATE_UPSTREAMS` escape hatch for internal registries
 
 ### Verification performed
-- `cargo build`, `cargo check`, `cargo test` pass; 14 unit tests green
-  (3 storage, 5 npm adapter, 3 cache policy, 3 repository API)
+- `cargo build`, `cargo check`, `cargo test` pass; 19 unit tests green
+  (3 storage, 7 npm adapter, 3 cache policy, 3 upstream network policy,
+  3 repository API) plus one gated npm CLI end-to-end test
 - Real upstream `registry.npmjs.org`: metadata 200, `If-None-Match` 304,
   unknown package 404, `POST` 405, `../etc/passwd` 400, scoped package 200
 - Real `npm install left-pad` and `npm install @isaacs/string-locale-compare`
@@ -65,6 +73,13 @@ PyPI, Go and Cargo routes are still HTTP 501 placeholders.
 - npm CLI integration test (`VECTRA_NPM_E2E=1 cargo test --test npm_cli`)
   installs `left-pad` and a scoped package, validates the 304 ETag path and
   asserts two cached tarballs and blobs
+- Full and abbreviated metadata are cached under separate variants and returned
+  with the matching `Content-Type`, `Vary: Accept` and a variant `ETag`
+- An upstream URL pointing at a literal private address is rejected with 422;
+  a hostname that resolves to loopback fails at fetch time with 502;
+  `VECTRA_ALLOW_PRIVATE_UPSTREAMS=1` accepts it again
+- A tarball URL that changes host, port or carries credentials is rejected with
+  502 instead of being fetched
 
 ## Known limitations and gaps
 
@@ -73,7 +88,7 @@ PyPI, Go and Cargo routes are still HTTP 501 placeholders.
 | Database | SQLite only; the specification targets PostgreSQL for clustered deployments |
 | Auth | No authentication or RBAC; adapters are unauthenticated |
 | Cache | Metadata TTL, byte cap and client max-age are configurable; no size-based eviction or shared cache engine |
-| npm | No `Accept` forwarding (full metadata fetched), no DNS pinning/rebinding defense, tarball host check ignores the port |
+| SSRF | IP-based egress filtering only: no allowlist per upstream, no proxy/egress firewall, and the private-address check can be disabled process-wide |
 | npm | Exactly one npm proxy repository supported; a second one yields 503 |
 | Deletion | No physical deletion or GC; audit is read-only |
 | Protocols | PyPI, Go GOPROXY and Cargo still return 501 |
@@ -84,11 +99,11 @@ PyPI, Go and Cargo routes are still HTTP 501 placeholders.
 ## Next steps
 
 ### P1 — reliability and security
-1. Harden upstream fetches: pin resolved addresses against DNS rebinding,
-   include the port in the tarball host policy, forward `Accept`.
-2. Authentication/authorization foundation (tokens, repository-scoped access).
-3. Reference-aware garbage collection with grace period and a crash-safe
+1. Authentication/authorization foundation (tokens, repository-scoped access).
+2. Reference-aware garbage collection with grace period and a crash-safe
    reconciliation worker covering both `blob_references` and `artifacts`.
+3. Upstream resilience: retries with jitter, circuit breaking and per-upstream
+   concurrency limits.
 
 ### P2 — protocol coverage
 4. PyPI Proxy (metadata + files), then Cargo Sparse Registry/publishing.
