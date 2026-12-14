@@ -176,16 +176,36 @@ async fn set_yanked(state: &AppState, repository_id: &str, name: &str, version: 
     }
 }
 
-async fn download(state: &AppState, repository_id: &str, name: &str, version: &str, method: &Method) -> Response<Body> {
-    let digest = sqlx::query_scalar::<_, String>(
+/// Digest of a published crate version, or `None` when this repository does
+/// not have it. Group repositories use it to read hosted members.
+pub(crate) async fn crate_digest(
+    state: &AppState, repository_id: &str, name: &str, version: &str,
+) -> Result<Option<String>, sqlx::Error> {
+    sqlx::query_scalar::<_, String>(
         "SELECT digest FROM cargo_hosted_versions WHERE repository_id = ? AND name = ? AND version = ?",
     )
     .bind(repository_id)
     .bind(name)
     .bind(version)
     .fetch_optional(&state.db)
-    .await;
-    let digest = match digest {
+    .await
+}
+
+/// Whether the repository published any version of `name`; a group uses this
+/// to let hosted members shadow proxy members for a crate name.
+pub(crate) async fn has_crate(state: &AppState, repository_id: &str, name: &str) -> Result<bool, sqlx::Error> {
+    let found = sqlx::query_scalar::<_, i64>(
+        "SELECT EXISTS(SELECT 1 FROM cargo_hosted_versions WHERE repository_id = ? AND name = ?)",
+    )
+    .bind(repository_id)
+    .bind(name)
+    .fetch_one(&state.db)
+    .await?;
+    Ok(found != 0)
+}
+
+async fn download(state: &AppState, repository_id: &str, name: &str, version: &str, method: &Method) -> Response<Body> {
+    let digest = match crate_digest(state, repository_id, name, version).await {
         Ok(Some(digest)) => digest,
         Ok(None) => return cargo_error(StatusCode::NOT_FOUND, "crate version not found"),
         Err(error) => return database_failure(error),
@@ -201,7 +221,7 @@ async fn download(state: &AppState, repository_id: &str, name: &str, version: &s
 
 /// The index file for `name`: one line per version in publication order,
 /// with the current yank state. `None` when nothing was published.
-async fn render_index(state: &AppState, repository_id: &str, name: &str) -> Result<Option<String>, sqlx::Error> {
+pub(crate) async fn render_index(state: &AppState, repository_id: &str, name: &str) -> Result<Option<String>, sqlx::Error> {
     let rows = sqlx::query_as::<_, (String, bool)>(
         "SELECT index_entry, yanked FROM cargo_hosted_versions WHERE repository_id = ? AND name = ? \
          ORDER BY published_at, rowid",

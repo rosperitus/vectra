@@ -12,6 +12,9 @@ use crate::state::AppState;
 
 const REPOSITORY_FORMATS: [&str; 4] = ["npm", "pypi", "go", "cargo"];
 const REPOSITORY_KINDS: [&str; 3] = ["proxy", "hosted", "group"];
+/// A group fans a read out to its members; more would make one request fan out
+/// unboundedly.
+const MAX_GROUP_MEMBERS: usize = 32;
 
 #[derive(Serialize)]
 pub struct HealthResponse {
@@ -103,11 +106,11 @@ pub(crate) struct CreateRepository {
 }
 
 #[derive(Deserialize)]
-struct UpdateRepository {
-    name: Option<String>,
-    format: Option<String>,
-    kind: Option<String>,
-    config: Option<Value>,
+pub(crate) struct UpdateRepository {
+    pub(crate) name: Option<String>,
+    pub(crate) format: Option<String>,
+    pub(crate) kind: Option<String>,
+    pub(crate) config: Option<Value>,
 }
 
 fn empty_config() -> Value {
@@ -240,6 +243,7 @@ pub(crate) async fn insert_repository(
     validate_reserved(name, &input.format)?;
     validate_kind(&input.kind)?;
     validate_config(&input.config, state.config.allow_private_upstreams).map_err(unprocessable)?;
+    validate_group(state, None, &input.format, &input.kind, &input.config).await?;
 
     let id = uuid::Uuid::new_v4().to_string();
     let config = serde_json::to_string(&input.config)
@@ -280,16 +284,39 @@ async fn get_repository(
     Ok(Json(into_response(row)))
 }
 
-async fn update_repository(
+pub(crate) async fn update_repository(
     State(state): State<AppState>,
     Path(id): Path<String>,
     Json(input): Json<UpdateRepository>,
 ) -> Result<Json<RepositoryResponse>, ApiError> {
+    apply_update(&state, &id, input).await.map(Json)
+}
+
+/// Replaces a group's member list; used by the admin UI member form.
+pub(crate) async fn set_group_members(
+    state: &AppState,
+    id: &str,
+    members: Vec<String>,
+) -> Result<(), ApiError> {
+    let input = UpdateRepository {
+        name: None,
+        format: None,
+        kind: None,
+        config: Some(serde_json::json!({ "members": members })),
+    };
+    apply_update(state, id, input).await.map(|_| ())
+}
+
+async fn apply_update(
+    state: &AppState,
+    id: &str,
+    input: UpdateRepository,
+) -> Result<RepositoryResponse, ApiError> {
     if input.name.is_none() && input.format.is_none() && input.kind.is_none() && input.config.is_none() {
         return Err(unprocessable("no fields to update".to_owned()));
     }
 
-    let existing = fetch_repository(&state, &id)
+    let existing = fetch_repository(state, id)
         .await?
         .ok_or_else(|| api_error(StatusCode::NOT_FOUND, "repository not found"))?;
 
@@ -301,14 +328,13 @@ async fn update_repository(
     validate_reserved(name.trim(), &format)?;
     validate_kind(&kind)?;
     let config = match input.config {
-        Some(value) => {
-            validate_config(&value, state.config.allow_private_upstreams).map_err(unprocessable)?;
-            serde_json::to_string(&value).map_err(|_| {
-                api_error(StatusCode::INTERNAL_SERVER_ERROR, "config serialization failed")
-            })?
-        }
-        None => existing.config,
+        Some(value) => value,
+        None => serde_json::from_str(&existing.config).unwrap_or_else(|_| empty_config()),
     };
+    validate_config(&config, state.config.allow_private_upstreams).map_err(unprocessable)?;
+    validate_group(state, Some(&existing.id), &format, &kind, &config).await?;
+    let config = serde_json::to_string(&config)
+        .map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "config serialization failed"))?;
 
     let result = sqlx::query(
         "UPDATE repositories SET name = ?, format = ?, kind = ?, config = ? WHERE id = ?",
@@ -317,7 +343,7 @@ async fn update_repository(
     .bind(&format)
     .bind(&kind)
     .bind(&config)
-    .bind(&id)
+    .bind(id)
     .execute(&state.db)
     .await;
 
@@ -329,10 +355,10 @@ async fn update_repository(
         Err(error) => return Err(database_error(error, "failed to update repository")),
     }
 
-    let row = fetch_repository(&state, &id)
+    let row = fetch_repository(state, id)
         .await?
         .ok_or_else(|| api_error(StatusCode::INTERNAL_SERVER_ERROR, "updated repository is missing"))?;
-    Ok(Json(into_response(row)))
+    Ok(into_response(row))
 }
 
 async fn delete_repository(
@@ -682,6 +708,79 @@ fn validate_config(config: &Value, allow_private_upstreams: bool) -> Result<(), 
     }
     if let Some(cache) = object.get("cache") {
         crate::cache::validate_json(cache)?;
+    }
+    Ok(())
+}
+
+/// Groups read from an ordered list of repositories of their own format. The
+/// members are checked here rather than in [`validate_config`] because they
+/// need the database: existence, format, nesting and duplicates.
+async fn validate_group(
+    state: &AppState,
+    id: Option<&str>,
+    format: &str,
+    kind: &str,
+    config: &Value,
+) -> Result<(), ApiError> {
+    let members = config.get("members");
+    if kind != "group" {
+        if members.is_some() {
+            return Err(unprocessable("config.members is only valid for group repositories".to_owned()));
+        }
+        return Ok(());
+    }
+    if format == "go" {
+        return Err(unprocessable("Go repositories cannot be grouped yet".to_owned()));
+    }
+    if config.get("upstream").is_some() || config.get("upstream_url").is_some() {
+        return Err(unprocessable("a group reads from its members; remove upstream".to_owned()));
+    }
+    let Some(Value::Array(items)) = members else {
+        return Err(unprocessable(
+            "groups need config.members: an ordered array of repository ids".to_owned(),
+        ));
+    };
+    if items.is_empty() {
+        return Err(unprocessable("config.members must not be empty".to_owned()));
+    }
+    if items.len() > MAX_GROUP_MEMBERS {
+        return Err(unprocessable(format!(
+            "config.members may list at most {MAX_GROUP_MEMBERS} repositories"
+        )));
+    }
+    let mut ids: Vec<&str> = Vec::with_capacity(items.len());
+    for item in items {
+        let Value::String(member) = item else {
+            return Err(unprocessable("config.members must contain repository ids as strings".to_owned()));
+        };
+        if member.is_empty() {
+            return Err(unprocessable("config.members must not contain empty ids".to_owned()));
+        }
+        if Some(member.as_str()) == id {
+            return Err(unprocessable("a group cannot contain itself".to_owned()));
+        }
+        if ids.contains(&member.as_str()) {
+            return Err(unprocessable(format!("config.members lists '{member}' twice")));
+        }
+        ids.push(member);
+    }
+    for member in ids {
+        let row = sqlx::query_as::<_, (String, String)>("SELECT format, kind FROM repositories WHERE id = ?")
+            .bind(member)
+            .fetch_optional(&state.db)
+            .await
+            .map_err(|error| database_error(error, "failed to validate group member"))?;
+        let Some((member_format, member_kind)) = row else {
+            return Err(unprocessable(format!("member '{member}' does not exist")));
+        };
+        if member_format != format {
+            return Err(unprocessable(format!(
+                "member '{member}' is a {member_format} repository, not {format}"
+            )));
+        }
+        if member_kind == "group" {
+            return Err(unprocessable(format!("member '{member}' is a group; groups cannot be nested")));
+        }
     }
     Ok(())
 }
@@ -1265,5 +1364,68 @@ mod tests {
         assert_eq!(status, StatusCode::OK, "body: {released}");
         assert_eq!(released["collection_paused"], false);
         assert!(!state.backup.collection_paused());
+    }
+
+    #[tokio::test]
+    async fn groups_validate_members() {
+        let (_dir, _state, app) = test_app().await;
+        let create = |payload: serde_json::Value| async {
+            send(&app, Method::POST, "/repositories", Some(payload)).await
+        };
+        let (_, proxy) = create(json!({"name": "npmjs", "format": "npm", "kind": "proxy"})).await;
+        let proxy_id = proxy["id"].as_str().unwrap().to_owned();
+        let (_, hosted) = create(json!({"name": "internal", "format": "npm", "kind": "hosted"})).await;
+        let hosted_id = hosted["id"].as_str().unwrap().to_owned();
+        let (_, pypi) = create(json!({"name": "pypi-index", "format": "pypi", "kind": "proxy"})).await;
+        let pypi_id = pypi["id"].as_str().unwrap().to_owned();
+
+        let (status, group) = create(json!({
+            "name": "all", "format": "npm", "kind": "group",
+            "config": {"members": [hosted_id, proxy_id]}
+        }))
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "body: {group}");
+        assert_eq!(group["kind"], "group");
+        assert_eq!(group["config"]["members"], json!([hosted_id, proxy_id]));
+        let group_id = group["id"].as_str().unwrap().to_owned();
+
+        let cases = [
+            json!({"name": "empty", "format": "npm", "kind": "group", "config": {"members": []}}),
+            json!({"name": "missing", "format": "npm", "kind": "group", "config": {"members": ["nope"]}}),
+            json!({"name": "other-format", "format": "npm", "kind": "group", "config": {"members": [pypi_id]}}),
+            json!({"name": "nested", "format": "npm", "kind": "group", "config": {"members": [group_id]}}),
+            json!({"name": "dupe", "format": "npm", "kind": "group", "config": {"members": [proxy_id, proxy_id]}}),
+            json!({"name": "go-group", "format": "go", "kind": "group", "config": {"members": [proxy_id]}}),
+            json!({"name": "upstream", "format": "npm", "kind": "group",
+                   "config": {"members": [proxy_id], "upstream": {"url": "https://registry.npmjs.org"}}}),
+            json!({"name": "not-a-group", "format": "npm", "kind": "proxy", "config": {"members": [proxy_id]}}),
+            json!({"name": "wrong-type", "format": "npm", "kind": "group", "config": {"members": [1]}}),
+            json!({"name": "no-members", "format": "npm", "kind": "group", "config": {}}),
+        ];
+        for payload in cases {
+            let (status, body) = create(payload.clone()).await;
+            assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "payload: {payload}, body: {body}");
+        }
+
+        let (status, _) = send(
+            &app, Method::PATCH, &format!("/repositories/{group_id}"),
+            Some(json!({"config": {"members": [group_id]}})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "a group cannot contain itself");
+
+        let (status, _) = send(
+            &app, Method::PATCH, &format!("/repositories/{group_id}"), Some(json!({"kind": "hosted"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "members are only valid on groups");
+
+        let (status, updated) = send(
+            &app, Method::PATCH, &format!("/repositories/{group_id}"),
+            Some(json!({"config": {"members": [proxy_id]}})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "body: {updated}");
+        assert_eq!(updated["config"]["members"], json!([proxy_id]));
     }
 }

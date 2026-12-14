@@ -81,7 +81,7 @@ struct RepositorySettings {
     cache: CachePolicy,
 }
 
-#[derive(Debug, FromRow)]
+#[derive(Clone, Debug, FromRow)]
 pub(crate) struct RepositoryRecord {
     pub(crate) id: String,
     pub(crate) kind: String,
@@ -129,17 +129,25 @@ async fn npm_dispatch(
     if raw_path.is_empty() || raw_path.contains('\\') || raw_path.split('/').any(|p| p == "." || p == "..") {
         return response(StatusCode::BAD_REQUEST, "invalid npm registry path");
     }
-    let package_path = raw_path.split("/-/").next().unwrap_or(raw_path);
+    // `/npm/<repository>/...` addresses a repository by name; a bare
+    // `/npm/<package>` or a scoped `/npm/@scope/name` uses the single proxy.
+    let (named, package_raw) = split_named_route(raw_path);
+    let package_path = package_raw.split("/-/").next().unwrap_or(package_raw);
     let package_name = match decode_package_name(package_path) {
         Some(value) => value,
         None => return response(StatusCode::BAD_REQUEST, "invalid package name"),
     };
 
-    let repository = match find_single_proxy(&state, "npm").await {
-        Ok(Some(repo)) => repo,
+    let lookup = match named {
+        Some(name) => find_named(&state, "npm", name).await,
+        None => find_single_proxy(&state, "npm").await,
+    };
+    let repository = match lookup {
+        Ok(Some(repository)) => repository,
+        Ok(None) if named.is_some() => return response(StatusCode::NOT_FOUND, "no npm repository by that name"),
         Ok(None) => return response(StatusCode::SERVICE_UNAVAILABLE, "no enabled npm proxy repository configured"),
         Err(error) => {
-            tracing::error!(%error, "failed to resolve npm proxy repository");
+            tracing::error!(%error, "failed to resolve npm repository");
             return response(StatusCode::INTERNAL_SERVER_ERROR, "repository lookup failed");
         }
     };
@@ -147,24 +155,142 @@ async fn npm_dispatch(
     if let Err(error) = crate::auth::guard_repository(&state, &headers, &repository.id).await {
         return error;
     }
-    let settings = match parse_settings(&repository.config, state.config.allow_private_upstreams) {
-        Ok(settings) => settings,
-        Err(error) => {
-            tracing::error!(%error, repository_id = %repository.id, "invalid npm repository configuration");
-            return response(StatusCode::BAD_GATEWAY, "invalid npm repository configuration");
-        }
+    if repository.kind == "hosted" {
+        return response(StatusCode::NOT_IMPLEMENTED, "hosted npm repositories are not supported yet");
+    }
+    let sources = match read_sources(&state, &repository, "npm").await {
+        Ok(sources) if !sources.is_empty() => sources,
+        Ok(_) => return response(StatusCode::NOT_FOUND, "npm group has no usable members"),
+        Err(status) => return response(status, "repository lookup failed"),
     };
-
-    if let Some(tail) = raw_path.strip_prefix(package_path).and_then(|v| v.strip_prefix("/-/")) {
-        return serve_tarball(&state, &repository, &settings, &package_name, tail, &method, variant).await;
+    // npm has no hosted kind yet, so only proxies can serve reads. Settings are
+    // parsed once and reused for metadata and tarballs.
+    let mut proxies = Vec::with_capacity(sources.len());
+    for source in sources.iter().filter(|source| source.kind == "proxy") {
+        match parse_settings(&source.config, state.config.allow_private_upstreams) {
+            Ok(settings) => proxies.push((source.clone(), settings)),
+            Err(error) => {
+                tracing::error!(%error, repository_id = %source.id, "invalid npm repository configuration");
+                return response(StatusCode::BAD_GATEWAY, "invalid npm repository configuration");
+            }
+        }
+    }
+    if proxies.is_empty() {
+        return response(StatusCode::NOT_IMPLEMENTED, "no readable npm member: hosted npm repositories are not supported yet");
     }
 
-    let base = request_base(&state, &headers);
-    match prepared_metadata(&state, &repository, &settings, &package_name, variant, base).await {
-        Ok(document) => {
-            prepared_response(&headers, &method, variant.content_type(), &document, settings.cache.client_max_age_seconds)
-        }
+    // Named routes rewrite tarballs below their own prefix so a client keeps
+    // talking to the same repository.
+    let base = format!(
+        "{}/npm{}",
+        request_base(&state, &headers),
+        named.map(|name| format!("/{name}")).unwrap_or_default()
+    );
+    if let Some(tail) = package_raw.strip_prefix(package_path).and_then(|v| v.strip_prefix("/-/")) {
+        return serve_tarball_from_sources(&state, &proxies, &package_name, tail, &method, variant).await;
+    }
+
+    let max_age = proxies
+        .iter()
+        .map(|(_, settings)| settings.cache.client_max_age_seconds)
+        .min()
+        .unwrap_or(0);
+    let merged = load_group_metadata(&state, &proxies, &package_name, variant, false);
+    match prepared_metadata(&state, &repository.id, &package_name, variant, &base, merged).await {
+        Ok(document) => prepared_response(&headers, &method, variant.content_type(), &document, max_age),
         Err(status) => response(status, "npm upstream request failed"),
+    }
+}
+
+/// Splits an npm path into an optional repository name and the package path.
+/// A scoped package starts with `@`, and a tarball path has `-/` as its second
+/// segment; both belong to the unnamed route. Unscoped packages never contain
+/// a slash, so anything else is `/npm/<repository>/<package>`.
+fn split_named_route(raw: &str) -> (Option<&str>, &str) {
+    match raw.split_once('/') {
+        Some((name, rest)) if !name.starts_with('@') && !rest.starts_with("-/") => (Some(name), rest),
+        _ => (None, raw),
+    }
+}
+
+/// Package metadata merged from every member that has the package. Members are
+/// already ordered hosted-first; every entry of `versions`, `dist-tags` and
+/// `time` keeps the value from the first member that has it.
+async fn load_group_metadata(
+    state: &AppState,
+    sources: &[(RepositoryRecord, RepositorySettings)],
+    package: &str,
+    variant: MetadataVariant,
+    search_all_variants: bool,
+) -> Result<(String, Duration), StatusCode> {
+    let mut documents = Vec::new();
+    let mut first_error = None;
+    for (repository, settings) in sources {
+        match load_metadata(state, repository, settings, package, variant, search_all_variants).await {
+            Ok((raw, fresh_for)) => documents.push((raw, fresh_for)),
+            Err(StatusCode::NOT_FOUND) => {}
+            Err(status) => {
+                first_error.get_or_insert(status);
+            }
+        }
+    }
+    if documents.is_empty() {
+        return Err(first_error.unwrap_or(StatusCode::NOT_FOUND));
+    }
+    merge_metadata(documents)
+}
+
+fn merge_metadata(documents: Vec<(String, Duration)>) -> Result<(String, Duration), StatusCode> {
+    let mut documents = documents.into_iter();
+    let (first, mut fresh_for) = documents.next().ok_or(StatusCode::NOT_FOUND)?;
+    let mut merged: Value = serde_json::from_str(&first).map_err(|_| StatusCode::BAD_GATEWAY)?;
+    for (raw, member_fresh) in documents {
+        let other: Value = serde_json::from_str(&raw).map_err(|_| StatusCode::BAD_GATEWAY)?;
+        for key in ["versions", "dist-tags", "time"] {
+            let Some(other) = other.get(key).and_then(Value::as_object) else { continue };
+            let target = merged
+                .as_object_mut()
+                .ok_or(StatusCode::BAD_GATEWAY)?
+                .entry(key)
+                .or_insert_with(|| Value::Object(Default::default()));
+            if let Some(target) = target.as_object_mut() {
+                for (name, value) in other {
+                    target.entry(name.clone()).or_insert_with(|| value.clone());
+                }
+            }
+        }
+        fresh_for = fresh_for.min(member_fresh);
+    }
+    serde_json::to_string(&merged)
+        .map(|raw| (raw, fresh_for))
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
+}
+
+/// Serves a tarball from the first member that has it. A member answering
+/// `404` is passed over; other failures are remembered and reported only when
+/// no member could serve, so one broken member does not hide the others.
+async fn serve_tarball_from_sources(
+    state: &AppState,
+    sources: &[(RepositoryRecord, RepositorySettings)],
+    package: &str,
+    filename: &str,
+    method: &Method,
+    variant: MetadataVariant,
+) -> Response<Body> {
+    let mut first_error = None;
+    for (repository, settings) in sources {
+        let served = serve_tarball(state, repository, settings, package, filename, method, variant).await;
+        match served.status() {
+            StatusCode::NOT_FOUND => {}
+            StatusCode::OK => return served,
+            status => {
+                first_error.get_or_insert(status);
+            }
+        }
+    }
+    match first_error {
+        Some(status) => response(status, "tarball could not be loaded from any member"),
+        None => response(StatusCode::NOT_FOUND, "tarball not found"),
     }
 }
 
@@ -235,14 +361,14 @@ impl PreparedCache {
 }
 
 /// The prepared metadata document for `package`, from memory while its cache
-/// row is fresh, otherwise rebuilt from [`load_metadata`]. The key includes
-/// the request base, which comes from the `Host` header; the budget bounds
-/// what varied hosts can make it hold.
+/// row is fresh, otherwise built from `fetch` (which reads one repository or
+/// merges a group's members). The key includes the request base, which comes
+/// from the `Host` header; the budget bounds what varied hosts can make it hold.
 async fn prepared_metadata(
-    state: &AppState, repo: &RepositoryRecord, settings: &RepositorySettings, package: &str,
-    variant: MetadataVariant, base: String,
+    state: &AppState, repository_id: &str, package: &str, variant: MetadataVariant, base: &str,
+    fetch: impl std::future::Future<Output = Result<(String, Duration), StatusCode>>,
 ) -> Result<Arc<PreparedDocument>, StatusCode> {
-    let key = format!("{}\n{}\n{}\n{base}", repo.id, variant.as_str(), package);
+    let key = format!("{repository_id}\n{}\n{package}\n{base}", variant.as_str());
     if let Some(document) = state.prepared.get(&key) {
         record_cache("npm", "metadata", CacheResult::Hit);
         return Ok(document);
@@ -253,8 +379,9 @@ async fn prepared_metadata(
         record_cache("npm", "metadata", CacheResult::Hit);
         return Ok(document);
     }
-    let (raw, fresh_for) = load_metadata(state, repo, settings, package, variant, false).await?;
+    let (raw, fresh_for) = fetch.await?;
     let package = package.to_owned();
+    let base = base.to_owned();
     let document = tokio::task::spawn_blocking(move || prepare_document(&raw, &package, &base, fresh_for))
         .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)??;
@@ -269,7 +396,8 @@ fn prepare_document(raw: &str, package: &str, base: &str, fresh_for: Duration) -
     use std::io::Write;
     let mut json: Value = serde_json::from_str(raw).map_err(|_| StatusCode::BAD_GATEWAY)?;
     // npm clients require absolute tarball URLs; relative paths are treated as
-    // local filesystem paths and break `npm install`.
+    // local filesystem paths and break `npm install`. `base` already names the
+    // repository prefix (`.../npm` or `.../npm/<name>`).
     rewrite_tarball_urls(&mut json, package, base);
     let body = serde_json::to_vec(&json).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     let mut encoder = flate2::write::GzEncoder::new(Vec::with_capacity(body.len() / 8), flate2::Compression::default());
@@ -365,6 +493,57 @@ pub(crate) async fn find_single_proxy(state: &AppState, format: &str) -> Result<
 pub(crate) async fn find_named(state: &AppState, format: &str, name: &str) -> Result<Option<RepositoryRecord>, sqlx::Error> {
     sqlx::query_as::<_, RepositoryRecord>("SELECT id, kind, config FROM repositories WHERE format = ? AND name = ?")
         .bind(format).bind(name).fetch_optional(&state.db).await
+}
+
+/// Ordered member ids of a group repository, parsed from its `config`.
+pub(crate) fn group_member_ids(config: &str) -> Option<Vec<String>> {
+    #[derive(Deserialize)]
+    struct Config {
+        #[serde(default)]
+        members: Vec<String>,
+    }
+    let parsed: Config = serde_json::from_str(config).ok()?;
+    (!parsed.members.is_empty()).then_some(parsed.members)
+}
+
+/// The repositories a read from `repository` consults. A plain repository is
+/// its own only source; a group expands to its members, keeping the configured
+/// order but putting hosted members first so a private package can never be
+/// shadowed by a public one. Members that were deleted, changed format or are
+/// themselves groups are skipped, so a stale id cannot break the whole group.
+pub(crate) async fn read_sources(
+    state: &AppState, repository: &RepositoryRecord, format: &str,
+) -> Result<Vec<RepositoryRecord>, StatusCode> {
+    if repository.kind != "group" {
+        return Ok(vec![repository.clone()]);
+    }
+    let Some(ids) = group_member_ids(&repository.config) else {
+        tracing::error!(repository_id = %repository.id, "group repository config has no member list");
+        return Err(StatusCode::BAD_GATEWAY);
+    };
+    let mut sources = Vec::with_capacity(ids.len());
+    for id in ids {
+        match sqlx::query_as::<_, RepositoryRecord>(
+            "SELECT id, kind, config FROM repositories WHERE id = ? AND format = ? AND kind != 'group'",
+        )
+        .bind(&id)
+        .bind(format)
+        .fetch_optional(&state.db)
+        .await
+        {
+            Ok(Some(source)) => sources.push(source),
+            Ok(None) => tracing::warn!(
+                repository_id = %repository.id, member = %id,
+                "group member is missing, has another format or is a group"
+            ),
+            Err(error) => {
+                tracing::error!(%error, "failed to load group member");
+                return Err(StatusCode::INTERNAL_SERVER_ERROR);
+            }
+        }
+    }
+    sources.sort_by_key(|source| source.kind != "hosted");
+    Ok(sources)
 }
 
 fn parse_settings(config: &str, allow_private_upstreams: bool) -> Result<RepositorySettings, String> {
@@ -689,7 +868,7 @@ fn rewrite_tarball_urls(value: &mut Value, package: &str, base: &str) {
                 && let Ok(parsed) = reqwest::Url::parse(url)
                 && let Some(filename) = parsed.path_segments().and_then(|mut s| s.next_back())
             {
-                *url = format!("{base}/npm/{}/-/{}", encode_package_name(package), filename);
+                *url = format!("{base}/{}/-/{}", encode_package_name(package), filename);
             }
             for child in map.values_mut() { rewrite_tarball_urls(child, package, base); }
         }
@@ -844,7 +1023,7 @@ mod tests {
         assert!(!accepts_gzip(&with(header::ACCEPT_ENCODING, "identity")));
 
         let raw = r#"{"name":"demo","versions":{"1.0.0":{"dist":{"tarball":"https://registry.npmjs.org/demo/-/demo-1.0.0.tgz"}}}}"#;
-        let document = prepare_document(raw, "demo", "http://vectra:8080", Duration::from_secs(60)).unwrap();
+        let document = prepare_document(raw, "demo", "http://vectra:8080/npm", Duration::from_secs(60)).unwrap();
         let identity = String::from_utf8(document.body.to_vec()).unwrap();
         assert!(identity.contains("http://vectra:8080/npm/demo/-/demo-1.0.0.tgz"), "{identity}");
 
@@ -928,7 +1107,7 @@ mod tests {
     #[test]
     fn rewrites_tarball_urls_to_local_registry() {
         let mut metadata = serde_json::json!({"versions":{"1.0.0":{"dist":{"tarball":"https://registry.npmjs.org/pkg/-/pkg-1.0.0.tgz"}}}});
-        rewrite_tarball_urls(&mut metadata, "pkg", "http://registry.example:8080");
+        rewrite_tarball_urls(&mut metadata, "pkg", "http://registry.example:8080/npm");
         assert_eq!(metadata["versions"]["1.0.0"]["dist"]["tarball"], "http://registry.example:8080/npm/pkg/-/pkg-1.0.0.tgz");
     }
 
@@ -984,5 +1163,54 @@ mod tests {
         assert!(!allowed("http://registry.npmjs.org/pkg/-/pkg-1.0.0.tgz"));
         assert!(!allowed("https://user@registry.npmjs.org/pkg/-/pkg-1.0.0.tgz"));
         assert!(!allowed("https://evil.example/pkg/-/pkg-1.0.0.tgz"));
+    }
+
+    #[test]
+    fn splits_named_npm_routes_from_package_paths() {
+        assert_eq!(split_named_route("grp/demo"), (Some("grp"), "demo"));
+        assert_eq!(split_named_route("grp/@scope/name"), (Some("grp"), "@scope/name"));
+        assert_eq!(split_named_route("grp/demo/-/demo-1.0.0.tgz"), (Some("grp"), "demo/-/demo-1.0.0.tgz"));
+        assert_eq!(split_named_route("@scope/name"), (None, "@scope/name"));
+        assert_eq!(split_named_route("demo/-/demo-1.0.0.tgz"), (None, "demo/-/demo-1.0.0.tgz"));
+        assert_eq!(split_named_route("demo"), (None, "demo"));
+    }
+
+    #[test]
+    fn merged_metadata_keeps_the_first_member_value() {
+        let first = r#"{"name":"demo","versions":{"1.0.0":{"dist":{"tarball":"https://a/demo-1.0.0.tgz"}}},"dist-tags":{"latest":"1.0.0"}}"#;
+        let second = r#"{"name":"demo","versions":{"1.0.0":{"dist":{"tarball":"https://b/demo-1.0.0.tgz"}},"2.0.0":{}},"dist-tags":{"latest":"2.0.0","next":"2.0.0"},"time":{"2.0.0":"2020-01-01"}}"#;
+        let (raw, fresh_for) = merge_metadata(vec![
+            (first.to_owned(), Duration::from_secs(30)),
+            (second.to_owned(), Duration::from_secs(60)),
+        ])
+        .expect("merged");
+        let document: Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(document["versions"].as_object().unwrap().len(), 2);
+        assert_eq!(document["versions"]["1.0.0"]["dist"]["tarball"], "https://a/demo-1.0.0.tgz");
+        assert_eq!(document["dist-tags"]["latest"], "1.0.0");
+        assert_eq!(document["dist-tags"]["next"], "2.0.0");
+        assert_eq!(document["time"]["2.0.0"], "2020-01-01");
+        assert_eq!(fresh_for, Duration::from_secs(30), "the shortest freshness wins");
+    }
+
+    #[tokio::test]
+    async fn group_members_are_hosted_first_and_follow_the_list_order() {
+        let (_dir, state) = crate::testing::app_state(false).await;
+        for (id, name, kind) in [("p1", "public", "proxy"), ("h1", "internal", "hosted"), ("p2", "mirror", "proxy")] {
+            crate::testing::insert_repository(&state, id, name, "npm", kind, &serde_json::json!({})).await;
+        }
+        crate::testing::insert_repository(
+            &state, "g", "group", "npm", "group",
+            &serde_json::json!({"members": ["p1", "h1", "missing", "p2", "g"]}),
+        ).await;
+        let record = find_named(&state, "npm", "group").await.unwrap().unwrap();
+        let sources = read_sources(&state, &record, "npm").await.unwrap();
+        let ids: Vec<&str> = sources.iter().map(|source| source.id.as_str()).collect();
+        assert_eq!(ids, ["h1", "p1", "p2"], "hosted first; missing ids and the group itself are skipped");
+
+        let single = find_named(&state, "npm", "public").await.unwrap().unwrap();
+        let sources = read_sources(&state, &single, "npm").await.unwrap();
+        assert_eq!(sources.len(), 1);
+        assert_eq!(sources[0].id, "p1");
     }
 }

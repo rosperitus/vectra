@@ -7,8 +7,8 @@ Update it whenever a milestone lands.
 - Branch: `main`
 - Recent commits: `e7c3406` npm CLI e2e and CI, followed by upstream hardening,
   `Accept`-variant caching, bearer-token authentication, reference-aware garbage
-  collection, upstream resilience, audit/repair tooling, the admin UI and
-  database snapshots with a collection hold
+  collection, upstream resilience, audit/repair tooling, the admin UI,
+  database snapshots with a collection hold and group repositories
 
 ## Summary
 
@@ -16,7 +16,8 @@ Vectra is a Rust modular monolith for a package and artifact registry
 (Axum + Tokio + SQLx/SQLite, filesystem content-addressed storage). Phase 1
 core infrastructure is mostly in place: repositories are managed through a JSON
 API and read-only npm, PyPI, Cargo and Go proxies work end to end with real
-clients.
+clients. Groups put hosted and proxy repositories of npm, PyPI and Cargo behind
+one URL per format.
 
 ## Implemented
 
@@ -67,7 +68,7 @@ clients.
   grace period) with `POST /api/v1/maintenance/backup/release` to end it early
 - [x] No generic unauthenticated blob endpoint (bytes served only by adapters)
 
-### npm Proxy (read-only, exactly one repository)
+### npm Proxy (read-only)
 - [x] `GET`/`HEAD` metadata and tarballs; other methods return 405
 - [x] Metadata cache with configurable TTL and ETag / Last-Modified revalidation
 - [x] Stale-while-error fallback on upstream transport errors and 5xx (can be disabled)
@@ -90,10 +91,13 @@ clients.
 - [x] Bounded retries with exponential backoff and jitter; `Retry-After` honoured
 - [x] Per-`host:port` circuit breaker with a single half-open probe
 - [x] Per-`host:port` concurrency limit shared by metadata and tarball requests
+- [x] Named routes `/npm/<repository>/...` for any npm repository, including
+  scoped packages and `-/` tarball paths, with tarball URLs below the prefix;
+  the unnamed `/npm/...` route still needs exactly one npm proxy
 - [x] Metrics: `vectra_proxy_cache_requests_total{format,kind,result}` and the
   `vectra_upstream_request_duration_seconds{upstream,outcome}` histogram
 
-### PyPI Proxy (read-only, exactly one repository)
+### PyPI Proxy (read-only)
 - [x] `/pypi/simple/<project>/`: PEP 691 JSON or PEP 503 HTML by `Accept`,
   PEP 503 name normalization with `301` to the canonical URL
 - [x] Upstream PEP 691 document cached with TTL and ETag / Last-Modified
@@ -123,7 +127,7 @@ clients.
 - [x] `cargo yank` / `--undo` flip a flag rendered into the index
 - [x] Generated `config.json` with `dl`, `api` and `auth-required`
 
-### Cargo Proxy (read-only sparse registry, exactly one repository)
+### Cargo Proxy (read-only sparse registry)
 - [x] Generated `config.json` with `dl` pointing at Vectra and `auth-required`
   when authentication is on; cargo works with a `Bearer` repository token
 - [x] Index files cached as sent, with TTL, ETag / Last-Modified revalidation
@@ -144,6 +148,25 @@ clients.
 - [x] `Authorization: Basic` with the token as password, for pip and go
 - [x] One index cache (`load_index`) and one upstream-to-blob download with
   optional SHA-256 check (`fetch_to_blob`) shared by PyPI, Cargo and Go
+
+### Group repositories (npm, PyPI, Cargo)
+- [x] `kind: "group"` with `config.members`, an ordered list of repository ids
+  of the same format; validated on create and update (existence, format, no
+  nested groups, no duplicates, no self, at most 32)
+- [x] Reads resolve members at request time, hosted first, then proxies in the
+  configured order; a deleted or changed member is skipped and cannot break the
+  group
+- [x] npm metadata merges `versions`, `dist-tags` and `time` from every proxy
+  member, first member wins on conflict; the prepared document cache is keyed by
+  the group id and includes the group prefix in tarball URLs
+- [x] PyPI project pages union files by name and Cargo index files union lines
+  by `vers`; a package name present in a hosted member is served from hosted
+  members only, so a public package cannot shadow a private one
+- [x] Tarballs, distribution files and crates come from the first member that
+  has them; a member's `404` is passed over
+- [x] Writes on a group return `405`; a group token reads through the group
+- [x] Admin UI creates a group from member names and edits the member list;
+  the list shows member names instead of ids
 
 ### Reverse proxy deployment
 - [x] `VECTRA_PUBLIC_URL`: one origin for every link (npm, PyPI, Cargo), path
@@ -169,12 +192,13 @@ clients.
   `VECTRA_STALE_ON_ERROR`; `VECTRA_PREPARED_CACHE_BYTES` for prepared npm metadata
 
 ### Verification performed
-- `cargo build`, `cargo check`, `cargo test` pass; 86 unit tests green
+- `cargo build`, `cargo check`, `cargo test` pass; 95 unit tests green
   (12 storage, GC, eviction and repair, 3 backup, 2 configuration, 7 upstream
-  resilience, 10 npm adapter, 5 PyPI adapter, 2 hosted PyPI, 4 Cargo adapter,
-  3 hosted Cargo, 3 Go adapter, 3 cache policy, 4 upstream network policy,
-  9 authentication, 11 repository, token and maintenance API, 1 observability,
-  7 admin UI) plus one gated npm CLI end-to-end test
+  resilience, 13 npm adapter and group resolution, 7 PyPI adapter, 2 hosted
+  PyPI, 6 Cargo adapter, 3 hosted Cargo, 3 Go adapter, 3 cache policy,
+  4 upstream network policy, 9 authentication, 12 repository, token and
+  maintenance API, 1 observability, 8 admin UI) plus one gated npm CLI
+  end-to-end test
 - Real upstream `registry.npmjs.org`: metadata 200, `If-None-Match` 304,
   unknown package 404, `POST` 405, `../etc/passwd` 400, scoped package 200
 - Real `pip install requests` (five packages) and `uv pip install attrs`
@@ -207,6 +231,26 @@ clients.
   depending on it from the hosted registry, with crates.io replaced by the
   Vectra proxy, built and ran. `cargo yank` and `cargo yank --undo` updated the
   index; GC then deleted nothing and audit verified every object
+- Group live check with real clients against real upstreams (`registry.npmjs.org`,
+  `pypi.org`, `index.crates.io`) and one authenticated Vectra process:
+  - npm group `all` (one proxy member): `npm install left-pad
+    @isaacs/string-locale-compare` through
+    `/npm/all/` with a group token installed both, and the tarball URL stayed
+    below the group prefix (`/npm/all/left-pad/-/left-pad-1.3.0.tgz`); `PUT`
+    to the group returned `405`
+  - PyPI group `packages` (hosted `internal` first, then the pypi.org proxy):
+    `pip install twine` through the group used the proxy member; a hand-built
+    wheel uploaded with `twine upload` to the hosted member; then
+    `pip install group-demo six` from the same group URL with one token
+    installed the hosted file and the proxied package. Uploading `six 99.0`
+    to the hosted member made the group's project page list only that file
+    (hosted shadowing); upload to the group returned `405`
+  - Cargo group `crates` (hosted `crates-internal` first, then crates.io):
+    `cargo publish` of `vectra-group-demo` to the hosted member, then a
+    consumer depending on it and `log` from the group's single sparse index
+    with one token built and ran; publish to the group returned `405`
+  - Deleting one of two npm proxy members left the group serving from the
+    remaining member; the stale id stayed in `config.members`
 - Load test (`examples/load.rs`, release build, the `next` + `react` lock file:
   30 tarballs and 140 MB per install, warm cache, client and server on one
   16-core machine). Tarballs, 50 concurrent runners with 16 requests each:
@@ -330,29 +374,30 @@ clients.
 | Cache | Preparing a large npm document holds its parsed JSON tree (~470 MiB peak for `next`), and several at once add up; proxy files evicted by size (LRU) and idle age; index documents only by idle age, not by size; access times are rounded to the maintenance interval; no shared cache engine across nodes |
 | SSRF | IP-based egress filtering only: no allowlist per upstream, no proxy/egress firewall, and the private-address check can be disabled process-wide |
 | Resilience | Retries, circuits and concurrency limits are per process and keyed by `host:port`; no cross-node coordination, health checks or request hedging |
-| npm | Exactly one npm proxy repository supported; a second one yields 503 |
+| npm | The unnamed `/npm/...` route needs exactly one npm proxy (zero or several yield 503); use `/npm/<repository>/...` for several proxies or a group. npm has no hosted kind |
 | Deletion | Repository deletion cascades metadata; blob bytes become collectable only after the grace period, and generic owner types other than `npm_tarball`, `pypi_file`, `cargo_crate` and `go_file` are never reference-pruned |
 | Integrity | Audit/repair cannot restore missing or corrupt bytes: referenced breakage is reported as unrepaired and left in place, and repair has to re-hash every catalogued object |
 | Backup | The collection hold lives in the running process, so a restart clears it; snapshots are never pruned automatically, and blob bytes are copied by the operator |
-| Protocols | Go is proxy-only, does not proxy the checksum database and needs HTTPS for authenticated clients; Cargo hosted has publish and yank but no owners or search API and does not inspect `.crate` contents; the Cargo proxy does not read the upstream `config.json`; groups are not supported for any format; PyPI hosted has upload but no yank or delete and does not inspect uploaded metadata, and uv cannot use two same-host indexes with different repository tokens; the PyPI proxy has no PEP 658 metadata files or root project list, and the upstream must support PEP 691 JSON |
+| Protocols | Go is proxy-only, does not proxy the checksum database and needs HTTPS for authenticated clients; Cargo hosted has publish and yank but no owners or search API and does not inspect `.crate` contents; the Cargo proxy does not read the upstream `config.json`; groups exist for npm, PyPI and Cargo but not Go; PyPI hosted has upload but no yank or delete and does not inspect uploaded metadata; the PyPI proxy has no PEP 658 metadata files or root project list, and the upstream must support PEP 691 JSON |
+| Groups | A cold group read queries every proxy member that is not shadowed by a hosted member, and the merged npm/PyPI/Cargo answer is not cached as one row; a package name in a hosted member hides the same name from proxies for every version; deleting a member leaves its id in the config, skipped at read time |
 | UI | No user accounts or CSRF tokens; the session cookie carries the admin token and HTMX is not used yet |
 | Auth limit | Keyed by the TCP peer or, behind `VECTRA_TRUSTED_PROXIES`, the `X-Forwarded-For` client (RFC 7239 `Forwarded` is not read); kept per process, so a restart resets the counters |
 | Tests | npm CLI e2e requires network and runs in CI; the load generator is run by hand, not in CI; no crash-recovery suite |
-| Ops | No backup/restore, retention policy or OpenTelemetry |
+| Ops | No retention policy or OpenTelemetry |
 
 ## Next steps
 
 The ordered plan, with approach, touch points and done criteria for each
-stage, is in [docs/next-steps.md](next-steps.md): group repositories, npm
-publishing, smaller CI items (token expiry, PyPI yank, memory of large npm
-documents, cold-path streaming), then production and scale.
+stage, is in [docs/next-steps.md](next-steps.md): npm publishing, smaller CI
+items (token expiry, PyPI yank, memory of large npm documents, cold-path
+streaming), then production and scale.
 
 ## Phase map (from `docs/vectra-technical-specification.md`)
 
 | Phase | Scope | Status |
 |---|---|---|
 | 1 | Core infrastructure (server, router, storage, repos API, auth, metrics, logging, Docker) | Done except a shared cache engine across nodes |
-| 2 | npm / PyPI / Go / Cargo ecosystems | Proxies for all four, hosted Cargo and PyPI done; groups and npm publishing pending |
+| 2 | npm / PyPI / Go / Cargo ecosystems | Proxies for all four, hosted Cargo and PyPI and groups for npm/PyPI/Cargo done; npm publishing pending |
 | 3 | Performance and reliability | Mostly done: coalescing, prepared gzip npm metadata, cache eviction, load generator and a measured run; no cross-node coordination |
 | 4 | Management and production hardening | Not started |
 | 5 | Maven, OCI, NuGet | Not started |

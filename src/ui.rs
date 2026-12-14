@@ -32,6 +32,7 @@ pub fn router(state: &AppState) -> Router<AppState> {
             get(repositories_page).post(create_repository_form),
         )
         .route("/admin/repositories/{id}/delete", post(delete_repository_form))
+        .route("/admin/repositories/{id}/members", post(update_group_members_form))
         .route("/admin/tokens", get(tokens_page).post(create_token_form))
         .route("/admin/tokens/{id}/delete", post(delete_token_form))
         .route("/admin/maintenance", get(maintenance_page))
@@ -210,6 +211,8 @@ struct RepositoryForm {
     kind: String,
     #[serde(default)]
     upstream: String,
+    #[serde(default)]
+    members: String,
 }
 
 async fn create_repository_form(
@@ -217,7 +220,15 @@ async fn create_repository_form(
     Form(form): Form<RepositoryForm>,
 ) -> Response {
     let upstream = form.upstream.trim();
-    let config = if upstream.is_empty() {
+    let config = if form.kind == "group" {
+        match resolve_members(&state, &form.format, &form.members, None).await {
+            Ok(members) => json!({ "members": members }),
+            Err(message) => {
+                return render_repositories(&state, StatusCode::UNPROCESSABLE_ENTITY, Some(("error", message)), "", 0)
+                    .await;
+            }
+        }
+    } else if upstream.is_empty() {
         json!({})
     } else {
         json!({"upstream": {"url": upstream}})
@@ -234,6 +245,103 @@ async fn create_repository_form(
             render_repositories(&state, error.status, Some(("error", error.message)), "", 0).await
         }
     }
+}
+
+#[derive(Deserialize)]
+struct MembersForm {
+    #[serde(default)]
+    members: String,
+}
+
+async fn update_group_members_form(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Form(form): Form<MembersForm>,
+) -> Response {
+    let repository = sqlx::query_as::<_, (String, String)>("SELECT format, kind FROM repositories WHERE id = ?")
+        .bind(&id)
+        .fetch_optional(&state.db)
+        .await;
+    let (format, kind) = match repository {
+        Ok(Some((format, kind))) => (format, kind),
+        Ok(None) => {
+            return render_repositories(&state, StatusCode::NOT_FOUND, Some(("error", "repository not found".to_owned())), "", 0)
+                .await;
+        }
+        Err(error) => {
+            tracing::error!(%error, "failed to load repository");
+            return render_repositories(
+                &state,
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Some(("error", "database operation failed".to_owned())),
+                "",
+                0,
+            )
+            .await;
+        }
+    };
+    if kind != "group" {
+        return render_repositories(
+            &state,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            Some(("error", "only groups have a member list".to_owned())),
+            "",
+            0,
+        )
+        .await;
+    }
+    let members = match resolve_members(&state, &format, &form.members, Some(&id)).await {
+        Ok(members) => members,
+        Err(message) => {
+            return render_repositories(&state, StatusCode::UNPROCESSABLE_ENTITY, Some(("error", message)), "", 0)
+                .await;
+        }
+    };
+    match api::set_group_members(&state, &id, members).await {
+        Ok(()) => redirect("/admin/repositories", &[]),
+        Err(error) => {
+            render_repositories(&state, error.status, Some(("error", error.message)), "", 0).await
+        }
+    }
+}
+
+/// Resolves comma- or space-separated repository names or ids of `format` to
+/// ids, keeping the requested order and dropping duplicates. `exclude` keeps a
+/// group out of its own member list.
+async fn resolve_members(
+    state: &AppState,
+    format: &str,
+    input: &str,
+    exclude: Option<&str>,
+) -> Result<Vec<String>, String> {
+    let mut ids = Vec::new();
+    for token in input.split(|c: char| c == ',' || c.is_whitespace()).filter(|token| !token.is_empty()) {
+        let resolved = sqlx::query_scalar::<_, String>(
+            "SELECT id FROM repositories WHERE (id = ? OR name = ?) AND format = ?",
+        )
+        .bind(token)
+        .bind(token)
+        .bind(format)
+        .fetch_optional(&state.db)
+        .await
+        .map_err(|error| {
+            tracing::error!(%error, "failed to resolve group member");
+            "database operation failed".to_owned()
+        })?;
+        let Some(id) = resolved else {
+            return Err(format!("no {format} repository named '{token}'"));
+        };
+        if Some(id.as_str()) == exclude {
+            return Err("a group cannot contain itself".to_owned());
+        }
+        if !ids.contains(&id) {
+            ids.push(id);
+        }
+    }
+    if ids.is_empty() {
+        return Err("list at least one member repository".to_owned());
+    }
+    Ok(ids)
 }
 
 async fn delete_repository_form(
@@ -260,25 +368,57 @@ async fn render_repositories(
         Err(error) => return message_page(state, "Repositories", error.status, &error.message),
     };
     let controls = list_controls("/admin/repositories", q, offset, &repositories);
+    // Member ids are shown as repository names; one query covers the page.
+    let names: HashMap<String, String> = sqlx::query_as::<_, (String, String)>("SELECT id, name FROM repositories")
+        .fetch_all(&state.db)
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .collect();
     let mut rows = String::new();
     for repository in &repositories.items {
         let id = escape(&repository.id);
+        let members = if repository.kind == "group" {
+            let listed = repository.config["members"]
+                .as_array()
+                .map(|items| {
+                    items
+                        .iter()
+                        .filter_map(|item| item.as_str())
+                        .map(|member| names.get(member).map_or(member, String::as_str))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                })
+                .unwrap_or_default();
+            format!(
+                r#"<form method="post" action="/admin/repositories/{id}/members" class="inline">
+<input name="members" value="{}" size="36" required><button>Save</button></form>"#,
+                escape(&listed)
+            )
+        } else {
+            repository.config["upstream"]["url"]
+                .as_str()
+                .or_else(|| repository.config["upstream_url"].as_str())
+                .map(escape)
+                .unwrap_or_default()
+        };
         rows.push_str(&format!(
-            r#"<tr><td><strong>{}</strong></td><td>{}</td><td>{}</td><td class="muted">{}</td>
+            r#"<tr><td><strong>{}</strong></td><td>{}</td><td>{}</td><td>{}</td><td class="muted">{}</td>
 <td><form method="post" action="/admin/repositories/{id}/delete" class="inline"
 onsubmit="return confirm('Delete repository {}?')"><button class="danger">Delete</button></form></td></tr>"#,
             escape(&repository.name),
             escape(&repository.format),
             escape(&repository.kind),
+            members,
             escape(&repository.created_at),
             escape(&repository.name),
         ));
     }
     if rows.is_empty() {
-        rows.push_str("<tr><td colspan=\"5\" class=\"muted\">No repositories found.</td></tr>");
+        rows.push_str("<tr><td colspan=\"6\" class=\"muted\">No repositories found.</td></tr>");
     }
     let body = format!(
-        r#"{}{controls}<table><thead><tr><th>Name</th><th>Format</th><th>Kind</th><th>Created</th><th></th></tr></thead>
+        r#"{}{controls}<table><thead><tr><th>Name</th><th>Format</th><th>Kind</th><th>Members / upstream</th><th>Created</th><th></th></tr></thead>
 <tbody>{rows}</tbody></table>
 <h2>Create repository</h2>
 <form method="post" action="/admin/repositories" class="grid">
@@ -286,6 +426,7 @@ onsubmit="return confirm('Delete repository {}?')"><button class="danger">Delete
 <select name="format"><option>npm</option><option>pypi</option><option>go</option><option>cargo</option></select>
 <select name="kind"><option>proxy</option><option>hosted</option><option>group</option></select>
 <input name="upstream" placeholder="https://registry.npmjs.org (optional)">
+<input name="members" placeholder="member names or ids, in order (group only)">
 <button>Create</button></form>"#,
         notice_html(notice)
     );
@@ -1084,5 +1225,57 @@ mod tests {
         assert!(!encoded.contains(';'));
         assert!(!encoded.contains(' '));
         assert_eq!(decode_uri_component(&encoded), value);
+    }
+
+    #[tokio::test]
+    async fn group_repositories_are_created_and_edited_by_member_name() {
+        let (_dir, state, app) = test_app(None).await;
+        for (name, kind) in [("npmjs", "proxy"), ("mirror", "proxy")] {
+            let form = format!("name={name}&format=npm&kind={kind}&upstream=https%3A%2F%2Fregistry.npmjs.org");
+            let response = send(&app, post_form("/admin/repositories", &form, None)).await;
+            assert_eq!(response.status(), StatusCode::SEE_OTHER);
+        }
+
+        let response = send(
+            &app,
+            post_form("/admin/repositories", "name=all&format=npm&kind=group&members=mirror%2C+npmjs", None),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::SEE_OTHER, "a group is created from member names");
+        let html = body(send(&app, get("/admin/repositories", None)).await).await;
+        assert!(html.contains("mirror, npmjs"), "{html}");
+
+        let id: String = sqlx::query_scalar("SELECT id FROM repositories WHERE name = 'all'")
+            .fetch_one(&state.db)
+            .await
+            .expect("group id");
+        let response = send(
+            &app,
+            post_form(&format!("/admin/repositories/{id}/members"), "members=npmjs", None),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::SEE_OTHER, "members are editable");
+        let html = body(send(&app, get("/admin/repositories", None)).await).await;
+        let group_row = html.split("all</strong>").nth(1).unwrap_or_default();
+        assert!(group_row.contains("value=\"npmjs\""), "{html}");
+
+        let response = send(
+            &app,
+            post_form(&format!("/admin/repositories/{id}/members"), "members=missing", None),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        assert!(body(response).await.contains("no npm repository named"));
+
+        let proxy: String = sqlx::query_scalar("SELECT id FROM repositories WHERE name = 'npmjs'")
+            .fetch_one(&state.db)
+            .await
+            .expect("proxy id");
+        let response = send(
+            &app,
+            post_form(&format!("/admin/repositories/{proxy}/members"), "members=mirror", None),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY, "only groups have members");
     }
 }

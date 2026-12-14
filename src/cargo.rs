@@ -24,8 +24,8 @@ use sqlx::FromRow;
 use crate::{
     cache::{CacheConfig, CachePolicy},
     data_plane::{
-        blob_response, document_response, fetch_to_blob, find_named, find_single_proxy, load_index, request_base,
-        response, IndexCache, RepositoryRecord,
+        blob_response, document_response, fetch_to_blob, find_named, find_single_proxy, load_index, read_sources,
+        request_base, response, IndexCache, RepositoryRecord,
     },
     net::ensure_allowed_host,
     observability::{record_cache, CacheResult},
@@ -122,7 +122,15 @@ pub async fn dispatch(State(state): State<AppState>, request: Request) -> Respon
         ),
         "proxy" => serve_proxy(&state, &repository, route, &prefix, headers, method).await,
         "hosted" => crate::cargo_hosted::handle(&state, &repository, route, &prefix, headers, method, body).await,
-        _ => response(StatusCode::NOT_FOUND, "group Cargo repositories are not supported yet"),
+        "group" => {
+            let sources = match read_sources(&state, &repository, "cargo").await {
+                Ok(sources) if !sources.is_empty() => sources,
+                Ok(_) => return response(StatusCode::NOT_FOUND, "Cargo group has no usable members"),
+                Err(status) => return response(status, "repository lookup failed"),
+            };
+            serve_group(&state, &sources, route, &prefix, headers, method).await
+        }
+        _ => response(StatusCode::NOT_FOUND, "unknown Cargo repository kind"),
     }
 }
 
@@ -186,6 +194,169 @@ fn route(method: &Method, path: &str) -> Option<Route> {
             crate_version(name, version).map(|(name, version)| Route::Yank { name, version, yanked: false })
         }
         _ => None,
+    }
+}
+
+/// A read through a group. Index files union the versions of every member that
+/// has the crate; a crate file is served by the first member that has it.
+/// Hosted members shadow proxy members for a crate name, so a private crate
+/// cannot be shadowed by a public one with the same name.
+async fn serve_group(
+    state: &AppState, sources: &[RepositoryRecord], route: Route, prefix: &str, headers: &HeaderMap,
+    method: &Method,
+) -> Response<Body> {
+    if route.writes() {
+        return response(StatusCode::METHOD_NOT_ALLOWED, "publish to a hosted member of the group");
+    }
+    match route {
+        Route::Config => {
+            let mut config = json!({ "dl": format!("{}{prefix}/api/v1/crates", request_base(state, headers)) });
+            if crate::auth::enabled(state) {
+                config["auth-required"] = Value::Bool(true);
+            }
+            let bytes = config.to_string().into_bytes();
+            document_response(headers, method, "application/json", bytes, group_max_age(state, sources))
+        }
+        Route::Index(name) => match group_index(state, sources, &name).await {
+            Ok(Some(index)) => document_response(
+                headers, method, "text/plain; charset=utf-8", index.into_bytes(),
+                group_max_age(state, sources),
+            ),
+            Ok(None) => response(StatusCode::NOT_FOUND, "crate not found"),
+            Err(status) => response(status, "Cargo index upstream request failed"),
+        },
+        Route::Download(name, version) => group_download(state, sources, &name, &version, method).await,
+        Route::Publish | Route::Yank { .. } => unreachable!("writes are refused before reaching a group"),
+    }
+}
+
+/// Hosted output is not cached by clients; a proxy member's setting otherwise
+/// applies, so the shortest one wins.
+fn group_max_age(state: &AppState, sources: &[RepositoryRecord]) -> u64 {
+    let mut max_age = u64::MAX;
+    for source in sources {
+        if source.kind == "hosted" {
+            return 0;
+        }
+        match parse_settings(&source.config, state.config.allow_private_upstreams) {
+            Ok(settings) => max_age = max_age.min(settings.cache.client_max_age_seconds),
+            Err(_) => return 0,
+        }
+    }
+    if max_age == u64::MAX { 0 } else { max_age }
+}
+
+async fn group_index(state: &AppState, sources: &[RepositoryRecord], name: &str) -> Result<Option<String>, StatusCode> {
+    let mut entries: Vec<(String, String)> = Vec::new();
+    let mut first_error = None;
+    let mut hosted_name = false;
+    for source in sources.iter().filter(|source| source.kind == "hosted") {
+        match crate::cargo_hosted::render_index(state, &source.id, name).await {
+            Ok(Some(index)) => {
+                hosted_name = true;
+                push_index_entries(&mut entries, &index)?;
+            }
+            Ok(None) => {}
+            Err(error) => {
+                tracing::error!(%error, "failed to render hosted Cargo index");
+                return Err(StatusCode::INTERNAL_SERVER_ERROR);
+            }
+        }
+    }
+    if !hosted_name {
+        for source in sources.iter().filter(|source| source.kind == "proxy") {
+            let settings = match parse_settings(&source.config, state.config.allow_private_upstreams) {
+                Ok(settings) => settings,
+                Err(error) => {
+                    tracing::error!(%error, repository_id = %source.id, "invalid Cargo repository configuration");
+                    return Err(StatusCode::BAD_GATEWAY);
+                }
+            };
+            match load_crate_index(state, source, &settings, name).await {
+                Ok(document) => push_index_entries(&mut entries, &document)?,
+                Err(StatusCode::NOT_FOUND) => {}
+                Err(status) => {
+                    first_error.get_or_insert(status);
+                }
+            }
+        }
+    }
+    if entries.is_empty() {
+        return Err(first_error.unwrap_or(StatusCode::NOT_FOUND));
+    }
+    let mut index = entries.into_iter().map(|(_, line)| line).collect::<Vec<_>>().join("\n");
+    index.push('\n');
+    Ok(Some(index))
+}
+
+/// Adds the lines of one index file, keeping the first line for each `vers`.
+fn push_index_entries(entries: &mut Vec<(String, String)>, document: &str) -> Result<(), StatusCode> {
+    for line in document.lines().filter(|line| !line.trim().is_empty()) {
+        let entry: Value = serde_json::from_str(line).map_err(|_| StatusCode::BAD_GATEWAY)?;
+        let Some(vers) = entry["vers"].as_str() else { return Err(StatusCode::BAD_GATEWAY) };
+        if entries.iter().any(|(existing, _)| existing == vers) {
+            continue;
+        }
+        entries.push((vers.to_owned(), line.to_owned()));
+    }
+    Ok(())
+}
+
+async fn group_download(
+    state: &AppState, sources: &[RepositoryRecord], name: &str, version: &str, method: &Method,
+) -> Response<Body> {
+    let mut hosted_name = false;
+    for source in sources.iter().filter(|source| source.kind == "hosted") {
+        match crate::cargo_hosted::crate_digest(state, &source.id, name, version).await {
+            Ok(Some(digest)) => {
+                return match state.storage.open(&digest).await {
+                    Ok((metadata, file)) => blob_response(file, metadata.size, Some(CRATE_CONTENT_TYPE), method),
+                    Err(error) => {
+                        tracing::error!(%error, digest, "published crate could not be opened");
+                        response(StatusCode::INTERNAL_SERVER_ERROR, "stored crate could not be opened")
+                    }
+                };
+            }
+            Ok(None) => {}
+            Err(error) => {
+                tracing::error!(%error, "failed to read hosted Cargo crate");
+                return response(StatusCode::INTERNAL_SERVER_ERROR, "database operation failed");
+            }
+        }
+        match crate::cargo_hosted::has_crate(state, &source.id, name).await {
+            Ok(true) => hosted_name = true,
+            Ok(false) => {}
+            Err(error) => {
+                tracing::error!(%error, "failed to read hosted Cargo index");
+                return response(StatusCode::INTERNAL_SERVER_ERROR, "database operation failed");
+            }
+        }
+    }
+    if hosted_name {
+        return response(StatusCode::NOT_FOUND, "crate version not found");
+    }
+
+    let mut first_error = None;
+    for source in sources.iter().filter(|source| source.kind == "proxy") {
+        let settings = match parse_settings(&source.config, state.config.allow_private_upstreams) {
+            Ok(settings) => settings,
+            Err(error) => {
+                tracing::error!(%error, repository_id = %source.id, "invalid Cargo repository configuration");
+                return response(StatusCode::BAD_GATEWAY, "invalid Cargo repository configuration");
+            }
+        };
+        let served = serve_crate(state, source, &settings, name, version, method).await;
+        match served.status() {
+            StatusCode::NOT_FOUND => {}
+            StatusCode::OK => return served,
+            status => {
+                first_error.get_or_insert(status);
+            }
+        }
+    }
+    match first_error {
+        Some(status) => response(status, "crate could not be loaded from any member"),
+        None => response(StatusCode::NOT_FOUND, "crate version not found"),
     }
 }
 
@@ -449,5 +620,78 @@ mod tests {
         assert_eq!(find_version(&index, "0.1.0"), Some(("Demo".to_owned(), sum)));
         assert_eq!(find_version(&index, "0.2.0"), None, "a malformed checksum is never trusted");
         assert_eq!(find_version(&index, "9.9.9"), None);
+    }
+
+    #[test]
+    fn merged_index_lines_keep_the_first_version() {
+        let mut entries = Vec::new();
+        push_index_entries(&mut entries, "{\"name\":\"demo\",\"vers\":\"1.0.0\"}\n").unwrap();
+        push_index_entries(
+            &mut entries,
+            "{\"name\":\"demo\",\"vers\":\"1.0.0\",\"yanked\":true}\n{\"name\":\"demo\",\"vers\":\"2.0.0\"}\n",
+        )
+        .unwrap();
+        assert_eq!(entries.len(), 2);
+        assert!(entries[0].1.contains("\"1.0.0\"") && !entries[0].1.contains("yanked"));
+        assert!(entries[1].1.contains("\"2.0.0\""));
+        assert!(push_index_entries(&mut entries, "not json\n").is_err());
+    }
+
+    #[tokio::test]
+    async fn group_index_merges_hosted_members_and_serves_their_crates() {
+        use axum::body::Body;
+        use axum::http::Request;
+        use http_body_util::BodyExt;
+        use tower::ServiceExt;
+
+        let (_dir, state) = crate::testing::app_state(false).await;
+        for (id, name) in [("h1", "internal"), ("h2", "private")] {
+            crate::testing::insert_repository(&state, id, name, "cargo", "hosted", &serde_json::json!({})).await;
+        }
+        crate::testing::insert_repository(
+            &state, "g", "all", "cargo", "group", &serde_json::json!({"members": ["h1", "h2"]}),
+        ).await;
+        for (id, version, bytes) in [
+            ("h1", "1.0.0", b"one".as_slice()),
+            ("h2", "2.0.0", b"two".as_slice()),
+        ] {
+            let blob = state.storage.put(bytes, None).await.unwrap();
+            let entry = serde_json::json!({
+                "name": "demo", "vers": version, "deps": [], "cksum": blob.digest,
+                "features": {}, "yanked": false
+            })
+            .to_string();
+            sqlx::query(
+                "INSERT INTO cargo_hosted_versions (repository_id, name, version, index_entry, digest) \
+                 VALUES (?, 'demo', ?, ?, ?)",
+            )
+            .bind(id).bind(version).bind(entry).bind(&blob.digest)
+            .execute(&state.db).await.unwrap();
+        }
+
+        let app = crate::data_plane::router().with_state(state.clone());
+        let response = app.clone().oneshot(
+            Request::builder().uri("/cargo/all/index/config.json").body(Body::empty()).unwrap(),
+        ).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        let config: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(config["dl"], "http://localhost:0/cargo/all/api/v1/crates");
+
+        let response = app.clone().oneshot(
+            Request::builder().uri("/cargo/all/index/de/mo/demo").body(Body::empty()).unwrap(),
+        ).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        let index = String::from_utf8(body.to_vec()).unwrap();
+        assert_eq!(index.lines().count(), 2, "{index}");
+        assert!(index.contains("\"1.0.0\"") && index.contains("\"2.0.0\""), "{index}");
+
+        let response = app.oneshot(
+            Request::builder().uri("/cargo/all/api/v1/crates/demo/2.0.0/download").body(Body::empty()).unwrap(),
+        ).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(&body[..], b"two");
     }
 }

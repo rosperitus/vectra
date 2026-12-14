@@ -16,14 +16,14 @@ use axum::{
     http::{header, HeaderMap, Method, Response, StatusCode},
 };
 use serde::Deserialize;
-use serde_json::Value;
+use serde_json::{json, Value};
 use sqlx::FromRow;
 
 use crate::{
     cache::{CacheConfig, CachePolicy},
     data_plane::{
-        blob_response, document_response, fetch_to_blob, find_named, find_single_proxy, load_index, request_base, response,
-        IndexCache, RepositoryRecord,
+        blob_response, document_response, fetch_to_blob, find_named, find_single_proxy, load_index, read_sources,
+        request_base, response, IndexCache, RepositoryRecord,
     },
     net::ensure_allowed_host,
     observability::{record_cache, CacheResult},
@@ -119,7 +119,15 @@ pub async fn dispatch(State(state): State<AppState>, request: Request) -> Respon
             return crate::pypi_hosted::handle(&state, &repository.id, route, &files_url, &headers, &method, request)
                 .await;
         }
-        _ => return response(StatusCode::NOT_FOUND, "group PyPI repositories are not supported yet"),
+        "group" => {
+            let sources = match read_sources(&state, &repository, "pypi").await {
+                Ok(sources) if !sources.is_empty() => sources,
+                Ok(_) => return response(StatusCode::NOT_FOUND, "PyPI group has no usable members"),
+                Err(status) => return response(status, "repository lookup failed"),
+            };
+            return serve_group(&state, &sources, route, &files_url, &headers, &method).await;
+        }
+        _ => return response(StatusCode::NOT_FOUND, "unknown PyPI repository kind"),
     }
     let settings = match parse_settings(&repository.config, state.config.allow_private_upstreams) {
         Ok(settings) => settings,
@@ -250,6 +258,147 @@ async fn serve_file(
         Ok((metadata, file)) => blob_response(file, metadata.size, content_type.as_deref(), method),
         Err(_) => response(StatusCode::INTERNAL_SERVER_ERROR, "stored file could not be opened"),
     }
+}
+
+/// A read through a group. Project pages union the files of every member that
+/// has the project; a file is served by the first member that has it. Hosted
+/// members shadow proxy members for a project name, so a private package
+/// cannot be shadowed by a public one with the same name.
+async fn serve_group(
+    state: &AppState, sources: &[RepositoryRecord], route: Route, files_url: &str, headers: &HeaderMap,
+    method: &Method,
+) -> Response<Body> {
+    match route {
+        Route::Project(project) => group_project_page(state, sources, &project, files_url, headers, method).await,
+        Route::File(project, filename) => group_file(state, sources, &project, &filename, method).await,
+        Route::Upload => response(StatusCode::METHOD_NOT_ALLOWED, "publish to a hosted member of the group"),
+    }
+}
+
+async fn group_project_page(
+    state: &AppState, sources: &[RepositoryRecord], project: &str, files_url: &str, headers: &HeaderMap,
+    method: &Method,
+) -> Response<Body> {
+    let mut hosted_files = Vec::new();
+    let mut hosted_project = false;
+    for source in sources.iter().filter(|source| source.kind == "hosted") {
+        match crate::pypi_hosted::project_files(state, &source.id, project).await {
+            Ok(files) if !files.is_empty() => {
+                hosted_project = true;
+                push_unique(&mut hosted_files, files);
+            }
+            Ok(_) => {}
+            Err(error) => return database_failure(error),
+        }
+    }
+    let (files, max_age) = if hosted_project {
+        (hosted_files, 0)
+    } else {
+        let mut files = Vec::new();
+        let mut max_age = u64::MAX;
+        let mut first_error = None;
+        for source in sources.iter().filter(|source| source.kind == "proxy") {
+            let settings = match parse_settings(&source.config, state.config.allow_private_upstreams) {
+                Ok(settings) => settings,
+                Err(error) => {
+                    tracing::error!(%error, repository_id = %source.id, "invalid PyPI repository configuration");
+                    return response(StatusCode::BAD_GATEWAY, "invalid PyPI repository configuration");
+                }
+            };
+            match load_project(state, source, &settings, project).await {
+                Ok(raw) => match serde_json::from_str::<Value>(&raw) {
+                    Ok(document) => {
+                        if let Some(items) = document["files"].as_array() {
+                            push_unique(&mut files, items.iter().cloned());
+                        }
+                        max_age = max_age.min(settings.cache.client_max_age_seconds);
+                    }
+                    Err(_) => {
+                        return response(StatusCode::INTERNAL_SERVER_ERROR, "cached project page is not valid JSON");
+                    }
+                },
+                Err(StatusCode::NOT_FOUND) => {}
+                Err(status) => {
+                    first_error.get_or_insert(status);
+                }
+            }
+        }
+        if files.is_empty() {
+            return response(first_error.unwrap_or(StatusCode::NOT_FOUND), "PyPI upstream request failed");
+        }
+        (files, if max_age == u64::MAX { 0 } else { max_age })
+    };
+    let document = json!({ "meta": { "api-version": "1.1" }, "name": project, "files": files });
+    project_response(document, project, files_url, headers, method, max_age)
+}
+
+async fn group_file(
+    state: &AppState, sources: &[RepositoryRecord], project: &str, filename: &str, method: &Method,
+) -> Response<Body> {
+    let mut hosted_project = false;
+    for source in sources.iter().filter(|source| source.kind == "hosted") {
+        match crate::pypi_hosted::file_digest(state, &source.id, project, filename).await {
+            Ok(Some(digest)) => {
+                return match state.storage.open(&digest).await {
+                    Ok((metadata, file)) => blob_response(file, metadata.size, None, method),
+                    Err(error) => {
+                        tracing::error!(%error, digest, "hosted PyPI file could not be opened");
+                        response(StatusCode::INTERNAL_SERVER_ERROR, "stored file could not be opened")
+                    }
+                };
+            }
+            Ok(None) => {}
+            Err(error) => return database_failure(error),
+        }
+        match crate::pypi_hosted::project_exists(state, &source.id, project).await {
+            Ok(true) => hosted_project = true,
+            Ok(false) => {}
+            Err(error) => return database_failure(error),
+        }
+    }
+    if hosted_project {
+        return response(StatusCode::NOT_FOUND, "file not found");
+    }
+
+    let mut first_error = None;
+    for source in sources.iter().filter(|source| source.kind == "proxy") {
+        let settings = match parse_settings(&source.config, state.config.allow_private_upstreams) {
+            Ok(settings) => settings,
+            Err(error) => {
+                tracing::error!(%error, repository_id = %source.id, "invalid PyPI repository configuration");
+                return response(StatusCode::BAD_GATEWAY, "invalid PyPI repository configuration");
+            }
+        };
+        let served = serve_file(state, source, &settings, project, filename, method).await;
+        match served.status() {
+            StatusCode::NOT_FOUND => {}
+            StatusCode::OK => return served,
+            status => {
+                first_error.get_or_insert(status);
+            }
+        }
+    }
+    match first_error {
+        Some(status) => response(status, "PyPI upstream request failed"),
+        None => response(StatusCode::NOT_FOUND, "file not found"),
+    }
+}
+
+/// Appends files whose name is not present yet; the first member wins when two
+/// publish the same file name.
+fn push_unique(target: &mut Vec<Value>, files: impl IntoIterator<Item = Value>) {
+    for file in files {
+        let Some(filename) = file["filename"].as_str() else { continue };
+        if target.iter().any(|existing| existing["filename"].as_str() == Some(filename)) {
+            continue;
+        }
+        target.push(file);
+    }
+}
+
+fn database_failure(error: sqlx::Error) -> Response<Body> {
+    tracing::error!(%error, "PyPI repository query failed");
+    response(StatusCode::INTERNAL_SERVER_ERROR, "database operation failed")
 }
 
 /// Returns the upstream PEP 691 document for `project` through the shared
@@ -526,5 +675,113 @@ mod tests {
         );
         assert_eq!(with_accept("application/vnd.pypi.simple.v1+html"), HTML_TYPE);
         assert_eq!(negotiate(&HeaderMap::new()), "text/html; charset=utf-8");
+    }
+
+    #[tokio::test]
+    async fn group_pages_merge_hosted_members_and_serve_their_files() {
+        use axum::body::Body;
+        use axum::http::{header, Request};
+        use http_body_util::BodyExt;
+        use tower::ServiceExt;
+
+        let (_dir, state) = crate::testing::app_state(false).await;
+        for (id, name) in [("h1", "internal"), ("h2", "private")] {
+            crate::testing::insert_repository(&state, id, name, "pypi", "hosted", &json!({})).await;
+        }
+        crate::testing::insert_repository(
+            &state, "g", "all", "pypi", "group", &json!({"members": ["h1", "h2"]}),
+        ).await;
+        for (id, filename, version, bytes) in [
+            ("h1", "demo-1.0-py3-none-any.whl", "1.0", b"one".as_slice()),
+            ("h2", "demo-2.0-py3-none-any.whl", "2.0", b"two".as_slice()),
+        ] {
+            let blob = state.storage.put(bytes, None).await.unwrap();
+            sqlx::query(
+                "INSERT INTO pypi_hosted_files (repository_id, project, filename, version, digest) \
+                 VALUES (?, ?, ?, ?, ?)",
+            )
+            .bind(id).bind("demo").bind(filename).bind(version).bind(&blob.digest)
+            .execute(&state.db).await.unwrap();
+        }
+
+        let app = crate::data_plane::router().with_state(state.clone());
+        let response = app.clone().oneshot(
+            Request::builder()
+                .uri("/pypi/all/simple/demo/")
+                .header(header::ACCEPT, JSON_TYPE)
+                .body(Body::empty())
+                .unwrap(),
+        ).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        let document: Value = serde_json::from_slice(&body).unwrap();
+        let mut files: Vec<&str> = document["files"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|file| file["filename"].as_str().unwrap())
+            .collect();
+        files.sort_unstable();
+        assert_eq!(files, ["demo-1.0-py3-none-any.whl", "demo-2.0-py3-none-any.whl"]);
+        let url = document["files"][0]["url"].as_str().unwrap();
+        assert!(url.contains("/pypi/all/files/demo/"), "{url}");
+
+        let response = app.oneshot(
+            Request::builder()
+                .uri("/pypi/all/files/demo/demo-2.0-py3-none-any.whl")
+                .body(Body::empty())
+                .unwrap(),
+        ).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(&body[..], b"two");
+    }
+
+    #[tokio::test]
+    async fn hosted_members_shadow_proxies_for_a_project() {
+        use axum::body::Body;
+        use axum::http::{header, Request};
+        use http_body_util::BodyExt;
+        use tower::ServiceExt;
+
+        let (_dir, state) = crate::testing::app_state(true).await;
+        crate::testing::insert_repository(
+            &state, "p", "public", "pypi", "proxy", &json!({"upstream": {"url": "https://127.0.0.1:1/"}}),
+        ).await;
+        crate::testing::insert_repository(&state, "h", "internal", "pypi", "hosted", &json!({})).await;
+        crate::testing::insert_repository(
+            &state, "g", "all", "pypi", "group", &json!({"members": ["p", "h"]}),
+        ).await;
+        let blob = state.storage.put(b"private".as_slice(), None).await.unwrap();
+        sqlx::query(
+            "INSERT INTO pypi_hosted_files (repository_id, project, filename, version, digest) \
+             VALUES ('h', 'demo', 'demo-1.0-py3-none-any.whl', '1.0', ?)",
+        )
+        .bind(&blob.digest)
+        .execute(&state.db)
+        .await
+        .unwrap();
+
+        let app = crate::data_plane::router().with_state(state.clone());
+        // The proxy would fail to connect, so a 200 proves hosted shadowed it.
+        let response = app.clone().oneshot(
+            Request::builder()
+                .uri("/pypi/all/simple/demo/")
+                .header(header::ACCEPT, JSON_TYPE)
+                .body(Body::empty())
+                .unwrap(),
+        ).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        let document: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(document["files"].as_array().unwrap().len(), 1);
+
+        let response = app.oneshot(
+            Request::builder()
+                .uri("/pypi/all/files/demo/demo-9.9-py3-none-any.whl")
+                .body(Body::empty())
+                .unwrap(),
+        ).await.unwrap();
+        assert_eq!(response.status(), StatusCode::NOT_FOUND, "a file the hosted member lacks is not proxied");
     }
 }

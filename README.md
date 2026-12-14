@@ -21,9 +21,11 @@ Initial Rust service scaffold for the Vectra package and artifact registry.
 - Cargo sparse registries: a proxy with checksum-verified crate caching and
   hosted repositories with `cargo publish` and `cargo yank`
 - Read-only Go module proxy (`GOPROXY` protocol)
+- Group repositories for npm, PyPI and Cargo: one URL per format, host-first
+  resolution and merged package metadata
 - Dockerfile and Docker Compose deployment with persistent `/data` volume
 
-**Important:** npm Proxy is an initial read-only implementation, not production-complete. PyPI, Cargo and Go are proxies as well; PyPI and Cargo also have hosted repositories with publishing. npm publishing, group repositories, RBAC and OIDC are not implemented. Storage Engine is an internal service; no unauthenticated generic blob HTTP endpoint is exposed.
+**Important:** npm Proxy is an initial read-only implementation, not production-complete. PyPI, Cargo and Go are proxies as well; PyPI and Cargo also have hosted repositories with publishing. Group repositories exist for npm, PyPI and Cargo. npm publishing, RBAC and OIDC are not implemented. Storage Engine is an internal service; no unauthenticated generic blob HTTP endpoint is exposed.
 
 ## Project status
 
@@ -64,12 +66,45 @@ Validation returns `422`: names are 1–128 characters of ASCII letters, digits,
 `-`, `_`, `.`; `format` is one of `npm`, `pypi`, `go`, `cargo`; `kind` is one of
 `proxy`, `hosted`, `group`; `config` must be a JSON object. If `upstream.url` or
 `upstream_url` is present, it must be an HTTPS URL without embedded credentials.
-Duplicate names return `409`.
+Duplicate names return `409`. A group needs `config.members` (see below).
 
 `GET /api/v1/repositories` and `GET /api/v1/tokens` accept `q` (case-insensitive
 substring of the name), `limit` and `offset`. Without `limit` every match is
 returned; `total` is always the number of matches across all pages. Deleting a repository cascades to its npm cache
 rows and API tokens; orphaned blobs are left for the future garbage collector.
+
+### Group repositories
+
+A `group` puts several repositories of one format behind a single URL:
+
+```json
+{"name": "all", "format": "npm", "kind": "group", "config": {"members": ["<internal id>", "<npmjs id>"]}}
+```
+
+- `config.members` is an ordered list of repository ids of the group's own
+  format. Members must exist, must not be groups and must not repeat; the list
+  is validated on create and update. Groups are not available for Go yet. The
+  admin UI creates a group from member names and edits the list in place.
+- Reads consult hosted members first, then proxy members in the configured
+  order. `versions`, `dist-tags` and `time` from every npm member that has the
+  package are merged, keeping the first member's value on conflict; PyPI files
+  and Cargo index lines are merged the same way, by file name and `vers`. A
+  package name present in a hosted member is served from hosted members only,
+  so a public package cannot shadow a private one with the same name.
+- The first member that has a tarball, distribution file or crate serves it; a
+  member answering `404` is passed over, and other failures are reported only
+  when no member could serve.
+- Writes are refused with `405`: upload or publish to the hosted member
+  directly.
+- A token for the group reads through it, so member tokens are not needed. This
+  also works around uv sending one credential per host and npm allowing only
+  one proxy.
+- Deleting a repository that is a member leaves the group working with its
+  remaining members; the stale id is skipped.
+
+Address a group by name, exactly like any other repository:
+`/npm/<group>/...`, `/pypi/<group>/simple/...`, `/cargo/<group>/index/...`.
+Tarball, file, `dl` and `api` links stay below that prefix.
 
 ## Authentication and API tokens
 
@@ -322,7 +357,7 @@ packages through the proxy and verifies the blob cache. CI runs it on Node 22.
 
 ## npm Proxy (read-only adapter)
 
-The npm endpoint supports package metadata reads and tarball downloads for exactly one configured npm proxy repository. Repository `config` may contain `{"upstream":{"url":"https://registry.npmjs.org"}}` (or `{"upstream_url":"https://registry.npmjs.org"}`). If no upstream is configured, the public npm registry is used. Non-HTTPS upstreams and upstreams on private or loopback addresses are rejected, redirects are disabled, and tarball URLs must use the configured upstream host and port.
+The npm endpoint supports package metadata reads and tarball downloads for a proxy repository. `/npm/...` addresses the single proxy; every npm repository (proxy or group) is also reachable by name at `/npm/<repository>/...`, and a scoped `@scope/name` or a `-/` tarball path can never be mistaken for a repository name. npm has no hosted kind yet. Repository `config` may contain `{"upstream":{"url":"https://registry.npmjs.org"}}` (or `{"upstream_url":"https://registry.npmjs.org"}`). If no upstream is configured, the public npm registry is used. Non-HTTPS upstreams and upstreams on private or loopback addresses are rejected, redirects are disabled, and tarball URLs must use the configured upstream host and port.
 
 Metadata is cached per `Accept` representation (default, full, abbreviated) with upstream `ETag` / `Last-Modified` revalidation. Each response carries `Vary: Accept` and a variant-specific `ETag`. Stale metadata is served when the upstream is unavailable or returns a server error. Concurrent misses for the same metadata or tarball key are coalesced with per-key locks. Client metadata responses include a Vectra-generated `ETag` and support `If-None-Match`. Upstream metadata is requested gzip-compressed (the size cap applies to the decoded document), and clients that send `Accept-Encoding: gzip` get it compressed with `Vary: Accept, Accept-Encoding` and a per-encoding `ETag`: `next`'s abbreviated document is 2 MB instead of 26 MB. Documents ready to send (tarball URLs rewritten, `ETag`, gzip copy) are kept in memory, up to 256 MiB oldest-first, while their cache row is fresh, so a hit does not re-parse or re-compress the document. Tarballs are streamed into the content-addressed Storage Engine and reused on subsequent requests. Scoped package names are supported. Only `GET` and `HEAD` are accepted.
 
@@ -352,8 +387,10 @@ This is still not production-complete: the SSRF policy is IP-based without a per
 
 ## PyPI repositories (proxy and hosted)
 
-`/pypi/simple/<project>/` serves the simple index for exactly one PyPI proxy
-repository, and `/pypi/files/<project>/<filename>` serves distribution files:
+`/pypi/simple/<project>/` serves the simple index for the single PyPI proxy
+repository, and `/pypi/files/<project>/<filename>` serves distribution files.
+Every PyPI repository, proxy, hosted or group, is also reachable by name at
+`/pypi/<repository>/simple/<project>/` and `/pypi/<repository>/files/...`:
 
 ```bash
 pip install --index-url http://127.0.0.1:8080/pypi/simple/ requests
@@ -406,15 +443,16 @@ pip install --index-url http://__token__:vct_...@127.0.0.1:8080/pypi/internal/si
   is no yanking or deletion, and the uploaded metadata is not checked against
   the file contents.
 - Uploads are buffered in memory and limited to 100 MiB per request.
-- Dependencies that live on PyPI need the proxy as a second index. Tokens are
-  scoped to one repository, while uv sends one credential per host, so with two
-  indexes on the same Vectra uv needs a token that can read both (an admin
-  token today); pip keeps credentials per index URL.
+- Dependencies that live on PyPI need the proxy as a second index. Put the
+  hosted repository and a PyPI proxy in one `group` repository and use the
+  group's URL: one token reads both, which also avoids uv's one-credential-
+  per-host limit. pip keeps credentials per index URL.
 
 ## Cargo registries (proxy and hosted)
 
-`/cargo/index/` is a sparse index for exactly one Cargo proxy repository.
-Replace crates.io with it in `~/.cargo/config.toml`:
+`/cargo/index/` is a sparse index for the single Cargo proxy repository.
+Every Cargo repository is also reachable at `/cargo/<repository>/index/`.
+Replace crates.io with the proxy in `~/.cargo/config.toml`:
 
 ```toml
 [source.crates-io]

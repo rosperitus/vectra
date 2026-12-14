@@ -29,36 +29,7 @@ serve that goal come first.
   parallel there. An `errno -122` (EDQUOT) or an empty npm error log means the
   quota, not Vectra.
 
-## 1. Group repositories
-
-Why: CI should need one registry URL per format. Groups also remove two
-current problems: uv sends one credential per host, so two indexes on one
-Vectra with different repository tokens fail; and npm allows only one proxy.
-
-Approach:
-- `kind = "group"` with `config.members = [repository ids, in order]`, same
-  format only; validated in `api.rs` (`validate_config`), editable in the UI.
-- Reads go to the members in order; the first that has the package/version
-  wins. Writes are refused (publish to a hosted member directly).
-- Per format:
-  - npm: merge `versions` and `dist-tags` (hosted wins on conflicts so a private
-    package cannot be shadowed by a public one with the same name: decide and
-    document; safest is "if any hosted member has the name, use only hosted").
-  - PyPI: union of files by filename, hosted first; same shadowing rule.
-  - Cargo: index lines by `vers`, hosted first.
-  - Go: proxy only today, so groups only matter once there is a Go hosted kind.
-- Authorization: a token for the group grants reading through it; member
-  tokens are not needed.
-- Also give npm named routes (`/npm/<repository>/...`) like PyPI and Cargo, so
-  several npm proxies or a hosted npm can exist.
-
-Touch points: `data_plane.rs` (npm), `pypi.rs`, `cargo.rs`, `api.rs`, `ui.rs`,
-README sections per format.
-
-Risks: dependency confusion (name shadowing), cache keys and the prepared npm
-document cache must include the group id, metadata TTL of the merged result.
-
-## 2. npm publishing (hosted npm)
+## 1. npm publishing (hosted npm)
 
 Why: npm is the most used format and the only one without hosted packages.
 
@@ -66,11 +37,11 @@ Approach: `npm publish` sends `PUT /npm/<name>` with a packument whose
 `_attachments` hold the base64 tarball. Store the tarball as a blob, add the
 version to a hosted packument table, update `dist-tags`. Refuse republishing a
 version (409) like Cargo and PyPI. `npm dist-tag` and `npm deprecate` are
-follow-ups; `npm unpublish` should be refused or admin-only. Needs named npm
-routes from stage 1. Check the exact request shape against current npm
-documentation before writing it.
+follow-ups; `npm unpublish` should be refused or admin-only. Named npm routes
+already exist (`/npm/<repository>/...`), including group repositories. Check the
+exact request shape against current npm documentation before writing it.
 
-## 3. Smaller CI-relevant items
+## 2. Smaller CI-relevant items
 
 - Token expiry and rotation: `expires_at` and `last_used_at` on `auth_tokens`
   (migration), shown and set in the UI and API; expired tokens get 401.
@@ -89,7 +60,7 @@ documentation before writing it.
   `pypi_hosted.rs` constants); PyPI uploads streamed to storage instead of
   buffered.
 
-## 4. Production and scale (later)
+## 3. Production and scale (later)
 
 - RBAC, user accounts, OIDC; audit log of admin actions.
 - PostgreSQL backend and S3-compatible blob storage for several nodes; shared

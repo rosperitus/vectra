@@ -37,6 +37,20 @@ pub(crate) async fn handle(
 async fn project_page(
     state: &AppState, repository_id: &str, project: &str, files_url: &str, headers: &HeaderMap, method: &Method,
 ) -> Response<Body> {
+    let files = match project_files(state, repository_id, project).await {
+        Ok(files) if files.is_empty() => return response(StatusCode::NOT_FOUND, "project not found"),
+        Ok(files) => files,
+        Err(error) => return database_failure(error),
+    };
+    let document = json!({ "meta": { "api-version": "1.1" }, "name": project, "files": files });
+    project_response(document, project, files_url, headers, method, 0)
+}
+
+/// Files of `project` as stored, in upload order; empty when the project is
+/// unknown. Group repositories merge these with proxy project pages.
+pub(crate) async fn project_files(
+    state: &AppState, repository_id: &str, project: &str,
+) -> Result<Vec<Value>, sqlx::Error> {
     let rows = sqlx::query_as::<_, (String, String, Option<String>)>(
         "SELECT filename, digest, requires_python FROM pypi_hosted_files WHERE repository_id = ? AND project = ? \
          ORDER BY uploaded_at, rowid",
@@ -44,13 +58,8 @@ async fn project_page(
     .bind(repository_id)
     .bind(project)
     .fetch_all(&state.db)
-    .await;
-    let rows = match rows {
-        Ok(rows) if rows.is_empty() => return response(StatusCode::NOT_FOUND, "project not found"),
-        Ok(rows) => rows,
-        Err(error) => return database_failure(error),
-    };
-    let files: Vec<Value> = rows
+    .await?;
+    Ok(rows
         .into_iter()
         .map(|(filename, digest, requires_python)| {
             let mut file = json!({ "filename": filename, "url": "", "hashes": { "sha256": digest } });
@@ -59,23 +68,42 @@ async fn project_page(
             }
             file
         })
-        .collect();
-    let document = json!({ "meta": { "api-version": "1.1" }, "name": project, "files": files });
-    project_response(document, project, files_url, headers, method, 0)
+        .collect())
 }
 
-async fn download(
-    state: &AppState, repository_id: &str, project: &str, filename: &str, method: &Method,
-) -> Response<Body> {
-    let digest = sqlx::query_scalar::<_, String>(
+/// Digest of an uploaded file, or `None` when this repository does not have it.
+pub(crate) async fn file_digest(
+    state: &AppState, repository_id: &str, project: &str, filename: &str,
+) -> Result<Option<String>, sqlx::Error> {
+    sqlx::query_scalar::<_, String>(
         "SELECT digest FROM pypi_hosted_files WHERE repository_id = ? AND project = ? AND filename = ?",
     )
     .bind(repository_id)
     .bind(project)
     .bind(filename)
     .fetch_optional(&state.db)
-    .await;
-    let digest = match digest {
+    .await
+}
+
+/// Whether the repository has any file for `project`; a group uses this to
+/// decide that hosted members shadow proxy members for a project name.
+pub(crate) async fn project_exists(
+    state: &AppState, repository_id: &str, project: &str,
+) -> Result<bool, sqlx::Error> {
+    let found = sqlx::query_scalar::<_, i64>(
+        "SELECT EXISTS(SELECT 1 FROM pypi_hosted_files WHERE repository_id = ? AND project = ?)",
+    )
+    .bind(repository_id)
+    .bind(project)
+    .fetch_one(&state.db)
+    .await?;
+    Ok(found != 0)
+}
+
+async fn download(
+    state: &AppState, repository_id: &str, project: &str, filename: &str, method: &Method,
+) -> Response<Body> {
+    let digest = match file_digest(state, repository_id, project, filename).await {
         Ok(Some(digest)) => digest,
         Ok(None) => return response(StatusCode::NOT_FOUND, "file not found"),
         Err(error) => return database_failure(error),

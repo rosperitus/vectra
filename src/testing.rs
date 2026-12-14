@@ -1,0 +1,63 @@
+//! Fixtures shared by unit tests: an isolated database and blob store.
+
+use crate::{
+    cache::CachePolicy,
+    config::Config,
+    state::AppState,
+};
+use serde_json::Value;
+use tempfile::TempDir;
+
+/// A migrated, empty Vectra instance on a scratch directory.
+pub(crate) async fn app_state(allow_private_upstreams: bool) -> (TempDir, AppState) {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let config = Config {
+        host: "127.0.0.1".to_owned(),
+        port: 0,
+        log_level: "error".to_owned(),
+        storage_path: dir.path().join("blobs").to_string_lossy().into_owned(),
+        database_path: dir.path().join("vectra.db").to_string_lossy().into_owned(),
+        allow_private_upstreams,
+        admin_token: None,
+        gc_enabled: false,
+        gc_grace_seconds: 0,
+        gc_interval_seconds: 3600,
+        upstream_concurrency: 8,
+        upstream_retries: 0,
+        upstream_retry_base_ms: 1,
+        upstream_circuit_threshold: 5,
+        upstream_circuit_cooldown_seconds: 30,
+        auth_failure_limit: 10,
+        cache_max_bytes: 0,
+        cache_max_idle_days: 0,
+        cache_defaults: CachePolicy::default(),
+        prepared_cache_bytes: 256 * 1024 * 1024,
+        trusted_proxies: Vec::new(),
+        public_url: None,
+        backup_path: dir.path().join("backups").to_string_lossy().into_owned(),
+        backup_hold_seconds: 60,
+    };
+    let state = AppState::new(config).await.expect("state");
+    (dir, state)
+}
+
+/// Inserts a repository directly, bypassing the API so tests can build a group
+/// whose members are already in place.
+pub(crate) async fn insert_repository(
+    state: &AppState,
+    id: &str,
+    name: &str,
+    format: &str,
+    kind: &str,
+    config: &Value,
+) {
+    sqlx::query("INSERT INTO repositories (id, name, format, kind, config) VALUES (?, ?, ?, ?, ?)")
+        .bind(id)
+        .bind(name)
+        .bind(format)
+        .bind(kind)
+        .bind(config.to_string())
+        .execute(&state.db)
+        .await
+        .expect("insert repository");
+}

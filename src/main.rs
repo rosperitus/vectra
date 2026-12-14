@@ -14,6 +14,8 @@ mod pypi;
 mod pypi_hosted;
 mod state;
 mod storage;
+#[cfg(test)]
+mod testing;
 mod ui;
 mod upstream;
 
