@@ -29,6 +29,10 @@ pub struct Config {
     pub trusted_proxies: Vec<crate::net::IpRange>,
     /// Origin used in every link Vectra hands out, e.g. `https://vectra.example.com`.
     pub public_url: Option<String>,
+    /// Directory for database snapshots taken by the backup endpoint and CLI.
+    pub backup_path: String,
+    /// How long a snapshot pauses garbage collection; 0 disables the hold.
+    pub backup_hold_seconds: u64,
 }
 
 impl Config {
@@ -47,6 +51,7 @@ impl Config {
         let public_url = env_optional("VECTRA_PUBLIC_URL")
             .map(|value| public_origin(&value).map_err(|error| format!("VECTRA_PUBLIC_URL: {error}")))
             .transpose()?;
+        let gc_grace_seconds = env_u64("VECTRA_GC_GRACE_SECONDS", 3600);
         Ok(Self {
             host: env_or("VECTRA_HOST", "0.0.0.0"),
             port: std::env::var("VECTRA_PORT")
@@ -59,7 +64,7 @@ impl Config {
             allow_private_upstreams: env_flag("VECTRA_ALLOW_PRIVATE_UPSTREAMS"),
             admin_token: env_optional("VECTRA_ADMIN_TOKEN"),
             gc_enabled: env_flag_or("VECTRA_GC_ENABLED", true),
-            gc_grace_seconds: env_u64("VECTRA_GC_GRACE_SECONDS", 3600),
+            gc_grace_seconds,
             gc_interval_seconds: env_u64("VECTRA_GC_INTERVAL_SECONDS", 3600),
             upstream_concurrency: env_u64("VECTRA_UPSTREAM_CONCURRENCY", 32) as usize,
             upstream_retries: env_u64("VECTRA_UPSTREAM_RETRIES", 2) as usize,
@@ -73,6 +78,8 @@ impl Config {
             prepared_cache_bytes: env_bytes("VECTRA_PREPARED_CACHE_BYTES", 256 * 1024 * 1024),
             trusted_proxies,
             public_url,
+            backup_path: env_or("VECTRA_BACKUP_PATH", "./data/backups"),
+            backup_hold_seconds: env_u64("VECTRA_BACKUP_HOLD_SECONDS", gc_grace_seconds),
         })
     }
 

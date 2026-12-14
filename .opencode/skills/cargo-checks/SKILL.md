@@ -31,13 +31,16 @@ SQLx. All commands run from the repository root.
 
 - `cargo fmt --check` is **not** a gate: the existing codebase is intentionally
   compact and not rustfmt-normalized.
-- `cargo test` should report 82 unit tests on the current tree: twelve storage,
-  garbage-collection, eviction and repair tests, two configuration tests, seven upstream-resilience tests, five PyPI adapter tests, two hosted PyPI tests, four Cargo adapter tests, three hosted Cargo tests, three Go adapter tests, ten
-  npm adapter tests (decoding, traversal rejection, tarball URL security,
-  `Accept` variants, cache policy parsing, insecure upstream rejection, tarball
-  host/port policy), three cache policy tests, four upstream-address policy
-  tests, nine authentication tests, ten repository, token and maintenance API
-  tests, one observability metrics test and seven admin UI tests.
+- `cargo test` should report 86 unit tests on the current tree: twelve storage,
+  garbage-collection, eviction and repair tests, three backup snapshot and hold
+  tests, two configuration tests, seven upstream-resilience tests, five PyPI
+  adapter tests, two hosted PyPI tests, four Cargo adapter tests, three hosted
+  Cargo tests, three Go adapter tests, ten npm adapter tests (decoding,
+  traversal rejection, tarball URL security, `Accept` variants, cache policy
+  parsing, insecure upstream rejection, tarball host/port policy), three cache
+  policy tests, four upstream-address policy tests, nine authentication tests,
+  eleven repository, token and maintenance API tests, one observability metrics
+  test and seven admin UI tests.
 - `tests/npm_cli.rs` is an opt-in end-to-end test. Without `VECTRA_NPM_E2E=1`
   it prints a skip notice and returns; with the variable set it needs `npm` and
   network access: `VECTRA_NPM_E2E=1 cargo test --test npm_cli -- --nocapture`.

@@ -34,6 +34,9 @@ struct Metrics {
     upstream_duration: HistogramVec,
     cache_bytes: IntGauge,
     evicted_bytes: IntCounter,
+    backup_timestamp: IntGauge,
+    backup_bytes: IntGauge,
+    collection_paused: IntGauge,
 }
 
 fn registry() -> &'static Metrics {
@@ -86,6 +89,21 @@ fn registry() -> &'static Metrics {
             "Bytes of cached proxy files released by eviction",
         )
         .expect("valid eviction counter");
+        let backup_timestamp = IntGauge::new(
+            "vectra_backup_last_success_timestamp_seconds",
+            "Unix timestamp of the most recent successful database snapshot",
+        )
+        .expect("valid backup timestamp gauge");
+        let backup_bytes = IntGauge::new(
+            "vectra_backup_database_bytes",
+            "Size of the most recent database snapshot",
+        )
+        .expect("valid backup size gauge");
+        let collection_paused = IntGauge::new(
+            "vectra_gc_collection_paused",
+            "Whether a backup snapshot is holding garbage collection back (1) or not (0)",
+        )
+        .expect("valid collection hold gauge");
         for collector in [
             Box::new(audit_objects.clone()) as Box<dyn prometheus::core::Collector>,
             Box::new(audit_timestamp.clone()),
@@ -94,6 +112,9 @@ fn registry() -> &'static Metrics {
             Box::new(upstream_duration.clone()),
             Box::new(cache_bytes.clone()),
             Box::new(evicted_bytes.clone()),
+            Box::new(backup_timestamp.clone()),
+            Box::new(backup_bytes.clone()),
+            Box::new(collection_paused.clone()),
         ] {
             prometheus::default_registry()
                 .register(collector)
@@ -107,6 +128,9 @@ fn registry() -> &'static Metrics {
             upstream_duration,
             cache_bytes,
             evicted_bytes,
+            backup_timestamp,
+            backup_bytes,
+            collection_paused,
         }
     })
 }
@@ -177,6 +201,18 @@ pub fn record_eviction(report: &crate::storage::EvictionReport) {
     metrics.evicted_bytes.inc_by(report.evicted_bytes);
 }
 
+pub fn record_backup(report: &crate::backup::BackupReport) {
+    let metrics = registry();
+    metrics.backup_timestamp.set(unix_timestamp());
+    metrics.backup_bytes.set(report.bytes.min(i64::MAX as u64) as i64);
+    record_collection_paused(report.collection_paused_until.is_some());
+}
+
+/// Publishes whether a snapshot currently holds collection back.
+pub fn record_collection_paused(paused: bool) {
+    registry().collection_paused.set(i64::from(paused));
+}
+
 pub fn record_repair(report: &StorageRepairReport) {
     record_audit(&report.audit);
     let metrics = registry();
@@ -236,10 +272,26 @@ mod tests {
         record_cache("npm", "metadata", CacheResult::Revalidated);
         record_upstream("registry.example:443", "2xx", Duration::from_millis(5));
         assert_eq!(upstream_samples("registry.example:443", "2xx"), 1);
+        record_backup(&crate::backup::BackupReport {
+            database: "/backups/vectra-test.db".to_owned(),
+            bytes: 4096,
+            created_at: "2026-12-14T10:00:00Z".to_owned(),
+            integrity: "ok".to_owned(),
+            collection_paused_seconds: 60,
+            collection_paused_until: Some("2026-12-14T10:01:00Z".to_owned()),
+        });
         let mut buffer = Vec::new();
         encoder.encode(&prometheus::gather(), &mut buffer).expect("encode metrics");
         let text = String::from_utf8(buffer).expect("utf-8 metrics");
         assert!(text.contains(r#"vectra_proxy_cache_requests_total{format="npm",kind="metadata",result="revalidated"} 1"#), "{text}");
         assert!(text.contains("vectra_upstream_request_duration_seconds_bucket"));
+        assert!(text.contains("vectra_backup_last_success_timestamp_seconds"));
+        assert!(text.contains("vectra_backup_database_bytes 4096"), "{text}");
+        assert!(text.contains("vectra_gc_collection_paused 1"));
+        record_collection_paused(false);
+        let mut buffer = Vec::new();
+        encoder.encode(&prometheus::gather(), &mut buffer).expect("encode metrics");
+        let text = String::from_utf8(buffer).expect("utf-8 metrics");
+        assert!(text.contains("vectra_gc_collection_paused 0"));
     }
 }

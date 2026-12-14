@@ -10,6 +10,7 @@ services:
       VECTRA_PORT: 8080
       VECTRA_STORAGE_PATH: /data/blobs
       VECTRA_DATABASE_PATH: /data/vectra.db
+      VECTRA_BACKUP_PATH: /data/backups
       VECTRA_ADMIN_TOKEN: ${VECTRA_ADMIN_TOKEN:-}
       # Behind a reverse proxy: the public origin and the proxy addresses.
       VECTRA_PUBLIC_URL: ${VECTRA_PUBLIC_URL:-}

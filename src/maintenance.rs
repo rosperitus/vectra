@@ -45,8 +45,15 @@ pub async fn evict_and_collect(state: &AppState) -> Result<EvictionPass, crate::
     Ok(EvictionPass { eviction, garbage_collection })
 }
 
-/// Runs garbage collection once and logs a summary.
+/// Runs garbage collection once, serialized with backup snapshots so no blob is
+/// removed while a copy is being taken. The explicit hold is not consulted here:
+/// an admin who asks for collection gets it.
 pub async fn run_once(state: &AppState) -> Result<StorageGcReport, crate::storage::StorageError> {
+    let _guard = state.backup.lock().await;
+    collect_once(state).await
+}
+
+async fn collect_once(state: &AppState) -> Result<StorageGcReport, crate::storage::StorageError> {
     let grace = Duration::from_secs(state.config.gc_grace_seconds);
     let report = state.storage.collect_garbage(grace).await?;
     if report.changed() {
@@ -82,7 +89,13 @@ pub async fn audit_once(state: &AppState) -> Result<StorageAuditReport, crate::s
 }
 
 /// Repairs what can be repaired safely and publishes the outcome as metrics.
+/// Serialized with snapshots because repair can remove files.
 pub async fn repair_once(state: &AppState) -> Result<StorageRepairReport, crate::storage::StorageError> {
+    let _guard = state.backup.lock().await;
+    repair_pass(state).await
+}
+
+async fn repair_pass(state: &AppState) -> Result<StorageRepairReport, crate::storage::StorageError> {
     let grace = Duration::from_secs(state.config.gc_grace_seconds);
     let report = state.storage.repair(grace).await?;
     crate::observability::record_repair(&report);
@@ -106,11 +119,25 @@ pub async fn repair_once(state: &AppState) -> Result<StorageRepairReport, crate:
 pub async fn worker(state: AppState) {
     let interval = Duration::from_secs(state.config.gc_interval_seconds.max(1));
     loop {
+        // Eviction only drops cache rows; the bytes go with collection below,
+        // which a snapshot can hold back.
         if let Err(error) = evict_once(&state).await {
             tracing::warn!(%error, "proxy cache eviction failed");
         }
-        if let Err(error) = run_once(&state).await {
-            tracing::warn!(%error, "garbage collection failed");
+        {
+            // Held only for the pass, never across the sleep, so a backup can
+            // take the lock as soon as this pass ends.
+            let _guard = state.backup.lock().await;
+            // Re-checked under the lock: a snapshot may have registered its hold
+            // while this pass was waiting for a previous one to finish.
+            if state.backup.collection_paused() {
+                tracing::info!(
+                    remaining_seconds = state.backup.remaining().map_or(0, |left| left.as_secs()),
+                    "garbage collection paused by a backup snapshot"
+                );
+            } else if let Err(error) = collect_once(&state).await {
+                tracing::warn!(%error, "garbage collection failed");
+            }
         }
         tokio::time::sleep(interval).await;
     }

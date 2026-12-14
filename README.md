@@ -213,6 +213,25 @@ Storage integrity is checked with `POST /api/v1/maintenance/audit`, which hashes
 
 The last audit/repair publishes `vectra_storage_audit_objects{state=...}` (verified, missing, corrupt, orphan, temporary), `vectra_storage_audit_last_run_timestamp_seconds` and the repair counter `vectra_storage_repair_actions_total{action=...}` on `/metrics`.
 
+### Backup and restore
+
+`POST /api/v1/maintenance/backup` (admin-only) writes a consistent copy of the database with SQLite's `VACUUM INTO` into `VECTRA_BACKUP_PATH`, then opens the copy and runs `PRAGMA integrity_check` before returning it. Blob bytes are immutable and are copied separately. Because that copy takes time, a snapshot pauses garbage collection for `VECTRA_BACKUP_HOLD_SECONDS` (by default the `VECTRA_GC_GRACE_SECONDS` value); `POST /api/v1/maintenance/backup/release` ends the hold early. The hold lives in memory, so a restart clears it, and the admin UI shows the remaining time.
+
+```bash
+# Snapshot, copy the blobs, then release the hold.
+curl -X POST -H "Authorization: Bearer $TOKEN" \
+  http://localhost:8080/api/v1/maintenance/backup
+rsync -a /data/blobs/ /backup/blobs/
+curl -X POST -H "Authorization: Bearer $TOKEN" \
+  http://localhost:8080/api/v1/maintenance/backup/release
+
+# Or from a shell, without the HTTP API (configuration still comes from the
+# environment):
+vectra backup /backup
+```
+
+Restore: stop Vectra, put the snapshot database and the blob directory back, start Vectra, and run `POST /api/v1/maintenance/audit`. Missing proxy cache objects heal on their next request; a missing hosted blob is real loss and the audit reports it. The latest snapshot size, time and hold state are exported as `vectra_backup_database_bytes`, `vectra_backup_last_success_timestamp_seconds` and `vectra_gc_collection_paused` on `/metrics`.
+
 Proxy traffic is exported too. `vectra_proxy_cache_requests_total{format,kind,result}`
 counts how index and file lookups (`npm` metadata and tarballs; `pypi`,
 `cargo` and `go` index and files) were answered: `hit` (fresh cache),
@@ -253,6 +272,8 @@ The named `vectra_data` volume persists both the SQLite database and artifact st
 | `VECTRA_GC_ENABLED` | `true` | Run the background garbage-collection worker |
 | `VECTRA_GC_GRACE_SECONDS` | `3600` | Age before an unreferenced object may be deleted |
 | `VECTRA_GC_INTERVAL_SECONDS` | `3600` | Delay between background maintenance passes (eviction, then collection) |
+| `VECTRA_BACKUP_PATH` | `./data/backups` | Directory for database snapshots taken by the API and the CLI |
+| `VECTRA_BACKUP_HOLD_SECONDS` | `VECTRA_GC_GRACE_SECONDS` | How long a snapshot pauses garbage collection; `0` disables the hold |
 | `VECTRA_CACHE_MAX_BYTES` | `0` | Cap on proxy cache files, e.g. `50GiB` or `512M` (binary units); `0` means no cap |
 | `VECTRA_CACHE_MAX_IDLE_DAYS` | `0` | Drop proxy cache files and index documents unused for this many days; `0` keeps them |
 | `VECTRA_METADATA_TTL_SECONDS` | `300` | Default `metadata_ttl_seconds` for repositories |
@@ -273,7 +294,7 @@ The named `vectra_data` volume persists both the SQLite database and artifact st
 ## Layout
 
 ```text
-src/{main,config,state,api,auth,data_plane,pypi,pypi_hosted,cargo,cargo_hosted,go,net,upstream,storage,maintenance,cache,observability,ui}.rs
+src/{main,config,state,api,auth,backup,data_plane,pypi,pypi_hosted,cargo,cargo_hosted,go,net,upstream,storage,maintenance,cache,observability,ui}.rs
 migrations/{0001_initial,0002_blob_references,0003_npm_proxy_cache,0004_npm_metadata_variants,0005_auth_tokens,0006_pypi_proxy_cache,0007_cargo_proxy_cache,0008_go_proxy_cache,0009_publishing,0010_pypi_hosted,0011_blob_access}.sql
 deployments/compose/docker-compose.yml
 docs/{status,architecture,storage-engine,vectra-technical-specification}.md
@@ -284,8 +305,8 @@ tests/npm_cli.rs
 
 ## Next implementation steps
 
-See [docs/next-steps.md](docs/next-steps.md): backup and restore, group
-repositories, npm publishing, then smaller CI items and production work.
+See [docs/next-steps.md](docs/next-steps.md): group repositories, npm
+publishing, then smaller CI items and production work.
 
 ## Tests
 

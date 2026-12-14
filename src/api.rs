@@ -46,6 +46,8 @@ pub fn router(state: &AppState) -> Router<AppState> {
         .route("/maintenance/audit", post(run_audit))
         .route("/maintenance/repair", post(run_repair))
         .route("/maintenance/evict", post(run_evict))
+        .route("/maintenance/backup", post(run_backup))
+        .route("/maintenance/backup/release", post(release_backup))
         .route_layer(axum::middleware::from_fn_with_state(
             state.clone(),
             crate::auth::require_admin,
@@ -550,6 +552,44 @@ async fn run_evict(State(state): State<AppState>) -> Result<Json<crate::maintena
         .map_err(|error| maintenance_error(error, "cache eviction failed"))
 }
 
+/// `?hold_seconds=` overrides `VECTRA_BACKUP_HOLD_SECONDS` for this snapshot.
+#[derive(Deserialize, Default)]
+struct BackupParams {
+    hold_seconds: Option<u64>,
+}
+
+async fn run_backup(
+    State(state): State<AppState>,
+    Query(params): Query<BackupParams>,
+) -> Result<Json<crate::backup::BackupReport>, ApiError> {
+    crate::backup::snapshot(&state, None, params.hold_seconds)
+        .await
+        .map(Json)
+        .map_err(|error| {
+            tracing::error!(%error, "database backup failed");
+            api_error(StatusCode::INTERNAL_SERVER_ERROR, "database backup failed")
+        })
+}
+
+#[derive(Serialize)]
+struct CollectionState {
+    collection_paused: bool,
+    collection_paused_seconds: Option<u64>,
+}
+
+fn collection_state(state: &AppState) -> CollectionState {
+    CollectionState {
+        collection_paused: state.backup.collection_paused(),
+        collection_paused_seconds: state.backup.remaining().map(|left| left.as_secs()),
+    }
+}
+
+async fn release_backup(State(state): State<AppState>) -> Json<CollectionState> {
+    state.backup.release();
+    crate::observability::record_collection_paused(false);
+    Json(collection_state(&state))
+}
+
 fn maintenance_error(error: crate::storage::StorageError, context: &'static str) -> ApiError {
     tracing::error!(%error, context, "maintenance operation failed");
     api_error(StatusCode::INTERNAL_SERVER_ERROR, context)
@@ -696,6 +736,8 @@ mod tests {
             prepared_cache_bytes: 256 * 1024 * 1024,
             trusted_proxies: Vec::new(),
             public_url: None,
+            backup_path: dir.path().join("backups").to_string_lossy().into_owned(),
+            backup_hold_seconds: 60,
         };
         let state = AppState::new(config).await.expect("state");
         let app = router(&state).with_state(state.clone());
@@ -1139,5 +1181,89 @@ mod tests {
         assert_eq!(status, StatusCode::OK, "body: {repair}");
         assert_eq!(repair["pruned_catalog_rows"], 1);
         assert!(!state.storage.exists(&blob.digest).await.expect("exists"));
+    }
+
+    #[tokio::test]
+    async fn backup_snapshot_is_consistent_during_writes_and_holds_collection() {
+        use std::sync::{
+            atomic::{AtomicBool, Ordering},
+            Arc,
+        };
+
+        let admin = "bootstrap-admin";
+        let (_dir, state, app) = test_app_with(Some(admin), false).await;
+        sqlx::query("CREATE TABLE IF NOT EXISTS backup_probe (id INTEGER PRIMARY KEY, note TEXT)")
+            .execute(&state.db)
+            .await
+            .expect("probe table");
+
+        let running = Arc::new(AtomicBool::new(true));
+        let writer_running = running.clone();
+        let writer_db = state.db.clone();
+        let writer = tokio::spawn(async move {
+            let mut id = 0_u64;
+            while writer_running.load(Ordering::Relaxed) {
+                id += 1;
+                if sqlx::query("INSERT INTO backup_probe (note) VALUES (?)")
+                    .bind(format!("row {id}"))
+                    .execute(&writer_db)
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        });
+
+        let (status, _) = send(&app, Method::POST, "/maintenance/backup", None).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+        let (status, report) =
+            send_auth(&app, Method::POST, "/maintenance/backup", None, Some(admin)).await;
+        running.store(false, Ordering::Relaxed);
+        writer.await.expect("writer task");
+
+        assert_eq!(status, StatusCode::OK, "body: {report}");
+        assert_eq!(report["integrity"], "ok");
+        assert_eq!(report["collection_paused_seconds"], 60);
+        assert!(report["collection_paused_until"].is_string());
+        assert!(state.backup.collection_paused());
+
+        let path = report["database"].as_str().expect("snapshot path");
+        let pool = sqlx::sqlite::SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(
+                sqlx::sqlite::SqliteConnectOptions::new()
+                    .filename(path)
+                    .create_if_missing(false),
+            )
+            .await
+            .expect("open snapshot");
+        let integrity = sqlx::query_scalar::<_, String>("PRAGMA integrity_check")
+            .fetch_all(&pool)
+            .await
+            .expect("integrity check");
+        assert_eq!(integrity, vec!["ok".to_owned()]);
+        let schema: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name = 'repositories'",
+        )
+        .fetch_one(&pool)
+        .await
+        .expect("snapshot schema");
+        assert_eq!(schema, 1);
+        pool.close().await;
+
+        let (status, released) = send_auth(
+            &app,
+            Method::POST,
+            "/maintenance/backup/release",
+            None,
+            Some(admin),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "body: {released}");
+        assert_eq!(released["collection_paused"], false);
+        assert!(!state.backup.collection_paused());
     }
 }

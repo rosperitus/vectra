@@ -29,38 +29,7 @@ serve that goal come first.
   parallel there. An `errno -122` (EDQUOT) or an empty npm error log means the
   quota, not Vectra.
 
-## 1. Backup and restore
-
-Why: losing the database means every runner starts cold at once, and hosted
-packages (Cargo, PyPI) exist nowhere else.
-
-What exists: SQLite in WAL mode at `VECTRA_DATABASE_PATH`; content-addressed
-blobs under `VECTRA_STORAGE_PATH/sha256/<2>/<2>/<digest>` that never change
-once written; the garbage collector deletes blobs whose owner rows are gone,
-after `VECTRA_GC_GRACE_SECONDS`.
-
-Approach:
-- `POST /api/v1/maintenance/backup` (admin) writes a consistent database copy
-  with `VACUUM INTO '<dir>/vectra-<timestamp>.db'` into `VECTRA_BACKUP_PATH`.
-  Blobs are copied by the operator (rsync/restic of the blob directory) after
-  the database snapshot: a blob referenced by the snapshot is old enough to be
-  in the copy.
-- The risk is the collector deleting a blob between the database snapshot and
-  the blob copy. Either pause collection while a backup is marked running
-  (simplest: a flag in `AppState` that `maintenance::worker` checks), or
-  document "copy blobs within `VECTRA_GC_GRACE_SECONDS` of the snapshot".
-- Restore: stop Vectra, put the database and blob directory back, start, run
-  `POST /api/v1/maintenance/audit`. Missing proxy-cache blobs heal themselves
-  (handlers refetch when `storage.open` fails); missing hosted blobs are real
-  loss and audit reports them.
-- Optional: `vectra backup <dir>` as a CLI subcommand of the same binary for
-  cron, without the HTTP API.
-
-Done when: backup endpoint (and/or CLI), restore procedure in README, a test
-that a snapshot taken during writes opens and passes `PRAGMA integrity_check`,
-and a live backup → wipe → restore → `npm ci` + `pip install` from hosted run.
-
-## 2. Group repositories
+## 1. Group repositories
 
 Why: CI should need one registry URL per format. Groups also remove two
 current problems: uv sends one credential per host, so two indexes on one
@@ -89,7 +58,7 @@ README sections per format.
 Risks: dependency confusion (name shadowing), cache keys and the prepared npm
 document cache must include the group id, metadata TTL of the merged result.
 
-## 3. npm publishing (hosted npm)
+## 2. npm publishing (hosted npm)
 
 Why: npm is the most used format and the only one without hosted packages.
 
@@ -98,10 +67,10 @@ Approach: `npm publish` sends `PUT /npm/<name>` with a packument whose
 version to a hosted packument table, update `dist-tags`. Refuse republishing a
 version (409) like Cargo and PyPI. `npm dist-tag` and `npm deprecate` are
 follow-ups; `npm unpublish` should be refused or admin-only. Needs named npm
-routes from stage 2. Check the exact request shape against current npm
+routes from stage 1. Check the exact request shape against current npm
 documentation before writing it.
 
-## 4. Smaller CI-relevant items
+## 3. Smaller CI-relevant items
 
 - Token expiry and rotation: `expires_at` and `last_used_at` on `auth_tokens`
   (migration), shown and set in the UI and API; expired tokens get 401.
@@ -120,7 +89,7 @@ documentation before writing it.
   `pypi_hosted.rs` constants); PyPI uploads streamed to storage instead of
   buffered.
 
-## 5. Production and scale (later)
+## 4. Production and scale (later)
 
 - RBAC, user accounts, OIDC; audit log of admin actions.
 - PostgreSQL backend and S3-compatible blob storage for several nodes; shared

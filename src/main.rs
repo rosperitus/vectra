@@ -1,5 +1,6 @@
 mod api;
 mod auth;
+mod backup;
 mod cache;
 mod cargo;
 mod cargo_hosted;
@@ -17,12 +18,30 @@ mod ui;
 mod upstream;
 
 use axum::{routing::get, Router};
-use std::net::SocketAddr;
+use std::{net::SocketAddr, path::PathBuf};
 use tokio::net::TcpListener;
 use tracing::info;
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    match std::env::args().nth(1).as_deref() {
+        None => {}
+        Some("backup") => {
+            let directory = std::env::args().nth(2).map(PathBuf::from);
+            return backup_command(directory).await;
+        }
+        Some("-h" | "--help" | "help") => {
+            println!("usage: vectra [backup [directory]]");
+            return Ok(());
+        }
+        Some(command) => {
+            return Err(format!(
+                "unknown command `{command}`; usage: vectra [backup [directory]]"
+            )
+            .into());
+        }
+    }
+
     let config = config::Config::from_env().map_err(|error| format!("invalid configuration: {error}"))?;
     observability::init(&config.log_level);
     cache::CachePolicy::set_defaults(config.cache_defaults);
@@ -47,6 +66,20 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     info!(%addr, database = %config.database_path, "Vectra is listening");
     axum::serve(listener, app.into_make_service_with_connect_info::<SocketAddr>())
         .with_graceful_shutdown(shutdown_signal()).await?;
+    Ok(())
+}
+
+/// `vectra backup [directory]`: the same snapshot the admin endpoint takes, for
+/// cron and for hosts that cannot reach the HTTP API. Configuration comes from
+/// the environment exactly as for the server.
+async fn backup_command(
+    directory: Option<PathBuf>,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let config = config::Config::from_env().map_err(|error| format!("invalid configuration: {error}"))?;
+    observability::init(&config.log_level);
+    let state = state::AppState::new(config).await?;
+    let report = backup::snapshot(&state, directory.as_deref(), None).await?;
+    println!("{}", serde_json::to_string_pretty(&report)?);
     Ok(())
 }
 

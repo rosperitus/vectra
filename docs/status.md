@@ -3,11 +3,12 @@
 Living document: what is implemented, what is verified, and what comes next.
 Update it whenever a milestone lands.
 
-- Last updated: 2026-12-13
+- Last updated: 2026-12-14
 - Branch: `main`
 - Recent commits: `e7c3406` npm CLI e2e and CI, followed by upstream hardening,
   `Accept`-variant caching, bearer-token authentication, reference-aware garbage
-  collection, upstream resilience, audit/repair tooling and the admin UI
+  collection, upstream resilience, audit/repair tooling, the admin UI and
+  database snapshots with a collection hold
 
 ## Summary
 
@@ -59,6 +60,11 @@ clients.
 - [x] Admin `POST /api/v1/maintenance/repair`: repoints a wrong `storage_key`,
   prunes unreferenced broken blobs and sweeps aged orphans/temporary files
 - [x] Audit and repair exported as Prometheus gauges and counters
+- [x] Consistent database snapshots: `POST /api/v1/maintenance/backup` (also
+  the admin UI and `vectra backup <directory>`) writes `VACUUM INTO` to
+  `VECTRA_BACKUP_PATH`, verifies the copy with `PRAGMA integrity_check`, and
+  holds garbage collection for `VECTRA_BACKUP_HOLD_SECONDS` (default: the GC
+  grace period) with `POST /api/v1/maintenance/backup/release` to end it early
 - [x] No generic unauthenticated blob endpoint (bytes served only by adapters)
 
 ### npm Proxy (read-only, exactly one repository)
@@ -163,11 +169,12 @@ clients.
   `VECTRA_STALE_ON_ERROR`; `VECTRA_PREPARED_CACHE_BYTES` for prepared npm metadata
 
 ### Verification performed
-- `cargo build`, `cargo check`, `cargo test` pass; 82 unit tests green
-  (12 storage, GC, eviction and repair, 2 configuration, 7 upstream resilience, 10 npm adapter, 5 PyPI adapter, 2 hosted PyPI, 4 Cargo adapter, 3 hosted Cargo, 3 Go adapter,
-  3 cache policy, 4 upstream network policy, 9 authentication, 10 repository,
-  token and maintenance API, 1 observability, 7 admin UI) plus one gated npm
-  CLI end-to-end test
+- `cargo build`, `cargo check`, `cargo test` pass; 86 unit tests green
+  (12 storage, GC, eviction and repair, 3 backup, 2 configuration, 7 upstream
+  resilience, 10 npm adapter, 5 PyPI adapter, 2 hosted PyPI, 4 Cargo adapter,
+  3 hosted Cargo, 3 Go adapter, 3 cache policy, 4 upstream network policy,
+  9 authentication, 11 repository, token and maintenance API, 1 observability,
+  7 admin UI) plus one gated npm CLI end-to-end test
 - Real upstream `registry.npmjs.org`: metadata 200, `If-None-Match` 304,
   unknown package 404, `POST` 405, `../etc/passwd` 400, scoped package 200
 - Real `pip install requests` (five packages) and `uv pip install attrs`
@@ -298,6 +305,21 @@ clients.
 - Resilience unit tests cover retrying transient 5xx, opening the circuit,
   half-open single-probe semantics, bounded backoff, status classification and
   the concurrency semaphore
+- Backup: a snapshot taken while a writer keeps inserting rows opens and passes
+  `PRAGMA integrity_check`; the endpoint requires the admin token and returns
+  the path, size and hold, and the release endpoint clears the hold. Unit tests
+  cover the hold starting, expiring, extending only forward and releasing;
+  `/metrics` exposes `vectra_backup_last_success_timestamp_seconds`,
+  `vectra_backup_database_bytes` and `vectra_gc_collection_paused`
+- Backup runtime: with an npm tarball and two hosted PyPI files in the store,
+  `POST /maintenance/backup?hold_seconds=120` returned `integrity: ok` and
+  raised `vectra_gc_collection_paused` to `1`. The blob directory was copied
+  while held, the hold released, the server stopped, the data directory wiped,
+  and the snapshot plus blob copy restored. A fresh `npm ci` (empty npm cache,
+  no `node_modules`) and `pip install` from the hosted index then served
+  everything from the restored store; audit verified all three objects with no
+  missing, corrupt or orphaned files. `vectra backup <dir>` and the admin UI
+  buttons produced the same snapshot
 
 ## Known limitations and gaps
 
@@ -311,6 +333,7 @@ clients.
 | npm | Exactly one npm proxy repository supported; a second one yields 503 |
 | Deletion | Repository deletion cascades metadata; blob bytes become collectable only after the grace period, and generic owner types other than `npm_tarball`, `pypi_file`, `cargo_crate` and `go_file` are never reference-pruned |
 | Integrity | Audit/repair cannot restore missing or corrupt bytes: referenced breakage is reported as unrepaired and left in place, and repair has to re-hash every catalogued object |
+| Backup | The collection hold lives in the running process, so a restart clears it; snapshots are never pruned automatically, and blob bytes are copied by the operator |
 | Protocols | Go is proxy-only, does not proxy the checksum database and needs HTTPS for authenticated clients; Cargo hosted has publish and yank but no owners or search API and does not inspect `.crate` contents; the Cargo proxy does not read the upstream `config.json`; groups are not supported for any format; PyPI hosted has upload but no yank or delete and does not inspect uploaded metadata, and uv cannot use two same-host indexes with different repository tokens; the PyPI proxy has no PEP 658 metadata files or root project list, and the upstream must support PEP 691 JSON |
 | UI | No user accounts or CSRF tokens; the session cookie carries the admin token and HTMX is not used yet |
 | Auth limit | Keyed by the TCP peer or, behind `VECTRA_TRUSTED_PROXIES`, the `X-Forwarded-For` client (RFC 7239 `Forwarded` is not read); kept per process, so a restart resets the counters |
@@ -320,9 +343,9 @@ clients.
 ## Next steps
 
 The ordered plan, with approach, touch points and done criteria for each
-stage, is in [docs/next-steps.md](next-steps.md): backup and restore, group
-repositories, npm publishing, smaller CI items (token expiry, PyPI yank,
-memory of large npm documents, cold-path streaming), then production and scale.
+stage, is in [docs/next-steps.md](next-steps.md): group repositories, npm
+publishing, smaller CI items (token expiry, PyPI yank, memory of large npm
+documents, cold-path streaming), then production and scale.
 
 ## Phase map (from `docs/vectra-technical-specification.md`)
 

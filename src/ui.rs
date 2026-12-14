@@ -461,20 +461,41 @@ async fn maintenance_page(State(state): State<AppState>) -> Response {
         Ok(counts) => counts,
         Err(error) => return database_page(&state, "Maintenance", error),
     };
+    let hold = state
+        .backup
+        .remaining()
+        .map(|left| {
+            notice_html(Some((
+                "warn",
+                format!(
+                    "Garbage collection is paused by a backup snapshot for another {} seconds. Copy the blob directory, then resume collection.",
+                    left.as_secs()
+                ),
+            )))
+        })
+        .unwrap_or_default();
     let body = format!(
         r#"<p class="muted">{blobs} catalogued blobs, {references} logical references.</p>
+{hold}
 <div class="actions">
+<form method="post" action="/admin/maintenance/backup"><button>Back up database</button></form>
+<form method="post" action="/admin/maintenance/backup-release"><button class="ghost">Resume collection</button></form>
 <form method="post" action="/admin/maintenance/evict"><button>Evict proxy cache</button></form>
 <form method="post" action="/admin/maintenance/gc"><button>Run garbage collection</button></form>
 <form method="post" action="/admin/maintenance/audit"><button>Run audit</button></form>
 <form method="post" action="/admin/maintenance/repair"><button class="danger">Run repair</button></form>
 </div>
-<p class="muted">Eviction applies <code>VECTRA_CACHE_MAX_BYTES</code> and
+<p class="muted">A backup writes a consistent SQLite copy into <code>{backup_path}</code> and pauses
+collection for {hold_seconds} seconds so the blob directory can be copied without losing objects.
+Resume collection as soon as the copy is done. <code>vectra backup &lt;directory&gt;</code> takes the
+same snapshot from a shell. Eviction applies <code>VECTRA_CACHE_MAX_BYTES</code> and
 <code>VECTRA_CACHE_MAX_IDLE_DAYS</code> to proxy caches (hosted packages are never evicted), then
 collects garbage. Garbage collection removes unreferenced blobs after the grace period. Audit hashes
 every catalogued object without changing anything. Repair fixes what is safe: repoints storage keys,
 prunes unreferenced broken blobs and sweeps aged orphans. Results are shown as JSON and published to
-<code>/metrics</code>.</p>"#
+<code>/metrics</code>.</p>"#,
+        backup_path = escape(&state.config.backup_path),
+        hold_seconds = state.config.backup_hold_seconds,
     );
     html_response(StatusCode::OK, layout(&state, "Maintenance", body), &[])
 }
@@ -486,11 +507,32 @@ async fn maintenance_action(
     fn pretty(report: &impl Serialize) -> String {
         serde_json::to_string_pretty(report).unwrap_or_else(|_| "{}".to_owned())
     }
-    let result = match action.as_str() {
-        "evict" => crate::maintenance::evict_and_collect(&state).await.map(|r| pretty(&r)),
-        "gc" => crate::maintenance::run_once(&state).await.map(|r| pretty(&r)),
-        "audit" => crate::maintenance::audit_once(&state).await.map(|r| pretty(&r)),
-        "repair" => crate::maintenance::repair_once(&state).await.map(|r| pretty(&r)),
+    let result: Result<String, String> = match action.as_str() {
+        "backup" => crate::backup::snapshot(&state, None, None)
+            .await
+            .map(|r| pretty(&r))
+            .map_err(|error| error.to_string()),
+        "backup-release" => {
+            state.backup.release();
+            crate::observability::record_collection_paused(false);
+            Ok(pretty(&serde_json::json!({"collection_paused": false})))
+        }
+        "evict" => crate::maintenance::evict_and_collect(&state)
+            .await
+            .map(|r| pretty(&r))
+            .map_err(|error| error.to_string()),
+        "gc" => crate::maintenance::run_once(&state)
+            .await
+            .map(|r| pretty(&r))
+            .map_err(|error| error.to_string()),
+        "audit" => crate::maintenance::audit_once(&state)
+            .await
+            .map(|r| pretty(&r))
+            .map_err(|error| error.to_string()),
+        "repair" => crate::maintenance::repair_once(&state)
+            .await
+            .map(|r| pretty(&r))
+            .map_err(|error| error.to_string()),
         _ => {
             return message_page(
                 &state,
@@ -516,7 +558,7 @@ async fn maintenance_action(
             &state,
             "Maintenance",
             StatusCode::INTERNAL_SERVER_ERROR,
-            &error.to_string(),
+            &error,
         ),
     }
 }
@@ -787,6 +829,8 @@ mod tests {
             prepared_cache_bytes: 256 * 1024 * 1024,
             trusted_proxies: Vec::new(),
             public_url: None,
+            backup_path: dir.path().join("backups").to_string_lossy().into_owned(),
+            backup_hold_seconds: 60,
         };
         let state = AppState::new(config).await.expect("state");
         let app = crate::api::router(&state)

@@ -14,6 +14,9 @@ pub struct AppState {
     pub auth_limiter: Arc<FailureLimiter>,
     /// npm metadata documents ready to send; see [`crate::data_plane::PreparedCache`].
     pub prepared: Arc<crate::data_plane::PreparedCache>,
+    /// Serializes snapshots with deleting maintenance passes and remembers how
+    /// long collection is paused; see [`crate::backup::BackupGuard`].
+    pub backup: Arc<crate::backup::BackupGuard>,
     cache_locks: Arc<StdMutex<HashMap<String, Weak<AsyncMutex<()>>>>>,
 }
 
@@ -88,6 +91,7 @@ impl AppState {
             upstream: Arc::new(upstream),
             auth_limiter: Arc::new(auth_limiter),
             prepared,
+            backup: Arc::default(),
             cache_locks: Arc::new(StdMutex::new(HashMap::new())),
         })
     }

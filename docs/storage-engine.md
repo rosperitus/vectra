@@ -43,6 +43,10 @@ The server starts a background worker when `VECTRA_GC_ENABLED` is not false (def
 
 The most recent audit/repair publishes `vectra_storage_audit_objects{state="verified|missing|corrupt|orphan|temporary"}`, `vectra_storage_audit_last_run_timestamp_seconds` and `vectra_storage_repair_actions_total{action="pruned_catalog_rows|removed_objects|repaired_storage_keys|swept_orphan_objects|removed_temporary_files"}`. Both endpoints are admin-only.
 
+## Backup and restore
+
+`POST /api/v1/maintenance/backup` snapshots the database with `VACUUM INTO` into `VECTRA_BACKUP_PATH` while holding the same lock as collection and repair, so no pass can delete blobs during the copy. The snapshot is opened and checked with `PRAGMA integrity_check` before the response. Blob bytes never change, so the operator copies the blob directory separately (rsync, restic, a volume snapshot); the snapshot pauses collection for `VECTRA_BACKUP_HOLD_SECONDS` to cover that window, and `POST /api/v1/maintenance/backup/release` ends the hold early. The hold lives in the process and is lost on restart. `vectra backup <directory>` takes the same snapshot without the HTTP API. To restore, stop the server, put the database and blob directory back, start, and run an audit: proxy entries refetch on demand, while missing hosted bytes are real loss.
+
 ## Integrity
 
 `verify` re-reads an object and checks both byte count and SHA-256. It is intended for background audits, not every hot-path download. Uploads are always hashed while streaming; no complete object is buffered in memory.
