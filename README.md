@@ -16,6 +16,7 @@ Initial Rust service scaffold for the Vectra package and artifact registry.
 - Initial read-only npm Proxy adapter with metadata and tarball caching
 - Upstream resilience: bounded retries with jitter, per-host circuit breaker and concurrency limits
 - Bearer-token authentication with admin and repository-scoped API tokens
+- Read-only npm Proxy with metadata and tarball caching
 - PyPI (PEP 503 HTML and PEP 691 JSON): a proxy with hash-verified file
   caching and hosted repositories with `twine upload` / `uv publish`
 - Cargo sparse registries: a proxy with checksum-verified crate caching and
@@ -153,7 +154,11 @@ stored tokens and unset `VECTRA_ADMIN_TOKEN` to return to open mode.
 `/admin` is a server-rendered management interface with no frontend build:
 dashboard counters, repository create/delete, API token create/delete, and
 maintenance buttons for garbage collection, audit and repair. The repository and
-token lists are searchable by name and paged 50 rows at a time.
+token lists are searchable by name and paged 50 rows at a time. Each repository
+has a detail page (`/admin/repositories/{id}`) showing its stored contents:
+hosted PyPI files and hosted Cargo versions, or cached proxy files, crates,
+tarballs and module paths, with search and pagination. Group repositories show
+their members (editable) and have no stored contents of their own.
 
 When authentication is enabled, `/admin/login` exchanges an admin token for an
 HttpOnly, `SameSite=Strict` cookie scoped to `/admin` and valid for 12 hours.

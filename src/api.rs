@@ -150,13 +150,13 @@ pub(crate) struct ListQuery {
 
 impl ListQuery {
     /// `LIKE` pattern for the search term, with wildcards in it escaped.
-    fn pattern(&self) -> String {
+    pub(crate) fn pattern(&self) -> String {
         let term = self.q.trim().replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_");
         format!("%{term}%")
     }
 
     /// SQLite treats a negative `LIMIT` as unbounded.
-    fn sql_limit(&self) -> i64 {
+    pub(crate) fn sql_limit(&self) -> i64 {
         self.limit.map_or(-1, i64::from)
     }
 }
@@ -194,6 +194,13 @@ async fn fetch_repository(
     .fetch_optional(&state.db)
     .await
     .map_err(|error| database_error(error, "failed to load repository"))
+}
+
+pub(crate) async fn load_repository(
+    state: &AppState,
+    id: &str,
+) -> Result<Option<RepositoryResponse>, ApiError> {
+    Ok(fetch_repository(state, id).await?.map(into_response))
 }
 
 pub(crate) async fn load_repositories(

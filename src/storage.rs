@@ -87,6 +87,7 @@ pub struct StorageRepairReport {
 pub enum StorageError {
     #[error("invalid SHA-256 digest")]
     InvalidDigest,
+    #[allow(dead_code)]
     #[error("uploaded content did not match its calculated digest")]
     DigestMismatch,
     #[error("blob was not found")]
@@ -318,6 +319,7 @@ impl FilesystemBlobStorage {
         Ok(())
     }
 
+    #[allow(dead_code)]
     pub async fn exists(&self, digest: &str) -> Result<bool, StorageError> {
         match self.open(digest).await {
             Ok(_) => Ok(true),
@@ -328,6 +330,7 @@ impl FilesystemBlobStorage {
 
     /// Full read-back verification, intended for audits and background jobs,
     /// not for the hot path of every download.
+    #[allow(dead_code)]
     pub async fn verify(&self, digest: &str) -> Result<bool, StorageError> {
         let (metadata, mut file) = self.open(digest).await?;
         let expected = Digest::parse(&metadata.digest)?;
@@ -356,6 +359,7 @@ impl FilesystemBlobStorage {
         Ok(())
     }
 
+    #[allow(dead_code)]
     pub async fn remove_reference(&self, digest: &str, owner_type: &str, owner_id: &str) -> Result<(), StorageError> {
         let digest = Digest::parse(digest)?;
         sqlx::query("DELETE FROM blob_references WHERE digest = ? AND owner_type = ? AND owner_id = ?")

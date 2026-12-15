@@ -192,12 +192,12 @@ one URL per format.
   `VECTRA_STALE_ON_ERROR`; `VECTRA_PREPARED_CACHE_BYTES` for prepared npm metadata
 
 ### Verification performed
-- `cargo build`, `cargo check`, `cargo test` pass; 95 unit tests green
+- `cargo build`, `cargo check`, `cargo test` pass; 96 unit tests green
   (12 storage, GC, eviction and repair, 3 backup, 2 configuration, 7 upstream
   resilience, 13 npm adapter and group resolution, 7 PyPI adapter, 2 hosted
   PyPI, 6 Cargo adapter, 3 hosted Cargo, 3 Go adapter, 3 cache policy,
   4 upstream network policy, 9 authentication, 12 repository, token and
-  maintenance API, 1 observability, 8 admin UI) plus one gated npm CLI
+  maintenance API, 1 observability, 9 admin UI) plus one gated npm CLI
   end-to-end test
 - Real upstream `registry.npmjs.org`: metadata 200, `If-None-Match` 304,
   unknown package 404, `POST` 405, `../etc/passwd` 400, scoped package 200

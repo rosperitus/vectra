@@ -31,6 +31,7 @@ pub fn router(state: &AppState) -> Router<AppState> {
             "/admin/repositories",
             get(repositories_page).post(create_repository_form),
         )
+        .route("/admin/repositories/{id}", get(repository_page))
         .route("/admin/repositories/{id}/delete", post(delete_repository_form))
         .route("/admin/repositories/{id}/members", post(update_group_members_form))
         .route("/admin/tokens", get(tokens_page).post(create_token_form))
@@ -403,7 +404,7 @@ async fn render_repositories(
                 .unwrap_or_default()
         };
         rows.push_str(&format!(
-            r#"<tr><td><strong>{}</strong></td><td>{}</td><td>{}</td><td>{}</td><td class="muted">{}</td>
+            r#"<tr><td><strong><a href="/admin/repositories/{id}">{}</a></strong></td><td>{}</td><td>{}</td><td>{}</td><td class="muted">{}</td>
 <td><form method="post" action="/admin/repositories/{id}/delete" class="inline"
 onsubmit="return confirm('Delete repository {}?')"><button class="danger">Delete</button></form></td></tr>"#,
             escape(&repository.name),
@@ -432,6 +433,336 @@ onsubmit="return confirm('Delete repository {}?')"><button class="danger">Delete
     );
     html_response(status, layout(state, "Repositories", body), &[])
 }
+
+async fn repository_page(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Query(query): Query<api::ListQuery>,
+) -> Response {
+    let repository = match api::load_repository(&state, &id).await {
+        Ok(Some(repository)) => repository,
+        Ok(None) => return message_page(&state, "Repository", StatusCode::NOT_FOUND, "repository not found"),
+        Err(error) => return message_page(&state, "Repository", error.status, &error.message),
+    };
+
+    let page = page_query(&query.q, query.offset);
+    let content = match repository_content(&state, &repository, &page).await {
+        Ok(content) => content,
+        Err(error) => return database_page(&state, &repository.name, error),
+    };
+
+    let mut body = String::new();
+    body.push_str(&format!(
+        r#"<p class="muted"><a href="/admin/repositories">← Back to repositories</a></p>
+<div class="cards">
+<div class="card"><strong>{}</strong><span>format</span></div>
+<div class="card"><strong>{}</strong><span>kind</span></div>
+<div class="card"><strong>{}</strong><span>items</span></div>
+</div>
+<p class="muted">ID: <code>{}</code> · created {}</p>"#,
+        escape(&repository.format),
+        escape(&repository.kind),
+        content.total,
+        escape(&repository.id),
+        escape(&repository.created_at),
+    ));
+
+    if repository.kind == "group" {
+        let names = name_map(&state).await;
+        let listed = repository
+            .config
+            .get("members")
+            .and_then(|v| v.as_array())
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(|item| item.as_str())
+                    .map(|member| names.get(member).map_or(member, String::as_str))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            })
+            .unwrap_or_default();
+        body.push_str(&format!(
+            r#"<h2>Members</h2>
+<form method="post" action="/admin/repositories/{}/members" class="search">
+<input name="members" value="{}" placeholder="member names or ids, in order" required>
+<button>Save</button></form>"#,
+            escape(&repository.id),
+            escape(&listed)
+        ));
+    } else if let Some(url) = repository
+        .config
+        .get("upstream")
+        .and_then(|u| u.get("url"))
+        .and_then(|u| u.as_str())
+        .or_else(|| repository.config.get("upstream_url").and_then(|u| u.as_str()))
+    {
+        body.push_str(&format!(
+            r#"<p class="muted">Upstream: <code>{}</code></p>"#,
+            escape(url)
+        ));
+    }
+
+    body.push_str(&format!("<h2>{}</h2>", escape(content.title)));
+    body.push_str(&list_controls(
+        &format!("/admin/repositories/{}", repository.id),
+        &query.q,
+        query.offset,
+        &content.page,
+    ));
+    body.push_str(&content.table);
+
+    html_response(StatusCode::OK, layout(&state, &repository.name, body), &[])
+}
+
+#[derive(Serialize)]
+struct ContentRow {
+    cols: Vec<String>,
+}
+
+struct RepoContent {
+    title: &'static str,
+    total: i64,
+    page: api::Page<ContentRow>,
+    table: String,
+}
+
+async fn repository_content(
+    state: &AppState,
+    repository: &api::RepositoryResponse,
+    page: &api::ListQuery,
+) -> Result<RepoContent, sqlx::Error> {
+    let pattern = page.pattern();
+    let (title, headers, total, items): (&str, &[&str], i64, Vec<ContentRow>) =
+        match (repository.format.as_str(), repository.kind.as_str()) {
+            ("pypi", "hosted") => {
+                let total: i64 = sqlx::query_scalar(
+                    "SELECT count(*) FROM pypi_hosted_files WHERE repository_id = ? AND (project LIKE ? ESCAPE '\\' OR filename LIKE ? ESCAPE '\\' OR version LIKE ? ESCAPE '\\')",
+                )
+                .bind(&repository.id)
+                .bind(&pattern)
+                .bind(&pattern)
+                .bind(&pattern)
+                .fetch_one(&state.db)
+                .await?;
+                let rows = sqlx::query_as::<_, (String, String, String, String, String)>(
+                    "SELECT project, version, filename, substr(digest, 1, 16), uploaded_at FROM pypi_hosted_files \
+                     WHERE repository_id = ? AND (project LIKE ? ESCAPE '\\' OR filename LIKE ? ESCAPE '\\' OR version LIKE ? ESCAPE '\\') \
+                     ORDER BY uploaded_at DESC, filename LIMIT ? OFFSET ?",
+                )
+                .bind(&repository.id)
+                .bind(&pattern)
+                .bind(&pattern)
+                .bind(&pattern)
+                .bind(page.sql_limit())
+                .bind(page.offset)
+                .fetch_all(&state.db)
+                .await?;
+                (
+                    "Hosted files",
+                    &["Project", "Version", "Filename", "Digest", "Uploaded"][..],
+                    total,
+                    rows.into_iter()
+                        .map(|(p, v, f, d, t)| ContentRow { cols: vec![p, v, f, d, t] })
+                        .collect(),
+                )
+            }
+            ("cargo", "hosted") => {
+                let total: i64 = sqlx::query_scalar(
+                    "SELECT count(*) FROM cargo_hosted_versions WHERE repository_id = ? AND (name LIKE ? ESCAPE '\\' OR version LIKE ? ESCAPE '\\')",
+                )
+                .bind(&repository.id)
+                .bind(&pattern)
+                .bind(&pattern)
+                .fetch_one(&state.db)
+                .await?;
+                let rows = sqlx::query_as::<_, (String, String, i64, String, String)>(
+                    "SELECT name, version, yanked, substr(digest, 1, 16), published_at FROM cargo_hosted_versions \
+                     WHERE repository_id = ? AND (name LIKE ? ESCAPE '\\' OR version LIKE ? ESCAPE '\\') \
+                     ORDER BY published_at DESC, name, version LIMIT ? OFFSET ?",
+                )
+                .bind(&repository.id)
+                .bind(&pattern)
+                .bind(&pattern)
+                .bind(page.sql_limit())
+                .bind(page.offset)
+                .fetch_all(&state.db)
+                .await?;
+                (
+                    "Published versions",
+                    &["Crate", "Version", "Yanked", "Digest", "Published"][..],
+                    total,
+                    rows.into_iter()
+                        .map(|(n, v, y, d, t)| ContentRow {
+                            cols: vec![n, v, if y != 0 { "yes".into() } else { "no".into() }, d, t],
+                        })
+                        .collect(),
+                )
+            }
+            ("pypi", "proxy") => {
+                let total: i64 = sqlx::query_scalar(
+                    "SELECT count(*) FROM pypi_file_cache WHERE repository_id = ? AND (project LIKE ? ESCAPE '\\' OR filename LIKE ? ESCAPE '\\')",
+                )
+                .bind(&repository.id)
+                .bind(&pattern)
+                .bind(&pattern)
+                .fetch_one(&state.db)
+                .await?;
+                let rows = sqlx::query_as::<_, (String, String, String)>(
+                    "SELECT project, filename, substr(digest, 1, 16) FROM pypi_file_cache \
+                     WHERE repository_id = ? AND (project LIKE ? ESCAPE '\\' OR filename LIKE ? ESCAPE '\\') \
+                     ORDER BY project, filename LIMIT ? OFFSET ?",
+                )
+                .bind(&repository.id)
+                .bind(&pattern)
+                .bind(&pattern)
+                .bind(page.sql_limit())
+                .bind(page.offset)
+                .fetch_all(&state.db)
+                .await?;
+                (
+                    "Cached files",
+                    &["Project", "Filename", "Digest"][..],
+                    total,
+                    rows.into_iter().map(|(p, f, d)| ContentRow { cols: vec![p, f, d] }).collect(),
+                )
+            }
+            ("cargo", "proxy") => {
+                let total: i64 = sqlx::query_scalar(
+                    "SELECT count(*) FROM cargo_crate_cache WHERE repository_id = ? AND (name LIKE ? ESCAPE '\\' OR version LIKE ? ESCAPE '\\')",
+                )
+                .bind(&repository.id)
+                .bind(&pattern)
+                .bind(&pattern)
+                .fetch_one(&state.db)
+                .await?;
+                let rows = sqlx::query_as::<_, (String, String, String)>(
+                    "SELECT name, version, substr(digest, 1, 16) FROM cargo_crate_cache \
+                     WHERE repository_id = ? AND (name LIKE ? ESCAPE '\\' OR version LIKE ? ESCAPE '\\') \
+                     ORDER BY name, version LIMIT ? OFFSET ?",
+                )
+                .bind(&repository.id)
+                .bind(&pattern)
+                .bind(&pattern)
+                .bind(page.sql_limit())
+                .bind(page.offset)
+                .fetch_all(&state.db)
+                .await?;
+                (
+                    "Cached crates",
+                    &["Crate", "Version", "Digest"][..],
+                    total,
+                    rows.into_iter().map(|(n, v, d)| ContentRow { cols: vec![n, v, d] }).collect(),
+                )
+            }
+            ("npm", "proxy") => {
+                let total: i64 = sqlx::query_scalar(
+                    "SELECT count(*) FROM npm_tarball_cache WHERE repository_id = ? AND (package_name LIKE ? ESCAPE '\\' OR filename LIKE ? ESCAPE '\\')",
+                )
+                .bind(&repository.id)
+                .bind(&pattern)
+                .bind(&pattern)
+                .fetch_one(&state.db)
+                .await?;
+                let rows = sqlx::query_as::<_, (String, String, String)>(
+                    "SELECT package_name, filename, substr(digest, 1, 16) FROM npm_tarball_cache \
+                     WHERE repository_id = ? AND (package_name LIKE ? ESCAPE '\\' OR filename LIKE ? ESCAPE '\\') \
+                     ORDER BY package_name, filename LIMIT ? OFFSET ?",
+                )
+                .bind(&repository.id)
+                .bind(&pattern)
+                .bind(&pattern)
+                .bind(page.sql_limit())
+                .bind(page.offset)
+                .fetch_all(&state.db)
+                .await?;
+                (
+                    "Cached tarballs",
+                    &["Package", "Filename", "Digest"][..],
+                    total,
+                    rows.into_iter().map(|(p, f, d)| ContentRow { cols: vec![p, f, d] }).collect(),
+                )
+            }
+            ("go", "proxy") => {
+                let total: i64 = sqlx::query_scalar(
+                    "SELECT count(*) FROM go_file_cache WHERE repository_id = ? AND path LIKE ? ESCAPE '\\'",
+                )
+                .bind(&repository.id)
+                .bind(&pattern)
+                .fetch_one(&state.db)
+                .await?;
+                let rows = sqlx::query_as::<_, (String, String)>(
+                    "SELECT path, substr(digest, 1, 16) FROM go_file_cache \
+                     WHERE repository_id = ? AND path LIKE ? ESCAPE '\\' ORDER BY path LIMIT ? OFFSET ?",
+                )
+                .bind(&repository.id)
+                .bind(&pattern)
+                .bind(page.sql_limit())
+                .bind(page.offset)
+                .fetch_all(&state.db)
+                .await?;
+                (
+                    "Cached module files",
+                    &["Path", "Digest"][..],
+                    total,
+                    rows.into_iter().map(|(p, d)| ContentRow { cols: vec![p, d] }).collect(),
+                )
+            }
+            (_, "group") => (
+                "Members",
+                &["Note"][..],
+                1,
+                vec![ContentRow {
+                    cols: vec![
+                        "A group has no stored packages of its own; open its members to see their contents."
+                            .into(),
+                    ],
+                }],
+            ),
+            _ => (
+                "Contents",
+                &["Note"][..],
+                1,
+                vec![ContentRow {
+                    cols: vec!["This repository kind does not list packages yet.".into()],
+                }],
+            ),
+        };
+
+    let mut table = String::from("<table><thead><tr>");
+    for header in headers {
+        table.push_str(&format!("<th>{}</th>", escape(header)));
+    }
+    table.push_str("</tr></thead><tbody>");
+    if items.is_empty() {
+        table.push_str(&format!(
+            r#"<tr><td colspan="{}" class="muted">Nothing here yet.</td></tr>"#,
+            headers.len()
+        ));
+    } else {
+        for row in &items {
+            table.push_str("<tr>");
+            for col in &row.cols {
+                table.push_str(&format!("<td>{}</td>", escape(col)));
+            }
+            table.push_str("</tr>");
+        }
+    }
+    table.push_str("</tbody></table>");
+
+    let content_page = api::Page { items, total };
+    Ok(RepoContent { title, total, page: content_page, table })
+}
+
+async fn name_map(state: &AppState) -> HashMap<String, String> {
+    sqlx::query_as::<_, (String, String)>("SELECT id, name FROM repositories")
+        .fetch_all(&state.db)
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .collect()
+}
+
 
 async fn tokens_page(
     State(state): State<AppState>,
@@ -1184,6 +1515,30 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn repository_detail_shows_hosted_contents() {
+        let (_dir, state, app) = test_app(None).await;
+        let repo_id = "pypi-1";
+        sqlx::query("INSERT INTO repositories (id, name, format, kind) VALUES (?, 'local-pypi', 'pypi', 'hosted')")
+            .bind(repo_id).execute(&state.db).await.expect("insert repo");
+        let blob = state.storage.put(&b"pkg-data"[..], None).await.expect("blob");
+        sqlx::query("INSERT INTO pypi_hosted_files (repository_id, project, filename, version, digest, requires_python, uploaded_at) VALUES (?, 'demo-pkg', 'demo_pkg-1.0.0-py3-none-any.whl', '1.0.0', ?, NULL, '2026-01-01T00:00:00Z')")
+            .bind(repo_id).bind(&blob.digest).execute(&state.db).await.expect("insert file");
+
+        let response = send(&app, get(&format!("/admin/repositories/{repo_id}"), None)).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let html = body(response).await;
+        assert!(html.contains("local-pypi"), "{html}");
+        assert!(html.contains("demo_pkg-1.0.0-py3-none-any.whl"), "{html}");
+        assert!(html.contains("demo-pkg"), "{html}");
+        assert!(html.contains("1.0.0"), "{html}");
+
+        let response = send(&app, get(&format!("/admin/repositories/{repo_id}?q=missing"), None)).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let html = body(response).await;
+        assert!(html.contains("Nothing here yet"), "{html}");
+    }
+
+    #[tokio::test]
     async fn cross_site_form_posts_are_rejected_in_open_mode() {
         let (_dir, state, app) = test_app(None).await;
         let form = "name=evil&scope=admin&repository_id=";
@@ -1255,9 +1610,8 @@ mod tests {
         )
         .await;
         assert_eq!(response.status(), StatusCode::SEE_OTHER, "members are editable");
-        let html = body(send(&app, get("/admin/repositories", None)).await).await;
-        let group_row = html.split("all</strong>").nth(1).unwrap_or_default();
-        assert!(group_row.contains("value=\"npmjs\""), "{html}");
+        let html = body(send(&app, get(&format!("/admin/repositories/{id}"), None)).await).await;
+        assert!(html.contains("value=\"npmjs\""), "{html}");
 
         let response = send(
             &app,
