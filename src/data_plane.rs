@@ -133,9 +133,27 @@ async fn npm_dispatch(
     if raw_path.is_empty() || raw_path.contains('\\') || raw_path.split('/').any(|p| p == "." || p == "..") {
         return response(StatusCode::BAD_REQUEST, "invalid npm registry path");
     }
-    // `/npm/<repository>/...` addresses a repository by name; a bare
-    // `/npm/<package>` or a scoped `/npm/@scope/name` uses the single proxy.
+
+    // Dist-tag commands are registry-level paths: /-/package/<name>/dist-tags[/<tag>]
+    // They appear both unnamed (`/-/package/...`) and named (`/<repo>/-/package/...`).
+    if let Some(rest) = raw_path.strip_prefix("-/package/") {
+        return crate::npm_hosted::dist_tags_dispatch(&state, None, rest, &method, &headers, Request::from_parts(parts, body)).await;
+    }
     let (named, package_raw) = split_named_route(raw_path);
+    let (named, package_raw) = match named {
+        Some(repo) if package_raw.starts_with("-/package/") => {
+            let rest = package_raw.strip_prefix("-/package/").unwrap();
+            return crate::npm_hosted::dist_tags_dispatch(&state, Some(repo), rest, &method, &headers, Request::from_parts(parts, body)).await;
+        }
+        Some(_) if package_raw.starts_with("-/") => {
+            // Unscoped tarball on the unnamed route (`/<pkg>/-/<file>`) can look
+            // like a named repository; keep the original path as unnamed.
+            (None, raw_path)
+        }
+        Some(repo) => (Some(repo), package_raw),
+        None => (None, package_raw),
+    };
+
     let package_path = package_raw.split("/-/").next().unwrap_or(package_raw);
     let package_name = match decode_package_name(package_path) {
         Some(value) => value,
@@ -229,12 +247,18 @@ async fn npm_dispatch(
 }
 
 /// Splits an npm path into an optional repository name and the package path.
-/// A scoped package starts with `@`, and a tarball path has `-/` as its second
-/// segment; both belong to the unnamed route. Unscoped packages never contain
-/// a slash, so anything else is `/npm/<repository>/<package>`.
+/// A scoped package starts with `@`. A bare unscoped package has no slash.
+/// Tarball paths (`pkg/-/file`) on the unnamed route have `-` as the second
+/// segment; dist-tag command paths use `-/package/...` and must be treated as a
+/// named repository candidate when a repo name precedes them.
 fn split_named_route(raw: &str) -> (Option<&str>, &str) {
     match raw.split_once('/') {
-        Some((name, rest)) if !name.starts_with('@') && !rest.starts_with("-/") => (Some(name), rest),
+        Some((name, rest))
+            if !name.starts_with('@')
+                && (!rest.starts_with("-/") || rest.starts_with("-/package/")) =>
+        {
+            (Some(name), rest)
+        }
         _ => (None, raw),
     }
 }
@@ -1032,7 +1056,7 @@ pub(crate) fn response(status: StatusCode, message: impl Into<String>) -> Respon
         .body(Body::from(message.into())).unwrap_or_else(|_| Response::new(Body::empty()))
 }
 
-fn decode_package_name(raw: &str) -> Option<String> {
+pub(crate) fn decode_package_name(raw: &str) -> Option<String> {
     let decoded = raw.replace("%40", "@").replace("%2f", "/").replace("%2F", "/")
         .replace("%2e", ".").replace("%2E", ".");
     if decoded.is_empty() || decoded.starts_with('/') || decoded.split('/').any(|p| p.is_empty() || p == "." || p == "..") { return None; }

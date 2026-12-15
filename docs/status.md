@@ -204,7 +204,7 @@ PyPI and Cargo behind one URL per format.
   `VECTRA_STALE_ON_ERROR`; `VECTRA_PREPARED_CACHE_BYTES` for prepared npm metadata
 
 ### Verification performed
-- `cargo build`, `cargo check`, `cargo test` pass; 100 unit tests green
+- `cargo build`, `cargo check`, `cargo test` pass; 101 unit tests green
   (12 storage, GC, eviction and repair, 3 backup, 2 configuration, 7 upstream
   resilience, 13 npm adapter and group resolution, 4 hosted npm publishing/group,
   7 PyPI adapter, 2 hosted PyPI, 6 Cargo adapter, 3 hosted Cargo, 3 Go adapter,
@@ -306,6 +306,10 @@ PyPI and Cargo behind one URL per format.
   generated packument exposed a registry-owned tarball URL, SHA-1 shasum and
   SHA-512 integrity; `npm install` from the same hosted repository installed
   the package
+- Real npm dist-tag/deprecate/unpublish check on a scratch Vectra (release,
+  npm 11.8.0, hosted repo): `npm dist-tag add/rm/ls` worked; `npm deprecate`
+  set the `deprecated` field in the served packument; `npm unpublish --force`
+  was refused by Vectra with `403` (immutable versions)
 - Repository API: create 201, list/get 200, patch 200, delete 204, duplicate 409,
   invalid format 422; the npm proxy picks up a repository created through the API
   and returns 503 after it is deleted

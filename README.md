@@ -97,7 +97,8 @@ registry=http://127.0.0.1:8080/npm/local-npm/
 
 `npm publish` stores the tarball as a blob and records the version manifest.
 Republishing the same version returns `409`; `dist-tags` from the publish
-request are updated.
+request are updated. `npm dist-tag add/rm/ls` and `npm deprecate`/undeprecate
+are supported; `npm unpublish` is refused (versions are immutable).
 
 ### Group repositories
 

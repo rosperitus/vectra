@@ -41,6 +41,10 @@ pub(crate) async fn handle(
             _ => response(StatusCode::METHOD_NOT_ALLOWED, "only GET and HEAD are supported for tarballs"),
         };
     }
+    // npm unpublish uses DELETE; refuse it (versions are immutable).
+    if method == Method::DELETE {
+        return response(StatusCode::FORBIDDEN, "npm unpublish is not supported; versions are immutable");
+    }
     if !tail.is_empty() {
         return response(StatusCode::NOT_FOUND, "unknown npm route");
     }
@@ -71,6 +75,228 @@ async fn metadata(
     // Hosted documents are not cache-revalidated yet; clients always see the
     // current state.
     document_response(headers, method, "application/json", bytes, 0)
+}
+
+
+fn bad_request(message: impl Into<String>) -> Response<Body> { response(StatusCode::BAD_REQUEST, message) }
+
+fn method_not_allowed() -> Response<Body> { response(StatusCode::METHOD_NOT_ALLOWED, "method not allowed") }
+
+/// Dist-tags API used by `npm dist-tag add/rm/ls`:
+/// `/-/package/<encoded-name>/dist-tags` and `.../dist-tags/<tag>`.
+pub(crate) async fn dist_tags_dispatch(
+    state: &AppState,
+    named: Option<&str>,
+    rest: &str,
+    method: &Method,
+    headers: &HeaderMap,
+    request: Request,
+) -> Response<Body> {
+    let (name_part, tag) = if let Some((name, tag)) = rest.split_once("/dist-tags/") {
+        (name, Some(tag))
+    } else if let Some(name) = rest.strip_suffix("/dist-tags") {
+        (name, None)
+    } else {
+        return response(StatusCode::NOT_FOUND, "unknown npm dist-tags route");
+    };
+    let package = match crate::data_plane::decode_package_name(name_part) {
+        Some(value) => value,
+        None => return bad_request("invalid package name"),
+    };
+    let tag = match tag {
+        Some(tag) => {
+            let decoded = urlencoding_decode(tag);
+            if !valid_tag(&decoded) {
+                return bad_request("invalid dist-tag name");
+            }
+            Some(decoded)
+        }
+        None => None,
+    };
+
+    let lookup = match named {
+        Some(name) => crate::data_plane::find_named(state, "npm", name).await,
+        None => crate::data_plane::find_single_proxy(state, "npm").await,
+    };
+    let repository = match lookup {
+        Ok(Some(repository)) => repository,
+        Ok(None) if named.is_some() => return response(StatusCode::NOT_FOUND, "no npm repository by that name"),
+        Ok(None) => return response(StatusCode::SERVICE_UNAVAILABLE, "no enabled npm proxy repository configured"),
+        Err(error) => {
+            tracing::error!(%error, "failed to resolve npm repository");
+            return response(StatusCode::INTERNAL_SERVER_ERROR, "repository lookup failed");
+        }
+    };
+
+    let is_write = matches!(method, &Method::PUT | &Method::DELETE | &Method::POST);
+    if is_write {
+        if repository.kind == "hosted" {
+            if let Err(error) = crate::auth::guard_publish(state, headers, &repository.id).await {
+                return error.into_response();
+            }
+        } else if repository.kind == "group" {
+            if let Err(error) = crate::auth::guard_repository(state, headers, &repository.id).await {
+                return error;
+            }
+            return response(StatusCode::METHOD_NOT_ALLOWED, "publish to a hosted member of the group");
+        } else {
+            if let Err(error) = crate::auth::guard_repository(state, headers, &repository.id).await {
+                return error;
+            }
+            return response(StatusCode::METHOD_NOT_ALLOWED, "this is a proxy repository; publish to a hosted repository");
+        }
+    } else {
+        if *method != Method::GET && *method != Method::HEAD {
+            return method_not_allowed();
+        }
+        if let Err(error) = crate::auth::guard_repository(state, headers, &repository.id).await {
+            return error;
+        }
+    }
+
+    if repository.kind != "hosted" {
+        // Dist-tags mutate/read hosted state; proxy dist-tags are not implemented.
+        return response(StatusCode::NOT_IMPLEMENTED, "dist-tags are only supported for hosted npm repositories");
+    }
+
+    match (method, tag.as_deref()) {
+        (&Method::GET | &Method::HEAD, None) => list_dist_tags(state, &repository.id, &package, headers, method).await,
+        (&Method::PUT, Some(tag)) => set_dist_tag(state, &repository.id, &package, tag, request).await,
+        (&Method::DELETE, Some(tag)) => remove_dist_tag(state, &repository.id, &package, tag).await,
+        _ => method_not_allowed(),
+    }
+}
+
+async fn list_dist_tags(state: &AppState, repository_id: &str, package: &str, headers: &HeaderMap, method: &Method) -> Response<Body> {
+    let tags = match sqlx::query_as::<_, (String, String)>(
+        "SELECT tag, version FROM npm_hosted_tags WHERE repository_id = ? AND package_name = ? ORDER BY tag",
+    )
+    .bind(repository_id)
+    .bind(package)
+    .fetch_all(&state.db)
+    .await
+    {
+        Ok(tags) => tags,
+        Err(error) => return database_failure(error),
+    };
+    if tags.is_empty() {
+        let exists = sqlx::query_scalar::<_, i64>(
+            "SELECT EXISTS(SELECT 1 FROM npm_hosted_versions WHERE repository_id = ? AND package_name = ?)",
+        )
+        .bind(repository_id)
+        .bind(package)
+        .fetch_one(&state.db)
+        .await;
+        match exists {
+            Ok(0) => return response(StatusCode::NOT_FOUND, "package not found"),
+            Ok(_) => {}
+            Err(error) => return database_failure(error),
+        }
+    }
+    let mut map = Map::new();
+    for (tag, version) in tags {
+        map.insert(tag, Value::String(version));
+    }
+    let bytes = match serde_json::to_vec(&Value::Object(map)) {
+        Ok(bytes) => bytes,
+        Err(_) => return response(StatusCode::INTERNAL_SERVER_ERROR, "serialization failed"),
+    };
+    document_response(headers, method, "application/json", bytes, 0)
+}
+
+async fn set_dist_tag(state: &AppState, repository_id: &str, package: &str, tag: &str, request: Request) -> Response<Body> {
+    let bytes = match axum::body::to_bytes(request.into_body(), 16 * 1024).await {
+        Ok(bytes) => bytes,
+        Err(_) => return response(StatusCode::PAYLOAD_TOO_LARGE, "dist-tag body is too large"),
+    };
+    // npm sends the version as a JSON string body (e.g. "1.2.3").
+    let version = match serde_json::from_slice::<Value>(&bytes) {
+        Ok(Value::String(value)) => value,
+        Ok(Value::Object(map)) => map.get("version").and_then(Value::as_str).unwrap_or_default().to_owned(),
+        _ => String::new(),
+    };
+    if !valid_version(&version) {
+        return bad_request("dist-tag body must be a JSON string version");
+    }
+    let exists = sqlx::query_scalar::<_, i64>(
+        "SELECT EXISTS(SELECT 1 FROM npm_hosted_versions WHERE repository_id = ? AND package_name = ? AND version = ?)",
+    )
+    .bind(repository_id)
+    .bind(package)
+    .bind(&version)
+    .fetch_one(&state.db)
+    .await;
+    match exists {
+        Ok(0) => return response(StatusCode::NOT_FOUND, format!("version {version} not found")),
+        Ok(_) => {}
+        Err(error) => return database_failure(error),
+    }
+    if let Err(error) = sqlx::query(
+        "INSERT INTO npm_hosted_tags (repository_id, package_name, tag, version) VALUES (?, ?, ?, ?) \
+         ON CONFLICT(repository_id, package_name, tag) DO UPDATE SET version = excluded.version",
+    )
+    .bind(repository_id)
+    .bind(package)
+    .bind(tag)
+    .bind(&version)
+    .execute(&state.db)
+    .await
+    {
+        return database_failure(error);
+    }
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(json!({"ok": true}).to_string()))
+        .unwrap_or_else(|_| response(StatusCode::INTERNAL_SERVER_ERROR, "response build failed"))
+}
+
+async fn remove_dist_tag(state: &AppState, repository_id: &str, package: &str, tag: &str) -> Response<Body> {
+    let result = sqlx::query(
+        "DELETE FROM npm_hosted_tags WHERE repository_id = ? AND package_name = ? AND tag = ?",
+    )
+    .bind(repository_id)
+    .bind(package)
+    .bind(tag)
+    .execute(&state.db)
+    .await;
+    match result {
+        Ok(done) if done.rows_affected() == 0 => response(StatusCode::NOT_FOUND, "dist-tag not found"),
+        Ok(_) => Response::builder()
+            .status(StatusCode::OK)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(json!({"ok": true}).to_string()))
+            .unwrap_or_else(|_| response(StatusCode::INTERNAL_SERVER_ERROR, "response build failed")),
+        Err(error) => database_failure(error),
+    }
+}
+
+fn urlencoding_decode(value: &str) -> String {
+    // minimal percent-decoder for tag path segments
+    let bytes = value.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let (Some(h), Some(l)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2])) {
+                out.push((h << 4) | l);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8(out).unwrap_or_else(|_| value.to_owned())
+}
+
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
 }
 
 /// Packument for a hosted package, or `None` when it has no published version.
@@ -188,6 +414,14 @@ async fn publish(
         Ok(document) => document,
         Err(error) => return response(StatusCode::BAD_REQUEST, format!("invalid publish JSON: {error}")),
     };
+
+    // npm deprecate/undeprecate sends a PUT with existing version manifests
+    // (no _attachments) and a `deprecated` field. Allow only that metadata
+    // update; never replace tarballs or manifests in general.
+    if is_deprecation_update(&document) {
+        return apply_deprecations(state, repository_id, package, &document).await;
+    }
+
     let Some((version, mut manifest, tarball, tags)) = parse_publish(&document, package) else {
         return response(StatusCode::BAD_REQUEST, "publish body must contain one version with a matching _attachments entry");
     };
@@ -281,6 +515,84 @@ async fn publish(
         .status(StatusCode::OK)
         .header(header::CONTENT_TYPE, "application/json")
         .body(Body::from(json!({"ok": true, "id": package, "rev": "1-0"}).to_string()))
+        .unwrap_or_else(|_| response(StatusCode::INTERNAL_SERVER_ERROR, "response build failed"))
+}
+
+
+fn is_deprecation_update(document: &Value) -> bool {
+    // A real publish has _attachments; a deprecate update does not.
+    if document.get("_attachments").is_some() {
+        return false;
+    }
+    let Some(versions) = document.get("versions").and_then(Value::as_object) else { return false; };
+    !versions.is_empty() && versions.values().all(|v| {
+        v.as_object().map(|o| o.contains_key("deprecated")).unwrap_or(false)
+    })
+}
+
+async fn apply_deprecations(state: &AppState, repository_id: &str, package: &str, document: &Value) -> Response<Body> {
+    let Some(versions) = document.get("versions").and_then(Value::as_object) else {
+        return bad_request("invalid deprecation document");
+    };
+    let mut tx = match state.db.begin().await {
+        Ok(tx) => tx,
+        Err(error) => return database_failure(error),
+    };
+    for (version, manifest) in versions {
+        if !valid_version(version) {
+            return bad_request(format!("invalid version: {version}"));
+        }
+        let deprecated = manifest.get("deprecated");
+        let row = sqlx::query_scalar::<_, String>(
+            "SELECT manifest_json FROM npm_hosted_versions WHERE repository_id = ? AND package_name = ? AND version = ?",
+        )
+        .bind(repository_id)
+        .bind(package)
+        .bind(version)
+        .fetch_optional(&mut *tx)
+        .await;
+        let existing = match row {
+            Ok(Some(value)) => value,
+            Ok(None) => return response(StatusCode::NOT_FOUND, format!("version {version} not found")),
+            Err(error) => return database_failure(error),
+        };
+        let mut current: Value = match serde_json::from_str(&existing) {
+            Ok(value) => value,
+            Err(_) => return response(StatusCode::INTERNAL_SERVER_ERROR, "stored manifest is invalid"),
+        };
+        match deprecated {
+            Some(Value::String(msg)) if !msg.is_empty() => {
+                if let Some(obj) = current.as_object_mut() { obj.insert("deprecated".to_owned(), Value::String(msg.clone())); }
+            }
+            // empty string or null/absent means undeprecate
+            _ => {
+                if let Some(obj) = current.as_object_mut() { obj.remove("deprecated"); }
+            }
+        }
+        let manifest_json = match serde_json::to_string(&current) {
+            Ok(value) => value,
+            Err(_) => return response(StatusCode::INTERNAL_SERVER_ERROR, "manifest serialization failed"),
+        };
+        if let Err(error) = sqlx::query(
+            "UPDATE npm_hosted_versions SET manifest_json = ? WHERE repository_id = ? AND package_name = ? AND version = ?",
+        )
+        .bind(&manifest_json)
+        .bind(repository_id)
+        .bind(package)
+        .bind(version)
+        .execute(&mut *tx)
+        .await
+        {
+            return database_failure(error);
+        }
+    }
+    if let Err(error) = tx.commit().await {
+        return database_failure(error);
+    }
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(json!({"ok": true}).to_string()))
         .unwrap_or_else(|_| response(StatusCode::INTERNAL_SERVER_ERROR, "response build failed"))
 }
 
@@ -501,5 +813,82 @@ mod tests {
         assert_eq!(resp.status(), StatusCode::OK);
         let bytes = resp.into_body().collect().await.unwrap().to_bytes();
         assert_eq!(&bytes[..], tarball);
+    }
+
+    #[tokio::test]
+    async fn dist_tags_deprecate_and_unpublish_refused() {
+        use axum::body::Body;
+        use axum::http::Request;
+        use http_body_util::BodyExt;
+        use tower::ServiceExt;
+
+        let (_dir, state) = crate::testing::app_state(false).await;
+        crate::testing::insert_repository(&state, "r1", "local-npm", "npm", "hosted", &json!({})).await;
+        let app = crate::data_plane::router().with_state(state.clone());
+
+        let tarball = b"fake-tgz-content";
+        let data = base64::engine::general_purpose::STANDARD.encode(tarball);
+        let body = json!({
+            "name": "demo-pkg",
+            "dist-tags": {"latest": "1.0.0"},
+            "versions": {"1.0.0": {"name":"demo-pkg","version":"1.0.0","dist":{}}},
+            "_attachments": {"demo-pkg-1.0.0.tgz": {"data": data}}
+        }).to_string();
+        let req = Request::builder().method("PUT").uri("/npm/local-npm/demo-pkg").body(Body::from(body)).unwrap();
+        assert_eq!(app.clone().oneshot(req).await.unwrap().status(), StatusCode::OK);
+
+        // list dist-tags
+        let req = Request::builder().method("GET").uri("/npm/local-npm/-/package/demo-pkg/dist-tags").body(Body::empty()).unwrap();
+        let resp = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        let tags: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(tags["latest"], "1.0.0");
+
+        // add dist-tag
+        let req = Request::builder().method("PUT").uri("/npm/local-npm/-/package/demo-pkg/dist-tags/beta")
+            .header("content-type","application/json")
+            .body(Body::from("\"1.0.0\"")).unwrap();
+        let resp = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+
+        let req = Request::builder().method("GET").uri("/npm/local-npm/-/package/demo-pkg/dist-tags").body(Body::empty()).unwrap();
+        let resp = app.clone().oneshot(req).await.unwrap();
+        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        let tags: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(tags["beta"], "1.0.0");
+
+        // remove dist-tag
+        let req = Request::builder().method("DELETE").uri("/npm/local-npm/-/package/demo-pkg/dist-tags/beta").body(Body::empty()).unwrap();
+        let resp = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+
+        let req = Request::builder().method("GET").uri("/npm/local-npm/-/package/demo-pkg/dist-tags").body(Body::empty()).unwrap();
+        let resp = app.clone().oneshot(req).await.unwrap();
+        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        let tags: Value = serde_json::from_slice(&bytes).unwrap();
+        assert!(tags.get("beta").is_none());
+
+        // deprecate
+        let dep = json!({
+            "name":"demo-pkg",
+            "versions": {"1.0.0": {"name":"demo-pkg","version":"1.0.0","deprecated":"old"}}
+        }).to_string();
+        let req = Request::builder().method("PUT").uri("/npm/local-npm/demo-pkg")
+            .header("content-type","application/json")
+            .body(Body::from(dep)).unwrap();
+        let resp = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+
+        let req = Request::builder().method("GET").uri("/npm/local-npm/demo-pkg").body(Body::empty()).unwrap();
+        let resp = app.clone().oneshot(req).await.unwrap();
+        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        let doc: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(doc["versions"]["1.0.0"]["deprecated"], "old");
+
+        // unpublish refused
+        let req = Request::builder().method("DELETE").uri("/npm/local-npm/demo-pkg").body(Body::empty()).unwrap();
+        let resp = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
     }
 }

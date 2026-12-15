@@ -31,11 +31,10 @@ serve that goal come first.
 
 ## 1. npm publishing follow-ups
 
-`npm publish` is implemented for hosted npm repositories (immutable versions,
-dist-tags from the publish request). Still missing: `npm dist-tag add/rm/ls`,
-`npm deprecate` / `npm undeprecate`, `npm unpublish` (should be refused or
-admin-only), owner/access management, and finer publish limits as a repository
-setting.
+`npm publish`, `npm dist-tag add/rm/ls`, `npm deprecate`/undeprecate are
+implemented for hosted npm repositories; `npm unpublish` is refused (versions
+are immutable). Still missing: owner/access management, and finer publish
+limits as a repository setting.
 
 ## 2. Smaller CI-relevant items
 
