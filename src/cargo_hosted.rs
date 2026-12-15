@@ -447,6 +447,7 @@ mod tests {
             public_url: None,
             backup_path: dir.path().join("backups").to_string_lossy().into_owned(),
             backup_hold_seconds: 60,
+            shutdown_timeout_seconds: 5,
         };
         let state = AppState::new(config).await.expect("state");
         sqlx::query("INSERT INTO repositories (id, name, format, kind) VALUES ('r1', 'internal', 'cargo', 'hosted')")

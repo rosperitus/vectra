@@ -33,6 +33,8 @@ pub struct Config {
     pub backup_path: String,
     /// How long a snapshot pauses garbage collection; 0 disables the hold.
     pub backup_hold_seconds: u64,
+    /// Seconds to wait for in-flight requests after a shutdown signal; 0 means no limit.
+    pub shutdown_timeout_seconds: u64,
 }
 
 impl Config {
@@ -80,6 +82,7 @@ impl Config {
             public_url,
             backup_path: env_or("VECTRA_BACKUP_PATH", "./data/backups"),
             backup_hold_seconds: env_u64("VECTRA_BACKUP_HOLD_SECONDS", gc_grace_seconds),
+            shutdown_timeout_seconds: env_u64("VECTRA_SHUTDOWN_TIMEOUT_SECONDS", 5),
         })
     }
 

@@ -20,7 +20,9 @@ PyPI and Cargo behind one URL per format.
 ## Implemented
 
 ### Core infrastructure
-- [x] Tokio + Axum HTTP server with graceful shutdown (Ctrl-C and SIGTERM)
+- [x] Tokio + Axum HTTP server with graceful shutdown (Ctrl-C and SIGTERM):
+  stops accepting new connections, waits for in-flight requests, and exits
+  after `VECTRA_SHUTDOWN_TIMEOUT_SECONDS` (default 5, `0` = no limit)
 - [x] Route tree: `/`, `/health`, `/ready`, `/metrics`, `/api/v1/*`, protocol prefixes
 - [x] SQLite via SQLx with WAL, foreign keys, busy timeout, automatic migrations
 - [x] Migrations `0001_initial`, `0002_blob_references`, `0003_npm_proxy_cache`,

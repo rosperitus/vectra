@@ -354,6 +354,7 @@ The named `vectra_data` volume persists both the SQLite database and artifact st
 | `VECTRA_AUTH_FAILURE_LIMIT` | `10` | Failed credentials per client per minute before `429`; `0` disables |
 | `VECTRA_PUBLIC_URL` | unset | Origin for every link Vectra hands out, e.g. `https://vectra.example.com` |
 | `VECTRA_TRUSTED_PROXIES` | unset | Comma-separated proxy addresses or CIDR ranges whose `X-Forwarded-For` is read |
+| `VECTRA_SHUTDOWN_TIMEOUT_SECONDS` | `5` | Seconds to wait for in-flight requests after `Ctrl-C`/`SIGTERM`; `0` waits without a limit |
 | `RUST_LOG` | `info` | Logging filter |
 
 ## Layout

@@ -21,9 +21,9 @@ mod ui;
 mod upstream;
 
 use axum::{routing::get, Router};
-use std::{net::SocketAddr, path::PathBuf};
+use std::{net::SocketAddr, path::PathBuf, time::Duration};
 use tokio::net::TcpListener;
-use tracing::info;
+use tracing::{info, warn};
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
@@ -66,9 +66,53 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
 
     let addr: SocketAddr = format!("{}:{}", config.host, config.port).parse()?;
     let listener = TcpListener::bind(addr).await?;
-    info!(%addr, database = %config.database_path, "Vectra is listening");
-    axum::serve(listener, app.into_make_service_with_connect_info::<SocketAddr>())
-        .with_graceful_shutdown(shutdown_signal()).await?;
+    let shutdown_timeout = Duration::from_secs(config.shutdown_timeout_seconds);
+    info!(%addr, database = %config.database_path, shutdown_timeout_seconds = config.shutdown_timeout_seconds, "Vectra is listening");
+
+    let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+    let server = axum::serve(listener, app.into_make_service_with_connect_info::<SocketAddr>())
+        .with_graceful_shutdown(async move {
+            let _ = shutdown_rx.await;
+        });
+    let mut server_task = tokio::spawn(async move { server.await });
+
+    let signal = tokio::select! {
+        signal = wait_for_shutdown_signal() => Some(signal),
+        result = &mut server_task => {
+            match result {
+                Ok(Ok(())) => {
+                    warn!("server exited before shutdown signal");
+                    return Ok(());
+                }
+                Ok(Err(error)) => return Err(error.into()),
+                Err(error) => return Err(format!("server task failed: {error}").into()),
+            }
+        }
+    };
+
+    if let Some(signal) = signal {
+        info!(signal, "shutdown signal received, stopping new connections and waiting for in-flight requests");
+        let _ = shutdown_tx.send(());
+    }
+
+    if shutdown_timeout.is_zero() {
+        match server_task.await {
+            Ok(result) => result?,
+            Err(error) => return Err(format!("server task failed: {error}").into()),
+        }
+        info!("shutdown complete");
+    } else {
+        match tokio::time::timeout(shutdown_timeout, server_task).await {
+            Ok(Ok(result)) => {
+                result?;
+                info!("shutdown complete");
+            }
+            Ok(Err(error)) => return Err(format!("server task failed: {error}").into()),
+            Err(_) => {
+                warn!(timeout_seconds = shutdown_timeout.as_secs(), "graceful shutdown timed out, forcing exit");
+            }
+        }
+    }
     Ok(())
 }
 
@@ -86,8 +130,10 @@ async fn backup_command(
     Ok(())
 }
 
-async fn shutdown_signal() {
-    let ctrl_c = async { let _ = tokio::signal::ctrl_c().await; };
+async fn wait_for_shutdown_signal() -> &'static str {
+    let ctrl_c = async {
+        let _ = tokio::signal::ctrl_c().await;
+    };
     #[cfg(unix)]
     let terminate = async {
         let _ = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
@@ -97,5 +143,8 @@ async fn shutdown_signal() {
     };
     #[cfg(not(unix))]
     let terminate = std::future::pending::<()>();
-    tokio::select! { _ = ctrl_c => {}, _ = terminate => {} }
+    tokio::select! {
+        _ = ctrl_c => "ctrl_c",
+        _ = terminate => "SIGTERM",
+    }
 }
