@@ -1,8 +1,8 @@
 use axum::{
     body::Bytes,
     body::Body,
-    extract::State,
-    http::{header, HeaderMap, HeaderValue, Method, Response, StatusCode, Uri},
+    extract::{Request, State},
+    http::{header, HeaderMap, HeaderValue, Method, Response, StatusCode},
     routing::any,
     Router,
 };
@@ -106,7 +106,12 @@ struct CachedTarball {
 }
 
 pub fn router() -> Router<AppState> {
-    Router::new().route("/npm", any(npm_dispatch)).route("/npm/{*path}", any(npm_dispatch))
+    Router::new()
+        .route("/npm", any(npm_dispatch))
+        .route(
+            "/npm/{*path}",
+            any(npm_dispatch).layer(axum::extract::DefaultBodyLimit::max(crate::npm_hosted::MAX_PUBLISH_BYTES)),
+        )
         .route(
             "/pypi/{*path}",
             any(crate::pypi::dispatch).layer(axum::extract::DefaultBodyLimit::max(crate::pypi_hosted::MAX_UPLOAD_BYTES)),
@@ -117,13 +122,12 @@ pub fn router() -> Router<AppState> {
 
 async fn npm_dispatch(
     State(state): State<AppState>,
-    uri: Uri,
-    method: Method,
-    headers: HeaderMap,
+    request: Request<Body>,
 ) -> Response<Body> {
-    if method != Method::GET && method != Method::HEAD {
-        return response(StatusCode::METHOD_NOT_ALLOWED, "only GET and HEAD are supported");
-    }
+    let (parts, body) = request.into_parts();
+    let uri = parts.uri.clone();
+    let method = parts.method.clone();
+    let headers = parts.headers.clone();
 
     let raw_path = uri.path().strip_prefix("/npm").unwrap_or("").trim_start_matches('/');
     if raw_path.is_empty() || raw_path.contains('\\') || raw_path.split('/').any(|p| p == "." || p == "..") {
@@ -137,6 +141,7 @@ async fn npm_dispatch(
         Some(value) => value,
         None => return response(StatusCode::BAD_REQUEST, "invalid package name"),
     };
+    let tail = package_raw.strip_prefix(package_path).unwrap_or("");
 
     let lookup = match named {
         Some(name) => find_named(&state, "npm", name).await,
@@ -151,20 +156,51 @@ async fn npm_dispatch(
             return response(StatusCode::INTERNAL_SERVER_ERROR, "repository lookup failed");
         }
     };
-    let variant = MetadataVariant::from_headers(&headers);
-    if let Err(error) = crate::auth::guard_repository(&state, &headers, &repository.id).await {
-        return error;
+
+    let is_write = method == Method::PUT || method == Method::DELETE || method == Method::POST;
+    if is_write {
+        if repository.kind == "hosted" {
+            if let Err(error) = crate::auth::guard_publish(&state, &headers, &repository.id).await {
+                return error.into_response();
+            }
+        } else if repository.kind == "group" {
+            if let Err(error) = crate::auth::guard_repository(&state, &headers, &repository.id).await {
+                return error;
+            }
+            return response(StatusCode::METHOD_NOT_ALLOWED, "publish to a hosted member of the group");
+        } else {
+            // proxy
+            if let Err(error) = crate::auth::guard_repository(&state, &headers, &repository.id).await {
+                return error;
+            }
+            return response(StatusCode::METHOD_NOT_ALLOWED, "this is a proxy repository; publish to a hosted repository");
+        }
+    } else {
+        if method != Method::GET && method != Method::HEAD {
+            return response(StatusCode::METHOD_NOT_ALLOWED, "only GET and HEAD are supported");
+        }
+        if let Err(error) = crate::auth::guard_repository(&state, &headers, &repository.id).await {
+            return error;
+        }
     }
+
+    let base = format!(
+        "{}/npm{}",
+        request_base(&state, &headers),
+        named.map(|name| format!("/{name}")).unwrap_or_default()
+    );
+
     if repository.kind == "hosted" {
-        return response(StatusCode::NOT_IMPLEMENTED, "hosted npm repositories are not supported yet");
+        return crate::npm_hosted::handle(&state, &repository.id, &package_name, tail, &method, &headers, &base, Request::from_parts(parts, body)).await;
     }
+
+    let variant = MetadataVariant::from_headers(&headers);
     let sources = match read_sources(&state, &repository, "npm").await {
         Ok(sources) if !sources.is_empty() => sources,
         Ok(_) => return response(StatusCode::NOT_FOUND, "npm group has no usable members"),
         Err(status) => return response(status, "repository lookup failed"),
     };
-    // npm has no hosted kind yet, so only proxies can serve reads. Settings are
-    // parsed once and reused for metadata and tarballs.
+    // Reads consult proxies and hosted members (hosted first).
     let mut proxies = Vec::with_capacity(sources.len());
     for source in sources.iter().filter(|source| source.kind == "proxy") {
         match parse_settings(&source.config, state.config.allow_private_upstreams) {
@@ -175,19 +211,9 @@ async fn npm_dispatch(
             }
         }
     }
-    if proxies.is_empty() {
-        return response(StatusCode::NOT_IMPLEMENTED, "no readable npm member: hosted npm repositories are not supported yet");
-    }
 
-    // Named routes rewrite tarballs below their own prefix so a client keeps
-    // talking to the same repository.
-    let base = format!(
-        "{}/npm{}",
-        request_base(&state, &headers),
-        named.map(|name| format!("/{name}")).unwrap_or_default()
-    );
-    if let Some(tail) = package_raw.strip_prefix(package_path).and_then(|v| v.strip_prefix("/-/")) {
-        return serve_tarball_from_sources(&state, &proxies, &package_name, tail, &method, variant).await;
+    if let Some(tarball_tail) = tail.strip_prefix("/-/") {
+        return serve_tarball_from_sources(&state, &sources, &proxies, &package_name, tarball_tail, &method, variant, &base).await;
     }
 
     let max_age = proxies
@@ -195,8 +221,8 @@ async fn npm_dispatch(
         .map(|(_, settings)| settings.cache.client_max_age_seconds)
         .min()
         .unwrap_or(0);
-    let merged = load_group_metadata(&state, &proxies, &package_name, variant, false);
-    match prepared_metadata(&state, &repository.id, &package_name, variant, &base, merged).await {
+    let merged = load_group_metadata(&state, &sources, &proxies, &package_name, variant, false, &base).await;
+    match prepared_metadata(&state, &repository.id, &package_name, variant, &base, async { merged }).await {
         Ok(document) => prepared_response(&headers, &method, variant.content_type(), &document, max_age),
         Err(status) => response(status, "npm upstream request failed"),
     }
@@ -218,20 +244,34 @@ fn split_named_route(raw: &str) -> (Option<&str>, &str) {
 /// `time` keeps the value from the first member that has it.
 async fn load_group_metadata(
     state: &AppState,
-    sources: &[(RepositoryRecord, RepositorySettings)],
+    sources: &[RepositoryRecord],
+    proxies: &[(RepositoryRecord, RepositorySettings)],
     package: &str,
     variant: MetadataVariant,
     search_all_variants: bool,
+    base: &str,
 ) -> Result<(String, Duration), StatusCode> {
     let mut documents = Vec::new();
     let mut first_error = None;
-    for (repository, settings) in sources {
-        match load_metadata(state, repository, settings, package, variant, search_all_variants).await {
-            Ok((raw, fresh_for)) => documents.push((raw, fresh_for)),
-            Err(StatusCode::NOT_FOUND) => {}
-            Err(status) => {
-                first_error.get_or_insert(status);
+    for source in sources {
+        match source.kind.as_str() {
+            "hosted" => match crate::npm_hosted::render_packument(state, &source.id, package, base).await {
+                Ok(Some(doc)) => {
+                    let raw = serde_json::to_string(&doc).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+                    documents.push((raw, Duration::ZERO));
+                }
+                Ok(None) => {}
+                Err(_) => { first_error.get_or_insert(StatusCode::INTERNAL_SERVER_ERROR); }
+            },
+            "proxy" => {
+                let Some((repository, settings)) = proxies.iter().find(|(r, _)| r.id == source.id) else { continue; };
+                match load_metadata(state, repository, settings, package, variant, search_all_variants).await {
+                    Ok((raw, fresh_for)) => documents.push((raw, fresh_for)),
+                    Err(StatusCode::NOT_FOUND) => {}
+                    Err(status) => { first_error.get_or_insert(status); }
+                }
             }
+            _ => {}
         }
     }
     if documents.is_empty() {
@@ -271,18 +311,27 @@ fn merge_metadata(documents: Vec<(String, Duration)>) -> Result<(String, Duratio
 /// no member could serve, so one broken member does not hide the others.
 async fn serve_tarball_from_sources(
     state: &AppState,
-    sources: &[(RepositoryRecord, RepositorySettings)],
+    sources: &[RepositoryRecord],
+    proxies: &[(RepositoryRecord, RepositorySettings)],
     package: &str,
     filename: &str,
     method: &Method,
     variant: MetadataVariant,
+    base: &str,
 ) -> Response<Body> {
     let mut first_error = None;
-    for (repository, settings) in sources {
-        let served = serve_tarball(state, repository, settings, package, filename, method, variant).await;
+    for source in sources {
+        let served = match source.kind.as_str() {
+            "hosted" => crate::npm_hosted::handle(state, &source.id, package, &format!("/-/{filename}"), method, &HeaderMap::new(), base, Request::builder().body(Body::empty()).unwrap()).await,
+            "proxy" => {
+                let Some((repository, settings)) = proxies.iter().find(|(r, _)| r.id == source.id) else { continue; };
+                serve_tarball(state, repository, settings, package, filename, method, variant).await
+            }
+            _ => continue,
+        };
         match served.status() {
             StatusCode::NOT_FOUND => {}
-            StatusCode::OK => return served,
+            StatusCode::OK | StatusCode::NOT_MODIFIED => return served,
             status => {
                 first_error.get_or_insert(status);
             }
@@ -990,7 +1039,7 @@ fn decode_package_name(raw: &str) -> Option<String> {
     Some(decoded)
 }
 
-fn encode_package_name(package: &str) -> String { package.replace('/', "%2F") }
+pub(crate) fn encode_package_name(package: &str) -> String { package.replace('/', "%2F") }
 
 #[cfg(test)]
 mod tests {

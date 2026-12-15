@@ -29,17 +29,13 @@ serve that goal come first.
   parallel there. An `errno -122` (EDQUOT) or an empty npm error log means the
   quota, not Vectra.
 
-## 1. npm publishing (hosted npm)
+## 1. npm publishing follow-ups
 
-Why: npm is the most used format and the only one without hosted packages.
-
-Approach: `npm publish` sends `PUT /npm/<name>` with a packument whose
-`_attachments` hold the base64 tarball. Store the tarball as a blob, add the
-version to a hosted packument table, update `dist-tags`. Refuse republishing a
-version (409) like Cargo and PyPI. `npm dist-tag` and `npm deprecate` are
-follow-ups; `npm unpublish` should be refused or admin-only. Named npm routes
-already exist (`/npm/<repository>/...`), including group repositories. Check the
-exact request shape against current npm documentation before writing it.
+`npm publish` is implemented for hosted npm repositories (immutable versions,
+dist-tags from the publish request). Still missing: `npm dist-tag add/rm/ls`,
+`npm deprecate` / `npm undeprecate`, `npm unpublish` (should be refused or
+admin-only), owner/access management, and finer publish limits as a repository
+setting.
 
 ## 2. Smaller CI-relevant items
 

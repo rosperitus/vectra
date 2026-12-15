@@ -3,21 +3,19 @@
 Living document: what is implemented, what is verified, and what comes next.
 Update it whenever a milestone lands.
 
-- Last updated: 2026-12-14
+- Last updated: 2026-12-15
 - Branch: `main`
-- Recent commits: `e7c3406` npm CLI e2e and CI, followed by upstream hardening,
-  `Accept`-variant caching, bearer-token authentication, reference-aware garbage
-  collection, upstream resilience, audit/repair tooling, the admin UI,
-  database snapshots with a collection hold and group repositories
+- Recent commits: group repositories, repository detail page in the admin UI,
+  and hosted npm publishing (`npm publish`)
 
 ## Summary
 
 Vectra is a Rust modular monolith for a package and artifact registry
 (Axum + Tokio + SQLx/SQLite, filesystem content-addressed storage). Phase 1
 core infrastructure is mostly in place: repositories are managed through a JSON
-API and read-only npm, PyPI, Cargo and Go proxies work end to end with real
-clients. Groups put hosted and proxy repositories of npm, PyPI and Cargo behind
-one URL per format.
+API, npm/PyPI/Cargo/Go proxies work end to end with real clients, npm/PyPI/Cargo
+have hosted publishing, and groups put hosted and proxy repositories of npm,
+PyPI and Cargo behind one URL per format.
 
 ## Implemented
 
@@ -28,7 +26,7 @@ one URL per format.
 - [x] Migrations `0001_initial`, `0002_blob_references`, `0003_npm_proxy_cache`,
   `0004_npm_metadata_variants`, `0005_auth_tokens`, `0006_pypi_proxy_cache`,
   `0007_cargo_proxy_cache`, `0008_go_proxy_cache`, `0009_publishing`,
-  `0010_pypi_hosted`, `0011_blob_access`
+  `0010_pypi_hosted`, `0011_blob_access`, `0012_npm_hosted`
 - [x] Prometheus metrics endpoint and structured logging (`RUST_LOG`)
 - [x] Repository management API: list, create, get, update and delete with validation
 - [x] Bearer-token authentication for control and data planes, enabled by
@@ -69,7 +67,8 @@ one URL per format.
 - [x] No generic unauthenticated blob endpoint (bytes served only by adapters)
 
 ### npm Proxy (read-only)
-- [x] `GET`/`HEAD` metadata and tarballs; other methods return 405
+- [x] `GET`/`HEAD` metadata and tarballs; writes go to hosted repositories,
+  other methods return 405
 - [x] Metadata cache with configurable TTL and ETag / Last-Modified revalidation
 - [x] Stale-while-error fallback on upstream transport errors and 5xx (can be disabled)
 - [x] Per-key request coalescing for concurrent metadata and tarball misses
@@ -96,6 +95,17 @@ one URL per format.
   the unnamed `/npm/...` route still needs exactly one npm proxy
 - [x] Metrics: `vectra_proxy_cache_requests_total{format,kind,result}` and the
   `vectra_upstream_request_duration_seconds{upstream,outcome}` histogram
+
+### npm Hosted (publishing)
+- [x] Hosted npm repositories addressable by name at `/npm/<repository>/...`
+- [x] `npm publish` (`PUT /<name>`): parses the single-version publish
+  document, stores the base64 tarball as a blob, records the version manifest
+  and updates dist-tags
+- [x] Immutable versions: republishing the same version returns `409`
+- [x] Generated packuments with registry-owned `dist.tarball`, `dist.shasum`
+  and SHA-512 `dist.integrity`; tarballs served from stored blobs
+- [x] Reads work through group repositories (hosted members first), and
+  publishing to a group is refused
 
 ### PyPI Proxy (read-only)
 - [x] `/pypi/simple/<project>/`: PEP 691 JSON or PEP 503 HTML by `Accept`,
@@ -192,12 +202,12 @@ one URL per format.
   `VECTRA_STALE_ON_ERROR`; `VECTRA_PREPARED_CACHE_BYTES` for prepared npm metadata
 
 ### Verification performed
-- `cargo build`, `cargo check`, `cargo test` pass; 96 unit tests green
+- `cargo build`, `cargo check`, `cargo test` pass; 100 unit tests green
   (12 storage, GC, eviction and repair, 3 backup, 2 configuration, 7 upstream
-  resilience, 13 npm adapter and group resolution, 7 PyPI adapter, 2 hosted
-  PyPI, 6 Cargo adapter, 3 hosted Cargo, 3 Go adapter, 3 cache policy,
-  4 upstream network policy, 9 authentication, 12 repository, token and
-  maintenance API, 1 observability, 9 admin UI) plus one gated npm CLI
+  resilience, 13 npm adapter and group resolution, 4 hosted npm publishing/group,
+  7 PyPI adapter, 2 hosted PyPI, 6 Cargo adapter, 3 hosted Cargo, 3 Go adapter,
+  3 cache policy, 4 upstream network policy, 9 authentication, 12 repository,
+  token and maintenance API, 1 observability, 9 admin UI) plus one gated npm CLI
   end-to-end test
 - Real upstream `registry.npmjs.org`: metadata 200, `If-None-Match` 304,
   unknown package 404, `POST` 405, `../etc/passwd` 400, scoped package 200
@@ -288,6 +298,12 @@ one URL per format.
   2.1 MB, and `npm install` without a lock file to 4.2–4.3 s
 - Real `npm install left-pad` and `npm install @isaacs/string-locale-compare`
   succeed through the proxy; second requests are served from the cache
+- Real `npm publish` of a scoped package (`@vectra-test/hello`) to a hosted npm
+  repository succeeded with `npm` 11.8.0; a repeat publish was refused
+  (`E409`, "cannot publish over the previously published versions"); the
+  generated packument exposed a registry-owned tarball URL, SHA-1 shasum and
+  SHA-512 integrity; `npm install` from the same hosted repository installed
+  the package
 - Repository API: create 201, list/get 200, patch 200, delete 204, duplicate 409,
   invalid format 422; the npm proxy picks up a repository created through the API
   and returns 503 after it is deleted

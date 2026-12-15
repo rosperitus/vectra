@@ -16,7 +16,7 @@ Initial Rust service scaffold for the Vectra package and artifact registry.
 - Initial read-only npm Proxy adapter with metadata and tarball caching
 - Upstream resilience: bounded retries with jitter, per-host circuit breaker and concurrency limits
 - Bearer-token authentication with admin and repository-scoped API tokens
-- Read-only npm Proxy with metadata and tarball caching
+- npm repositories: a caching proxy plus hosted repositories with `npm publish`
 - PyPI (PEP 503 HTML and PEP 691 JSON): a proxy with hash-verified file
   caching and hosted repositories with `twine upload` / `uv publish`
 - Cargo sparse registries: a proxy with checksum-verified crate caching and
@@ -26,7 +26,11 @@ Initial Rust service scaffold for the Vectra package and artifact registry.
   resolution and merged package metadata
 - Dockerfile and Docker Compose deployment with persistent `/data` volume
 
-**Important:** npm Proxy is an initial read-only implementation, not production-complete. PyPI, Cargo and Go are proxies as well; PyPI and Cargo also have hosted repositories with publishing. Group repositories exist for npm, PyPI and Cargo. npm publishing, RBAC and OIDC are not implemented. Storage Engine is an internal service; no unauthenticated generic blob HTTP endpoint is exposed.
+**Important:** npm, PyPI, Cargo and Go proxies are not production-complete.
+npm, PyPI and Cargo also have hosted repositories with publishing. Group
+repositories exist for npm, PyPI and Cargo. RBAC and OIDC are not implemented.
+Storage Engine is an internal service; no unauthenticated generic blob HTTP
+endpoint is exposed.
 
 ## Project status
 
@@ -73,6 +77,27 @@ Duplicate names return `409`. A group needs `config.members` (see below).
 substring of the name), `limit` and `offset`. Without `limit` every match is
 returned; `total` is always the number of matches across all pages. Deleting a repository cascades to its npm cache
 rows and API tokens; orphaned blobs are left for the future garbage collector.
+
+### Hosted npm
+
+Create a hosted npm repository and publish to it by name:
+
+```bash
+curl -X POST http://127.0.0.1:8080/api/v1/repositories \
+  -H 'Content-Type: application/json' \
+  -d '{"name":"local-npm","format":"npm","kind":"hosted","config":{}}'
+```
+
+Configure npm to publish to and install from that repository:
+
+```ini
+registry=http://127.0.0.1:8080/npm/local-npm/
+//127.0.0.1:8080/npm/local-npm/:_authToken=vct_...
+```
+
+`npm publish` stores the tarball as a blob and records the version manifest.
+Republishing the same version returns `409`; `dist-tags` from the publish
+request are updated.
 
 ### Group repositories
 
@@ -156,7 +181,7 @@ dashboard counters, repository create/delete, API token create/delete, and
 maintenance buttons for garbage collection, audit and repair. The repository and
 token lists are searchable by name and paged 50 rows at a time. Each repository
 has a detail page (`/admin/repositories/{id}`) showing its stored contents:
-hosted PyPI files and hosted Cargo versions, or cached proxy files, crates,
+hosted npm/PyPI packages and Cargo versions, or cached proxy files, crates,
 tarballs and module paths, with search and pagination. Group repositories show
 their members (editable) and have no stored contents of their own.
 

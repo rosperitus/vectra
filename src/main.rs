@@ -9,6 +9,7 @@ mod data_plane;
 mod go;
 mod maintenance;
 mod net;
+mod npm_hosted;
 mod observability;
 mod pypi;
 mod pypi_hosted;

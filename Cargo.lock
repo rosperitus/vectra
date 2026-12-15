@@ -2361,6 +2361,7 @@ name = "vectra"
 version = "0.1.0"
 dependencies = [
  "axum",
+ "base64 0.22.1",
  "flate2",
  "futures-util",
  "hex",
@@ -2369,6 +2370,7 @@ dependencies = [
  "reqwest",
  "serde",
  "serde_json",
+ "sha1",
  "sha2",
  "sqlx",
  "tempfile",

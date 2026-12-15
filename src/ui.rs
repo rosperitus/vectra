@@ -599,6 +599,34 @@ async fn repository_content(
                         .collect(),
                 )
             }
+            ("npm", "hosted") => {
+                let total: i64 = sqlx::query_scalar(
+                    "SELECT count(*) FROM npm_hosted_versions WHERE repository_id = ? AND (package_name LIKE ? ESCAPE '\\' OR version LIKE ? ESCAPE '\\')",
+                )
+                .bind(&repository.id)
+                .bind(&pattern)
+                .bind(&pattern)
+                .fetch_one(&state.db)
+                .await?;
+                let rows = sqlx::query_as::<_, (String, String, String, String)>(
+                    "SELECT package_name, version, substr(digest, 1, 16), published_at FROM npm_hosted_versions \
+                     WHERE repository_id = ? AND (package_name LIKE ? ESCAPE '\\' OR version LIKE ? ESCAPE '\\') \
+                     ORDER BY published_at DESC, package_name, version LIMIT ? OFFSET ?",
+                )
+                .bind(&repository.id)
+                .bind(&pattern)
+                .bind(&pattern)
+                .bind(page.sql_limit())
+                .bind(page.offset)
+                .fetch_all(&state.db)
+                .await?;
+                (
+                    "Published versions",
+                    &["Package", "Version", "Digest", "Published"][..],
+                    total,
+                    rows.into_iter().map(|(p, v, d, t)| ContentRow { cols: vec![p, v, d, t] }).collect(),
+                )
+            }
             ("pypi", "proxy") => {
                 let total: i64 = sqlx::query_scalar(
                     "SELECT count(*) FROM pypi_file_cache WHERE repository_id = ? AND (project LIKE ? ESCAPE '\\' OR filename LIKE ? ESCAPE '\\')",

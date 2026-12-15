@@ -736,7 +736,7 @@ impl FilesystemBlobStorage {
 
 /// Tables whose rows own a blob through their `digest` column. Every deletion
 /// re-checks all of them inside the `DELETE`, so a concurrent owner wins.
-const OWNER_TABLES: [&str; 8] = [
+const OWNER_TABLES: [&str; 9] = [
     "blob_references",
     "artifacts",
     "npm_tarball_cache",
@@ -745,6 +745,7 @@ const OWNER_TABLES: [&str; 8] = [
     "go_file_cache",
     "cargo_hosted_versions",
     "pypi_hosted_files",
+    "npm_hosted_versions",
 ];
 
 /// Proxy caches that also register a `blob_references` row:
