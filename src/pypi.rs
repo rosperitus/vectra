@@ -116,7 +116,7 @@ pub async fn dispatch(State(state): State<AppState>, request: Request) -> Respon
     match repository.kind.as_str() {
         "proxy" => {}
         "hosted" => {
-            return crate::pypi_hosted::handle(&state, &repository.id, route, &files_url, &headers, &method, request)
+            return crate::pypi_hosted::handle(&state, &repository.id, &repository.config, route, &files_url, &headers, &method, request)
                 .await;
         }
         "group" => {

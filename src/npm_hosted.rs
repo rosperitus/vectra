@@ -18,9 +18,18 @@ use crate::{
     state::AppState,
 };
 
-// npm enforces a 512 MiB package cap; keep a sane per-request limit.
-// ponytail: fixed limit; make it a repository setting when someone needs bigger packages.
+// npm enforces a 512 MiB package cap; default is smaller and can be raised per repo.
 pub(crate) const MAX_PUBLISH_BYTES: usize = 64 * 1024 * 1024;
+pub(crate) const MAX_PUBLISH_BYTES_CEILING: usize = 512 * 1024 * 1024;
+
+pub(crate) fn max_publish_bytes(config: &str) -> usize {
+    serde_json::from_str::<serde_json::Value>(config)
+        .ok()
+        .and_then(|v| v.get("max_publish_bytes").and_then(serde_json::Value::as_u64))
+        .and_then(|n| usize::try_from(n).ok())
+        .filter(|n| *n > 0 && *n <= MAX_PUBLISH_BYTES_CEILING)
+        .unwrap_or(MAX_PUBLISH_BYTES)
+}
 
 /// Handles a request addressed to a hosted npm repository. `package` is the
 /// decoded package name; `tail` is the path after it (`""` for the packument,
@@ -28,6 +37,7 @@ pub(crate) const MAX_PUBLISH_BYTES: usize = 64 * 1024 * 1024;
 pub(crate) async fn handle(
     state: &AppState,
     repository_id: &str,
+    repository_config: &str,
     package: &str,
     tail: &str,
     method: &Method,
@@ -50,7 +60,7 @@ pub(crate) async fn handle(
     }
     match method {
         &Method::GET | &Method::HEAD => metadata(state, repository_id, package, headers, method, base).await,
-        &Method::PUT => publish(state, repository_id, package, base, request).await,
+        &Method::PUT => publish(state, repository_id, repository_config, package, base, request).await,
         _ => response(StatusCode::METHOD_NOT_ALLOWED, "only GET, HEAD and PUT are supported here"),
     }
 }
@@ -402,13 +412,15 @@ async fn download(
 async fn publish(
     state: &AppState,
     repository_id: &str,
+    repository_config: &str,
     package: &str,
     base: &str,
     request: Request,
 ) -> Response<Body> {
-    let bytes = match axum::body::to_bytes(request.into_body(), MAX_PUBLISH_BYTES).await {
+    let limit = max_publish_bytes(repository_config);
+    let bytes = match axum::body::to_bytes(request.into_body(), limit).await {
         Ok(bytes) => bytes,
-        Err(_) => return response(StatusCode::PAYLOAD_TOO_LARGE, "publish request is larger than 64 MiB"),
+        Err(_) => return response(StatusCode::PAYLOAD_TOO_LARGE, format!("publish request is larger than {} bytes", limit)),
     };
     let document: Value = match serde_json::from_slice(&bytes) {
         Ok(document) => document,
@@ -813,6 +825,31 @@ mod tests {
         assert_eq!(resp.status(), StatusCode::OK);
         let bytes = resp.into_body().collect().await.unwrap().to_bytes();
         assert_eq!(&bytes[..], tarball);
+    }
+
+    #[tokio::test]
+    async fn publish_respects_configured_max_bytes() {
+        use axum::body::Body;
+        use axum::http::Request;
+        use tower::ServiceExt;
+
+        let (_dir, state) = crate::testing::app_state(false).await;
+        crate::testing::insert_repository(&state, "r1", "local-npm", "npm", "hosted", &json!({"max_publish_bytes": 10})).await;
+        let app = crate::data_plane::router().with_state(state.clone());
+
+        let tarball = b"fake-tgz-content";
+        let data = base64::engine::general_purpose::STANDARD.encode(tarball);
+        let body = json!({
+            "name": "demo-pkg",
+            "dist-tags": {"latest": "1.0.0"},
+            "versions": {"1.0.0": {"name":"demo-pkg","version":"1.0.0","dist":{}}},
+            "_attachments": {"demo-pkg-1.0.0.tgz": {"data": data}}
+        }).to_string();
+        let req = Request::builder().method("PUT").uri("/npm/local-npm/demo-pkg")
+            .header("content-type", "application/json")
+            .body(Body::from(body)).unwrap();
+        let resp = app.oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::PAYLOAD_TOO_LARGE);
     }
 
     #[tokio::test]

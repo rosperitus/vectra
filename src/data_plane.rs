@@ -110,14 +110,17 @@ pub fn router() -> Router<AppState> {
         .route("/npm", any(npm_dispatch))
         .route(
             "/npm/{*path}",
-            any(npm_dispatch).layer(axum::extract::DefaultBodyLimit::max(crate::npm_hosted::MAX_PUBLISH_BYTES)),
+            any(npm_dispatch).layer(axum::extract::DefaultBodyLimit::max(crate::npm_hosted::MAX_PUBLISH_BYTES_CEILING)),
         )
         .route(
             "/pypi/{*path}",
-            any(crate::pypi::dispatch).layer(axum::extract::DefaultBodyLimit::max(crate::pypi_hosted::MAX_UPLOAD_BYTES)),
+            any(crate::pypi::dispatch).layer(axum::extract::DefaultBodyLimit::max(crate::pypi_hosted::MAX_UPLOAD_BYTES_CEILING)),
         )
         .route("/go/{*path}", any(crate::go::dispatch))
-        .route("/cargo/{*path}", any(crate::cargo::dispatch))
+        .route(
+            "/cargo/{*path}",
+            any(crate::cargo::dispatch).layer(axum::extract::DefaultBodyLimit::max(crate::cargo_hosted::MAX_PUBLISH_BYTES_CEILING)),
+        )
 }
 
 async fn npm_dispatch(
@@ -209,7 +212,7 @@ async fn npm_dispatch(
     );
 
     if repository.kind == "hosted" {
-        return crate::npm_hosted::handle(&state, &repository.id, &package_name, tail, &method, &headers, &base, Request::from_parts(parts, body)).await;
+        return crate::npm_hosted::handle(&state, &repository.id, &repository.config, &package_name, tail, &method, &headers, &base, Request::from_parts(parts, body)).await;
     }
 
     let variant = MetadataVariant::from_headers(&headers);
@@ -346,7 +349,7 @@ async fn serve_tarball_from_sources(
     let mut first_error = None;
     for source in sources {
         let served = match source.kind.as_str() {
-            "hosted" => crate::npm_hosted::handle(state, &source.id, package, &format!("/-/{filename}"), method, &HeaderMap::new(), base, Request::builder().body(Body::empty()).unwrap()).await,
+            "hosted" => crate::npm_hosted::handle(state, &source.id, &source.config, package, &format!("/-/{filename}"), method, &HeaderMap::new(), base, Request::builder().body(Body::empty()).unwrap()).await,
             "proxy" => {
                 let Some((repository, settings)) = proxies.iter().find(|(r, _)| r.id == source.id) else { continue; };
                 serve_tarball(state, repository, settings, package, filename, method, variant).await

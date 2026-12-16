@@ -716,6 +716,28 @@ fn validate_config(config: &Value, allow_private_upstreams: bool) -> Result<(), 
     if let Some(cache) = object.get("cache") {
         crate::cache::validate_json(cache)?;
     }
+    if let Some(value) = object.get("max_publish_bytes") {
+        let Some(n) = value.as_u64() else {
+            return Err("max_publish_bytes must be an integer".to_owned());
+        };
+        if n == 0 || n > crate::npm_hosted::MAX_PUBLISH_BYTES_CEILING as u64 {
+            return Err(format!(
+                "max_publish_bytes must be between 1 and {}",
+                crate::npm_hosted::MAX_PUBLISH_BYTES_CEILING
+            ));
+        }
+    }
+    if let Some(value) = object.get("max_upload_bytes") {
+        let Some(n) = value.as_u64() else {
+            return Err("max_upload_bytes must be an integer".to_owned());
+        };
+        if n == 0 || n > crate::pypi_hosted::MAX_UPLOAD_BYTES_CEILING as u64 {
+            return Err(format!(
+                "max_upload_bytes must be between 1 and {}",
+                crate::pypi_hosted::MAX_UPLOAD_BYTES_CEILING
+            ));
+        }
+    }
     Ok(())
 }
 

@@ -33,8 +33,7 @@ serve that goal come first.
 
 `npm publish`, `npm dist-tag add/rm/ls`, `npm deprecate`/undeprecate are
 implemented for hosted npm repositories; `npm unpublish` is refused (versions
-are immutable). Still missing: owner/access management, and finer publish
-limits as a repository setting.
+are immutable). Still missing: owner/access management.
 
 ## 2. Smaller CI-relevant items
 
@@ -51,9 +50,7 @@ limits as a repository setting.
   (tee to the client and the temporary blob file). Saves ~1.5 s for the largest
   `next` tarball on the first install only; touches the integrity-check path,
   so do it only with a test for interrupted downloads.
-- Upload and publish limits as repository settings (`cargo_hosted.rs`,
-  `pypi_hosted.rs` constants); PyPI uploads streamed to storage instead of
-  buffered.
+- PyPI uploads streamed to storage instead of buffered (currently buffered in memory).
 
 ## 3. Production and scale (later)
 
@@ -75,8 +72,7 @@ happens.
 | `src/storage.rs` (`flush_access`) | Access times rounded to the maintenance interval, lost on a crash | LRU order needs to be exact |
 | `src/storage.rs` (`evict`) | All eviction candidates loaded at once | The cache holds millions of files |
 | `src/data_plane.rs` (`PreparedCache`) | Oldest-first eviction of prepared npm documents | Many hot packages and a low hit rate |
-| `src/cargo_hosted.rs` | Fixed 32 MiB publish limit | Someone needs bigger crates |
-| `src/pypi_hosted.rs` | Uploads buffered in memory, 100 MiB limit | Files get much bigger |
+| `src/pypi_hosted.rs` | Uploads buffered in memory | Files get much bigger (stream to storage) |
 | `src/pypi.rs` | No PEP 658 metadata files; `Accept` q-values ignored | Resolver speed on large graphs matters |
 | `src/cargo.rs` | Upstream `config.json` not read; non-crates.io registries must set `download_url` | Proxying another sparse registry |
 | `src/auth.rs` | Only `X-Forwarded-For`, not RFC 7239 `Forwarded` | A proxy sends only `Forwarded` |

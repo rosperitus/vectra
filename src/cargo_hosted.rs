@@ -22,8 +22,17 @@ use crate::{
 };
 
 /// crates.io accepts 10 MiB; a private registry gets more room.
-// ponytail: fixed limit; make it a repository setting when someone needs bigger crates.
-const MAX_PUBLISH_BYTES: usize = 32 * 1024 * 1024;
+pub(crate) const MAX_PUBLISH_BYTES: usize = 32 * 1024 * 1024;
+pub(crate) const MAX_PUBLISH_BYTES_CEILING: usize = 512 * 1024 * 1024;
+
+pub(crate) fn max_publish_bytes(config: &str) -> usize {
+    serde_json::from_str::<serde_json::Value>(config)
+        .ok()
+        .and_then(|v| v.get("max_publish_bytes").and_then(serde_json::Value::as_u64))
+        .and_then(|n| usize::try_from(n).ok())
+        .filter(|n| *n > 0 && *n <= MAX_PUBLISH_BYTES_CEILING)
+        .unwrap_or(MAX_PUBLISH_BYTES)
+}
 
 #[derive(Debug, Deserialize)]
 struct PublishMetadata {
@@ -78,14 +87,15 @@ pub(crate) async fn handle(
             Err(error) => database_failure(error),
         },
         Route::Download(name, version) => download(state, &repository.id, &name, &version, method).await,
-        Route::Publish => publish(state, &repository.id, body).await,
+        Route::Publish => publish(state, &repository.id, &repository.config, body).await,
         Route::Yank { name, version, yanked } => set_yanked(state, &repository.id, &name, &version, yanked).await,
     }
 }
 
-async fn publish(state: &AppState, repository_id: &str, body: Body) -> Response<Body> {
-    let Ok(bytes) = axum::body::to_bytes(body, MAX_PUBLISH_BYTES).await else {
-        return cargo_error(StatusCode::PAYLOAD_TOO_LARGE, "publish request is larger than 32 MiB");
+async fn publish(state: &AppState, repository_id: &str, repository_config: &str, body: Body) -> Response<Body> {
+    let limit = max_publish_bytes(repository_config);
+    let Ok(bytes) = axum::body::to_bytes(body, limit).await else {
+        return cargo_error(StatusCode::PAYLOAD_TOO_LARGE, &format!("publish request is larger than {} bytes", limit));
     };
     let Some((metadata, crate_bytes)) = split_publish_body(&bytes) else {
         return cargo_error(StatusCode::BAD_REQUEST, "malformed publish request");

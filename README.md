@@ -98,7 +98,9 @@ registry=http://127.0.0.1:8080/npm/local-npm/
 `npm publish` stores the tarball as a blob and records the version manifest.
 Republishing the same version returns `409`; `dist-tags` from the publish
 request are updated. `npm dist-tag add/rm/ls` and `npm deprecate`/undeprecate
-are supported; `npm unpublish` is refused (versions are immutable).
+are supported; `npm unpublish` is refused (versions are immutable). The
+publish body limit defaults to 64 MiB and can be set per hosted repository with
+`config.max_publish_bytes` (max 512 MiB).
 
 ### Group repositories
 
@@ -357,6 +359,8 @@ The named `vectra_data` volume persists both the SQLite database and artifact st
 | `VECTRA_TRUSTED_PROXIES` | unset | Comma-separated proxy addresses or CIDR ranges whose `X-Forwarded-For` is read |
 | `VECTRA_SHUTDOWN_TIMEOUT_SECONDS` | `5` | Seconds to wait for in-flight requests after `Ctrl-C`/`SIGTERM`; `0` waits without a limit |
 | `RUST_LOG` | `info` | Logging filter |
+
+Per hosted repository (`config` JSON): `max_publish_bytes` sets the npm/cargo publish body limit (defaults 64 MiB / 32 MiB, max 512 MiB); `max_upload_bytes` sets the PyPI upload limit (default 100 MiB, max 512 MiB).
 
 ## Layout
 

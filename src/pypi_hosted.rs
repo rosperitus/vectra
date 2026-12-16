@@ -22,15 +22,25 @@ use crate::{
 /// PyPI's default per-file limit.
 // ponytail: an upload is buffered in memory; stream it to storage when files get much bigger.
 pub(crate) const MAX_UPLOAD_BYTES: usize = 100 * 1024 * 1024;
+pub(crate) const MAX_UPLOAD_BYTES_CEILING: usize = 512 * 1024 * 1024;
+
+pub(crate) fn max_upload_bytes(config: &str) -> usize {
+    serde_json::from_str::<serde_json::Value>(config)
+        .ok()
+        .and_then(|v| v.get("max_upload_bytes").and_then(serde_json::Value::as_u64))
+        .and_then(|n| usize::try_from(n).ok())
+        .filter(|n| *n > 0 && *n <= MAX_UPLOAD_BYTES_CEILING)
+        .unwrap_or(MAX_UPLOAD_BYTES)
+}
 
 pub(crate) async fn handle(
-    state: &AppState, repository_id: &str, route: Route, files_url: &str, headers: &HeaderMap, method: &Method,
+    state: &AppState, repository_id: &str, repository_config: &str, route: Route, files_url: &str, headers: &HeaderMap, method: &Method,
     request: Request,
 ) -> Response<Body> {
     match route {
         Route::Project(project) => project_page(state, repository_id, &project, files_url, headers, method).await,
         Route::File(project, filename) => download(state, repository_id, &project, &filename, method).await,
-        Route::Upload => upload(state, repository_id, request).await,
+        Route::Upload => upload(state, repository_id, repository_config, request).await,
     }
 }
 
@@ -117,7 +127,8 @@ async fn download(
     }
 }
 
-async fn upload(state: &AppState, repository_id: &str, request: Request) -> Response<Body> {
+async fn upload(state: &AppState, repository_id: &str, repository_config: &str, request: Request) -> Response<Body> {
+    let max_bytes = max_upload_bytes(repository_config);
     let mut multipart = match Multipart::from_request(request, &()).await {
         Ok(multipart) => multipart,
         Err(rejection) => return rejection.into_response(),
@@ -134,7 +145,12 @@ async fn upload(state: &AppState, repository_id: &str, request: Request) -> Resp
         if name == "content" {
             let filename = field.file_name().unwrap_or_default().to_owned();
             match field.bytes().await {
-                Ok(bytes) => content = Some((filename, bytes)),
+                Ok(bytes) => {
+                    if bytes.len() > max_bytes {
+                        return response(StatusCode::PAYLOAD_TOO_LARGE, format!("upload is larger than {} bytes", max_bytes));
+                    }
+                    content = Some((filename, bytes));
+                }
                 Err(error) => return error.into_response(),
             }
         } else {
@@ -154,6 +170,9 @@ async fn upload(state: &AppState, repository_id: &str, request: Request) -> Resp
     let (Some(name), Some(version), Some((filename, bytes))) = (field("name"), field("version"), content) else {
         return response(StatusCode::BAD_REQUEST, "name, version and content are required");
     };
+    if bytes.len() > max_bytes {
+        return response(StatusCode::PAYLOAD_TOO_LARGE, format!("upload is larger than {} bytes", max_bytes));
+    }
     if let Err(problem) = validate(name, version, &filename) {
         return response(StatusCode::BAD_REQUEST, problem);
     }
