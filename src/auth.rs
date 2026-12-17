@@ -24,9 +24,18 @@ use crate::state::AppState;
 pub enum Principal {
     Admin,
     /// Reads one repository.
-    Repository(String),
+    Repository { repository_id: String, token_name: String },
     /// Reads and publishes to one repository.
-    Publisher(String),
+    Publisher { repository_id: String, token_name: String },
+}
+
+impl Principal {
+    pub fn token_name(&self) -> Option<&str> {
+        match self {
+            Self::Admin => None,
+            Self::Repository { token_name, .. } | Self::Publisher { token_name, .. } => Some(token_name),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -135,6 +144,7 @@ fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
 
 #[derive(FromRow)]
 struct TokenRecord {
+    name: String,
     scope: String,
     repository_id: Option<String>,
 }
@@ -169,7 +179,7 @@ pub async fn authorize_token(
     }
 
     let record = sqlx::query_as::<_, TokenRecord>(
-        "SELECT scope, repository_id FROM auth_tokens WHERE token_hash = ?",
+        "SELECT name, scope, repository_id FROM auth_tokens WHERE token_hash = ?",
     )
     .bind(token_hash(token))
     .fetch_optional(&state.db)
@@ -186,9 +196,9 @@ pub async fn authorize_token(
             let granted = record.repository_id.as_deref();
             match (granted, repository) {
                 (Some(granted), Some(repository)) if granted == repository => Ok(if scope == "publish" {
-                    Principal::Publisher(repository.to_owned())
+                    Principal::Publisher { repository_id: repository.to_owned(), token_name: record.name }
                 } else {
-                    Principal::Repository(repository.to_owned())
+                    Principal::Repository { repository_id: repository.to_owned(), token_name: record.name }
                 }),
                 _ => Err(AuthError::Forbidden),
             }
@@ -201,7 +211,7 @@ pub async fn authorize_token(
 pub async fn require_admin(State(state): State<AppState>, request: Request, next: Next) -> Response<Body> {
     match authorize(&state, request.headers(), None).await {
         Ok(Principal::Admin) => next.run(request).await,
-        Ok(Principal::Repository(_) | Principal::Publisher(_)) => AuthError::Forbidden.into_response(),
+        Ok(Principal::Repository { .. } | Principal::Publisher { .. }) => AuthError::Forbidden.into_response(),
         Err(error) => error.into_response(),
     }
 }
@@ -348,10 +358,10 @@ pub async fn guard_repository(state: &AppState, headers: &HeaderMap, repository:
 
 /// Write access to `repository`: an admin or a `publish` token for it. Open
 /// mode (no credentials configured) allows it, like every other operation.
-pub async fn guard_publish(state: &AppState, headers: &HeaderMap, repository: &str) -> Result<(), AuthError> {
+pub async fn guard_publish(state: &AppState, headers: &HeaderMap, repository: &str) -> Result<Principal, AuthError> {
     match authorize(state, headers, Some(repository)).await? {
-        Principal::Admin | Principal::Publisher(_) => Ok(()),
-        Principal::Repository(_) => Err(AuthError::Forbidden),
+        principal @ (Principal::Admin | Principal::Publisher { .. }) => Ok(principal),
+        Principal::Repository { .. } => Err(AuthError::Forbidden),
     }
 }
 
@@ -556,7 +566,7 @@ mod tests {
         assert_eq!(authorize(&state, &bearer(admin), None).await, Ok(Principal::Admin));
         assert_eq!(
             authorize(&state, &bearer(repo), Some("repo-a")).await,
-            Ok(Principal::Repository("repo-a".to_owned()))
+            Ok(Principal::Repository { repository_id: "repo-a".to_owned(), token_name: "repo".to_owned() })
         );
         assert_eq!(authorize(&state, &bearer(repo), Some("repo-b")).await, Err(AuthError::Forbidden));
         assert_eq!(authorize(&state, &bearer(repo), None).await, Err(AuthError::Forbidden));

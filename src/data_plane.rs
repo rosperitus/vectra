@@ -142,22 +142,38 @@ async fn npm_dispatch(
     if let Some(rest) = raw_path.strip_prefix("-/package/") {
         return crate::npm_hosted::dist_tags_dispatch(&state, None, rest, &method, &headers, Request::from_parts(parts, body)).await;
     }
+    // npm owner add asks for the target user record.
+    if let Some(rest) = raw_path.strip_prefix("-/user/org.couchdb.user:") {
+        let name = rest.split('/').next().unwrap_or(rest);
+        return crate::npm_hosted::handle_user(&state, &percent_decode_simple(name), &method).await;
+    }
     let (named, package_raw) = split_named_route(raw_path);
     let (named, package_raw) = match named {
         Some(repo) if package_raw.starts_with("-/package/") => {
             let rest = package_raw.strip_prefix("-/package/").unwrap();
             return crate::npm_hosted::dist_tags_dispatch(&state, Some(repo), rest, &method, &headers, Request::from_parts(parts, body)).await;
         }
-        Some(_) if package_raw.starts_with("-/") => {
-            // Unscoped tarball on the unnamed route (`/<pkg>/-/<file>`) can look
-            // like a named repository; keep the original path as unnamed.
+        Some(_repo) if package_raw.starts_with("-/user/org.couchdb.user:") => {
+            let rest = package_raw.strip_prefix("-/user/org.couchdb.user:").unwrap();
+            let name = rest.split('/').next().unwrap_or(rest);
+            return crate::npm_hosted::handle_user(&state, &percent_decode_simple(name), &method).await;
+        }
+        Some(_) if package_raw.starts_with("-/user/") || (package_raw.starts_with("-/") && !package_raw.starts_with("-/package/")) => {
+            // Unscoped tarball/user paths on the unnamed route can look like a
+            // named repository; keep the original path as unnamed.
             (None, raw_path)
         }
         Some(repo) => (Some(repo), package_raw),
         None => (None, package_raw),
     };
 
-    let package_path = package_raw.split("/-/").next().unwrap_or(package_raw);
+    let package_path = package_raw
+        .split("/-/")
+        .next()
+        .unwrap_or(package_raw)
+        .split("/-rev/")
+        .next()
+        .unwrap_or(package_raw);
     let package_name = match decode_package_name(package_path) {
         Some(value) => value,
         None => return response(StatusCode::BAD_REQUEST, "invalid package name"),
@@ -178,11 +194,13 @@ async fn npm_dispatch(
         }
     };
 
+    let mut actor: Option<String> = None;
     let is_write = method == Method::PUT || method == Method::DELETE || method == Method::POST;
     if is_write {
         if repository.kind == "hosted" {
-            if let Err(error) = crate::auth::guard_publish(&state, &headers, &repository.id).await {
-                return error.into_response();
+            match crate::auth::guard_publish(&state, &headers, &repository.id).await {
+                Ok(principal) => actor = principal.token_name().map(str::to_owned),
+                Err(error) => return error.into_response(),
             }
         } else if repository.kind == "group" {
             if let Err(error) = crate::auth::guard_repository(&state, &headers, &repository.id).await {
@@ -212,7 +230,7 @@ async fn npm_dispatch(
     );
 
     if repository.kind == "hosted" {
-        return crate::npm_hosted::handle(&state, &repository.id, &repository.config, &package_name, tail, &method, &headers, &base, Request::from_parts(parts, body)).await;
+        return crate::npm_hosted::handle(&state, &repository.id, &repository.config, &package_name, tail, &method, &headers, &base, actor.as_deref(), Request::from_parts(parts, body)).await;
     }
 
     let variant = MetadataVariant::from_headers(&headers);
@@ -251,14 +269,16 @@ async fn npm_dispatch(
 
 /// Splits an npm path into an optional repository name and the package path.
 /// A scoped package starts with `@`. A bare unscoped package has no slash.
-/// Tarball paths (`pkg/-/file`) on the unnamed route have `-` as the second
-/// segment; dist-tag command paths use `-/package/...` and must be treated as a
-/// named repository candidate when a repo name precedes them.
+/// Tarball paths (`pkg/-/file`) and owner-mutation paths (`pkg/-rev/...`) on
+/// the unnamed route have `-` as the second segment; dist-tag command paths
+/// use `-/package/...` and must be treated as a named repository candidate when
+/// a repo name precedes them.
 fn split_named_route(raw: &str) -> (Option<&str>, &str) {
     match raw.split_once('/') {
         Some((name, rest))
             if !name.starts_with('@')
-                && (!rest.starts_with("-/") || rest.starts_with("-/package/")) =>
+                && (!rest.starts_with("-/") || rest.starts_with("-/package/") || rest.starts_with("-/user/"))
+                && !rest.starts_with("-rev/") =>
         {
             (Some(name), rest)
         }
@@ -349,7 +369,7 @@ async fn serve_tarball_from_sources(
     let mut first_error = None;
     for source in sources {
         let served = match source.kind.as_str() {
-            "hosted" => crate::npm_hosted::handle(state, &source.id, &source.config, package, &format!("/-/{filename}"), method, &HeaderMap::new(), base, Request::builder().body(Body::empty()).unwrap()).await,
+            "hosted" => crate::npm_hosted::handle(state, &source.id, &source.config, package, &format!("/-/{filename}"), method, &HeaderMap::new(), base, None, Request::builder().body(Body::empty()).unwrap()).await,
             "proxy" => {
                 let Some((repository, settings)) = proxies.iter().find(|(r, _)| r.id == source.id) else { continue; };
                 serve_tarball(state, repository, settings, package, filename, method, variant).await
@@ -1057,6 +1077,26 @@ pub(crate) fn blob_response(file: tokio::fs::File, size: i64, content_type: Opti
 pub(crate) fn response(status: StatusCode, message: impl Into<String>) -> Response<Body> {
     Response::builder().status(status).header(header::CONTENT_TYPE, "text/plain; charset=utf-8")
         .body(Body::from(message.into())).unwrap_or_else(|_| Response::new(Body::empty()))
+}
+
+fn percent_decode_simple(value: &str) -> String {
+    let bytes = value.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            let h = (bytes[i + 1] as char).to_digit(16);
+            let l = (bytes[i + 2] as char).to_digit(16);
+            if let (Some(h), Some(l)) = (h, l) {
+                out.push(((h << 4) | l) as u8);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8(out).unwrap_or_else(|_| value.to_owned())
 }
 
 pub(crate) fn decode_package_name(raw: &str) -> Option<String> {

@@ -84,7 +84,7 @@ async fn require_admin_ui(State(state): State<AppState>, request: Request, next:
     let token = auth::token_from_headers(headers).or_else(|| cookie_token(headers));
     match auth::authorize_token(&state, token.as_deref(), None).await {
         Ok(auth::Principal::Admin) => next.run(request).await,
-        Ok(auth::Principal::Repository(_) | auth::Principal::Publisher(_))
+        Ok(auth::Principal::Repository { .. } | auth::Principal::Publisher { .. })
         | Err(auth::AuthError::Forbidden) => message_page(
             &state,
             "Forbidden",
@@ -146,7 +146,7 @@ async fn login(
             );
         }
         // A repository token is rejected as Forbidden when no repository is named.
-        Ok(auth::Principal::Repository(_) | auth::Principal::Publisher(_))
+        Ok(auth::Principal::Repository { .. } | auth::Principal::Publisher { .. })
         | Err(auth::AuthError::Forbidden) => {
             (StatusCode::FORBIDDEN, REPOSITORY_TOKEN_REJECTED)
         }

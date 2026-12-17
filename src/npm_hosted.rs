@@ -43,12 +43,20 @@ pub(crate) async fn handle(
     method: &Method,
     headers: &HeaderMap,
     base: &str,
+    actor: Option<&str>,
     request: Request,
 ) -> Response<Body> {
     if let Some(filename) = tail.strip_prefix("/-/") {
         return match method {
             &Method::GET | &Method::HEAD => download(state, repository_id, package, filename, method).await,
             _ => response(StatusCode::METHOD_NOT_ALLOWED, "only GET and HEAD are supported for tarballs"),
+        };
+    }
+    // npm owner add/rm uses PUT /<pkg>/-rev/<rev>.
+    if tail.starts_with("/-rev/") {
+        return match method {
+            &Method::PUT => owner_mutation(state, repository_id, package, actor, request).await,
+            _ => response(StatusCode::METHOD_NOT_ALLOWED, "only PUT is supported for owner mutations"),
         };
     }
     // npm unpublish uses DELETE; refuse it (versions are immutable).
@@ -60,7 +68,7 @@ pub(crate) async fn handle(
     }
     match method {
         &Method::GET | &Method::HEAD => metadata(state, repository_id, package, headers, method, base).await,
-        &Method::PUT => publish(state, repository_id, repository_config, package, base, request).await,
+        &Method::PUT => publish(state, repository_id, repository_config, package, base, actor, request).await,
         _ => response(StatusCode::METHOD_NOT_ALLOWED, "only GET, HEAD and PUT are supported here"),
     }
 }
@@ -91,6 +99,135 @@ async fn metadata(
 fn bad_request(message: impl Into<String>) -> Response<Body> { response(StatusCode::BAD_REQUEST, message) }
 
 fn method_not_allowed() -> Response<Body> { response(StatusCode::METHOD_NOT_ALLOWED, "method not allowed") }
+
+async fn ensure_publish_allowed(state: &AppState, repository_id: &str, package: &str, actor: Option<&str>) -> Result<(), Response<Body>> {
+    let Some(actor) = actor else { return Ok(()); }; // admin/bootstrap token
+    let owners = list_owners(state, repository_id, package).await.map_err(database_failure)?;
+    if owners.is_empty() || owners.iter().any(|(name, _)| name == actor) {
+        return Ok(());
+    }
+    Err(response(StatusCode::FORBIDDEN, format!("token '{actor}' is not an owner of package '{package}'")))
+}
+
+async fn list_owners(state: &AppState, repository_id: &str, package: &str) -> Result<Vec<(String, String)>, sqlx::Error> {
+    sqlx::query_as::<_, (String, String)>(
+        "SELECT username, email FROM npm_package_owners WHERE repository_id = ? AND package_name = ? ORDER BY username",
+    )
+    .bind(repository_id)
+    .bind(package)
+    .fetch_all(&state.db)
+    .await
+}
+
+async fn owner_mutation(state: &AppState, repository_id: &str, package: &str, actor: Option<&str>, request: Request) -> Response<Body> {
+    let bytes = match axum::body::to_bytes(request.into_body(), 256 * 1024).await {
+        Ok(bytes) => bytes,
+        Err(_) => return response(StatusCode::PAYLOAD_TOO_LARGE, "owner mutation body is too large"),
+    };
+    let document: Value = match serde_json::from_slice(&bytes) {
+        Ok(document) => document,
+        Err(error) => return bad_request(format!("invalid JSON: {error}")),
+    };
+    let maintainers = match document.get("maintainers").and_then(Value::as_array) {
+        Some(value) => value,
+        None => return bad_request("owner mutation requires a maintainers array"),
+    };
+    let mut desired: Vec<(String, String)> = Vec::new();
+    for item in maintainers {
+        let Some(name) = item.get("name").and_then(Value::as_str) else { return bad_request("maintainer.name is required"); };
+        let name = name.trim();
+        if !valid_owner_name(name) {
+            return bad_request(format!("invalid maintainer name: {name}"));
+        }
+        let email = item.get("email").and_then(Value::as_str).unwrap_or("").trim().to_owned();
+        if !desired.iter().any(|(n, _)| n == name) {
+            desired.push((name.to_owned(), email));
+        }
+    }
+    if desired.is_empty() {
+        return bad_request("package must have at least one owner");
+    }
+
+    let lock = state.cache_lock(&format!("npm:publish:{repository_id}:{package}"));
+    let _guard = lock.lock().await;
+
+    let owners = match list_owners(state, repository_id, package).await {
+        Ok(owners) => owners,
+        Err(error) => return database_failure(error),
+    };
+    if owners.is_empty() {
+        // Package must exist before owner mutation makes sense.
+        let exists = sqlx::query_scalar::<_, i64>(
+            "SELECT EXISTS(SELECT 1 FROM npm_hosted_versions WHERE repository_id = ? AND package_name = ?)",
+        )
+        .bind(repository_id)
+        .bind(package)
+        .fetch_one(&state.db)
+        .await;
+        match exists {
+            Ok(0) => return response(StatusCode::NOT_FOUND, "package not found"),
+            Ok(_) => {}
+            Err(error) => return database_failure(error),
+        }
+    }
+    if let Some(actor) = actor {
+        if !owners.is_empty() && !owners.iter().any(|(name, _)| name == actor) {
+            return response(StatusCode::FORBIDDEN, format!("token '{actor}' is not an owner of package '{package}'"));
+        }
+    }
+    // Ensure actor remains/ becomes an owner when taking ownership of an ownerless package.
+    if owners.is_empty() {
+        if let Some(actor) = actor {
+            if !desired.iter().any(|(n, _)| n == actor) {
+                desired.push((actor.to_owned(), String::new()));
+            }
+        }
+    }
+
+    let mut tx = match state.db.begin().await {
+        Ok(tx) => tx,
+        Err(error) => return database_failure(error),
+    };
+    if let Err(error) = sqlx::query("DELETE FROM npm_package_owners WHERE repository_id = ? AND package_name = ?")
+        .bind(repository_id).bind(package).execute(&mut *tx).await {
+        return database_failure(error);
+    }
+    for (name, email) in &desired {
+        if let Err(error) = sqlx::query(
+            "INSERT INTO npm_package_owners (repository_id, package_name, username, email) VALUES (?, ?, ?, ?)",
+        )
+        .bind(repository_id).bind(package).bind(name).bind(email)
+        .execute(&mut *tx).await {
+            return database_failure(error);
+        }
+    }
+    if let Err(error) = tx.commit().await {
+        return database_failure(error);
+    }
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(json!({"ok": true, "id": package, "maintainers": desired.iter().map(|(name,email)| json!({"name":name,"email":email})).collect::<Vec<_>>() }).to_string()))
+        .unwrap_or_else(|_| response(StatusCode::INTERNAL_SERVER_ERROR, "response build failed"))
+}
+
+fn valid_owner_name(name: &str) -> bool {
+    !name.is_empty() && name.len() <= 128 && name.bytes().all(|b| matches!(b, b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'.' | b'-' | b'_'))
+}
+
+pub(crate) async fn handle_user(_state: &AppState, name: &str, method: &Method) -> Response<Body> {
+    if *method != Method::GET && *method != Method::HEAD {
+        return method_not_allowed();
+    }
+    let name = name.trim();
+    if !valid_owner_name(name) {
+        return response(StatusCode::NOT_FOUND, "user not found");
+    }
+    // Minimal npm user document; npm owner add only needs name/email.
+    let body = json!({"_id": format!("org.couchdb.user:{name}"), "name": name, "email": format!("{name}@localhost"), "type": "user"});
+    let bytes = match serde_json::to_vec(&body) { Ok(b)=>b, Err(_)=> return response(StatusCode::INTERNAL_SERVER_ERROR, "serialization failed") };
+    Response::builder().status(StatusCode::OK).header(header::CONTENT_TYPE, "application/json").body(Body::from(bytes)).unwrap_or_else(|_| response(StatusCode::INTERNAL_SERVER_ERROR, "response build failed"))
+}
 
 /// Dist-tags API used by `npm dist-tag add/rm/ls`:
 /// `/-/package/<encoded-name>/dist-tags` and `.../dist-tags/<tag>`.
@@ -138,11 +275,13 @@ pub(crate) async fn dist_tags_dispatch(
         }
     };
 
+    let mut actor: Option<String> = None;
     let is_write = matches!(method, &Method::PUT | &Method::DELETE | &Method::POST);
     if is_write {
         if repository.kind == "hosted" {
-            if let Err(error) = crate::auth::guard_publish(state, headers, &repository.id).await {
-                return error.into_response();
+            match crate::auth::guard_publish(state, headers, &repository.id).await {
+                Ok(principal) => actor = principal.token_name().map(str::to_owned),
+                Err(error) => return error.into_response(),
             }
         } else if repository.kind == "group" {
             if let Err(error) = crate::auth::guard_repository(state, headers, &repository.id).await {
@@ -167,6 +306,12 @@ pub(crate) async fn dist_tags_dispatch(
     if repository.kind != "hosted" {
         // Dist-tags mutate/read hosted state; proxy dist-tags are not implemented.
         return response(StatusCode::NOT_IMPLEMENTED, "dist-tags are only supported for hosted npm repositories");
+    }
+
+    if is_write {
+        if let Err(resp) = ensure_publish_allowed(state, &repository.id, &package, actor.as_deref()).await {
+            return resp;
+        }
     }
 
     match (method, tag.as_deref()) {
@@ -352,12 +497,33 @@ pub(crate) async fn render_packument(
         dist_tags.insert(tag, Value::String(version));
     }
 
-    Ok(Some(json!({
+    let owners = list_owners(state, repository_id, package).await.unwrap_or_default();
+    let maintainers: Vec<Value> = owners
+        .iter()
+        .map(|(name, email)| json!({"name": name, "email": email}))
+        .collect();
+
+    let mut out = json!({
         "name": package,
         "dist-tags": dist_tags,
         "versions": versions,
         "time": times,
-    })))
+    });
+    if !maintainers.is_empty() {
+        out["maintainers"] = Value::Array(maintainers.clone());
+        // npm owner ls also looks at versions[*]._npmUser/maintainers in some cases; keep top-level canonical.
+    }
+    // expose maintainers on versions too (npm clients read either)
+    if let Some(versions) = out.get_mut("versions").and_then(Value::as_object_mut) {
+        for (_v, manifest) in versions.iter_mut() {
+            if let Some(obj) = manifest.as_object_mut() {
+                if !maintainers.is_empty() {
+                    obj.entry("maintainers".to_owned()).or_insert_with(|| Value::Array(maintainers.clone()));
+                }
+            }
+        }
+    }
+    Ok(Some(out))
 }
 
 fn rewrite_manifest_tarball(manifest: &mut Value, package: &str, version: &str, base: &str) {
@@ -415,6 +581,7 @@ async fn publish(
     repository_config: &str,
     package: &str,
     base: &str,
+    actor: Option<&str>,
     request: Request,
 ) -> Response<Body> {
     let limit = max_publish_bytes(repository_config);
@@ -431,6 +598,9 @@ async fn publish(
     // (no _attachments) and a `deprecated` field. Allow only that metadata
     // update; never replace tarballs or manifests in general.
     if is_deprecation_update(&document) {
+        if let Err(resp) = ensure_publish_allowed(state, repository_id, package, actor).await {
+            return resp;
+        }
         return apply_deprecations(state, repository_id, package, &document).await;
     }
 
@@ -455,6 +625,10 @@ async fn publish(
         Ok(found) if found != 0 => return response(StatusCode::CONFLICT, format!("version {version} already exists")),
         Ok(_) => {}
         Err(error) => return database_failure(error),
+    }
+
+    if let Err(resp) = ensure_publish_allowed(state, repository_id, package, actor).await {
+        return resp;
     }
 
     let blob = match state.storage.put(&tarball[..], Some("application/octet-stream")).await {
@@ -513,6 +687,20 @@ async fn publish(
         .bind(package)
         .bind(&tag)
         .bind(&version)
+        .execute(&mut *tx)
+        .await
+        {
+            return database_failure(error);
+        }
+    }
+    // First publish establishes ownership. Existing owner lists are preserved.
+    if let Some(actor) = actor {
+        if let Err(error) = sqlx::query(
+            "INSERT OR IGNORE INTO npm_package_owners (repository_id, package_name, username, email) VALUES (?, ?, ?, '')",
+        )
+        .bind(repository_id)
+        .bind(package)
+        .bind(actor)
         .execute(&mut *tx)
         .await
         {
@@ -850,6 +1038,69 @@ mod tests {
             .body(Body::from(body)).unwrap();
         let resp = app.oneshot(req).await.unwrap();
         assert_eq!(resp.status(), StatusCode::PAYLOAD_TOO_LARGE);
+    }
+
+    #[tokio::test]
+    async fn owner_enforced_for_publish() {
+        use axum::body::Body;
+        use axum::http::Request;
+        use tower::ServiceExt;
+
+        let (_dir, state) = crate::testing::app_state(false).await;
+        crate::testing::insert_repository(&state, "r1", "local-npm", "npm", "hosted", &json!({})).await;
+        // create publish tokens (actors "ci" and "other")
+        let token = "vct_test_ci_token";
+        let token2 = "vct_test_other_token";
+        for (id,name,tok) in [("t1","ci",token),("t2","other",token2)] {
+            sqlx::query("INSERT INTO auth_tokens (id,name,token_hash,scope,repository_id) VALUES (?,?,?,?,?)")
+                .bind(id).bind(name).bind(crate::auth::token_hash(tok)).bind("publish").bind("r1")
+                .execute(&state.db).await.unwrap();
+        }
+        crate::auth::mark_enabled(&state);
+        let app = crate::data_plane::router().with_state(state.clone());
+
+        let tarball = b"fake-tgz-content";
+        let data = base64::engine::general_purpose::STANDARD.encode(tarball);
+        let body = json!({
+            "name": "demo-pkg",
+            "dist-tags": {"latest": "1.0.0"},
+            "versions": {"1.0.0": {"name":"demo-pkg","version":"1.0.0","dist":{}}},
+            "_attachments": {"demo-pkg-1.0.0.tgz": {"data": data}}
+        }).to_string();
+        let req = Request::builder().method("PUT").uri("/npm/local-npm/demo-pkg")
+            .header("content-type", "application/json")
+            .header("authorization", format!("Bearer {token}"))
+            .body(Body::from(body.clone())).unwrap();
+        let resp = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+
+        // different token cannot publish new version
+        let body2 = json!({
+            "name": "demo-pkg",
+            "dist-tags": {"latest": "1.0.1"},
+            "versions": {"1.0.1": {"name":"demo-pkg","version":"1.0.1","dist":{}}},
+            "_attachments": {"demo-pkg-1.0.1.tgz": {"data": data}}
+        }).to_string();
+        let req = Request::builder().method("PUT").uri("/npm/local-npm/demo-pkg")
+            .header("content-type", "application/json")
+            .header("authorization", format!("Bearer {token2}"))
+            .body(Body::from(body2)).unwrap();
+        let resp = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+
+        // original owner can publish
+        let body3 = json!({
+            "name": "demo-pkg",
+            "dist-tags": {"latest": "1.0.2"},
+            "versions": {"1.0.2": {"name":"demo-pkg","version":"1.0.2","dist":{}}},
+            "_attachments": {"demo-pkg-1.0.2.tgz": {"data": data}}
+        }).to_string();
+        let req = Request::builder().method("PUT").uri("/npm/local-npm/demo-pkg")
+            .header("content-type", "application/json")
+            .header("authorization", format!("Bearer {token}"))
+            .body(Body::from(body3)).unwrap();
+        let resp = app.oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
     }
 
     #[tokio::test]

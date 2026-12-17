@@ -100,7 +100,10 @@ Republishing the same version returns `409`; `dist-tags` from the publish
 request are updated. `npm dist-tag add/rm/ls` and `npm deprecate`/undeprecate
 are supported; `npm unpublish` is refused (versions are immutable). The
 publish body limit defaults to 64 MiB and can be set per hosted repository with
-`config.max_publish_bytes` (max 512 MiB).
+`config.max_publish_bytes` (max 512 MiB). Package owners are tracked per
+hosted package: the first publish by a publish/repository token records that
+token name as owner; further publishes, dist-tag changes, deprecations and
+`npm owner` mutations require an owner (or an admin token).
 
 ### Group repositories
 

@@ -28,7 +28,7 @@ PyPI and Cargo behind one URL per format.
 - [x] Migrations `0001_initial`, `0002_blob_references`, `0003_npm_proxy_cache`,
   `0004_npm_metadata_variants`, `0005_auth_tokens`, `0006_pypi_proxy_cache`,
   `0007_cargo_proxy_cache`, `0008_go_proxy_cache`, `0009_publishing`,
-  `0010_pypi_hosted`, `0011_blob_access`, `0012_npm_hosted`
+  `0010_pypi_hosted`, `0011_blob_access`, `0012_npm_hosted`, `0013_npm_owners`
 - [x] Prometheus metrics endpoint and structured logging (`RUST_LOG`)
 - [x] Repository management API: list, create, get, update and delete with validation
 - [x] Bearer-token authentication for control and data planes, enabled by
@@ -111,6 +111,9 @@ PyPI and Cargo behind one URL per format.
 - [x] Per-repository publish/upload size limits: npm `max_publish_bytes`
   (default 64 MiB), Cargo `max_publish_bytes` (default 32 MiB), PyPI
   `max_upload_bytes` (default 100 MiB), all capped at 512 MiB
+- [x] Minimal npm owner/access management: token-name owners per package
+  (first publish claims ownership; owner or admin required for publish,
+  dist-tag, deprecate and `npm owner` mutation); `npm owner ls/add/rm` supported
 
 ### PyPI Proxy (read-only)
 - [x] `/pypi/simple/<project>/`: PEP 691 JSON or PEP 503 HTML by `Accept`,
@@ -207,7 +210,7 @@ PyPI and Cargo behind one URL per format.
   `VECTRA_STALE_ON_ERROR`; `VECTRA_PREPARED_CACHE_BYTES` for prepared npm metadata
 
 ### Verification performed
-- `cargo build`, `cargo check`, `cargo test` pass; 102 unit tests green
+- `cargo build`, `cargo check`, `cargo test` pass; 103 unit tests green
   (12 storage, GC, eviction and repair, 3 backup, 2 configuration, 7 upstream
   resilience, 13 npm adapter and group resolution, 4 hosted npm publishing/group,
   7 PyPI adapter, 2 hosted PyPI, 6 Cargo adapter, 3 hosted Cargo, 3 Go adapter,
@@ -316,6 +319,10 @@ PyPI and Cargo behind one URL per format.
 - Real npm publish size-limit check on a scratch Vectra (release, npm 11.8.0):
   hosted repo configured with `config.max_publish_bytes=200`; `npm publish`
   of a small package was rejected with `413 Payload Too Large`.
+- Real npm owner/access check on a scratch Vectra (release, npm 11.8.0, admin
+  token + publish tokens): first publish by `alice` claimed ownership; `bob`
+  publish was denied (`403`) before ownership; `npm owner ls/add` worked
+  (alice added bob); `bob` publish succeeded after being added as owner.
 - Repository API: create 201, list/get 200, patch 200, delete 204, duplicate 409,
   invalid format 422; the npm proxy picks up a repository created through the API
   and returns 503 after it is deleted

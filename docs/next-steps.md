@@ -33,7 +33,9 @@ serve that goal come first.
 
 `npm publish`, `npm dist-tag add/rm/ls`, `npm deprecate`/undeprecate are
 implemented for hosted npm repositories; `npm unpublish` is refused (versions
-are immutable). Still missing: owner/access management.
+are immutable). Owner/access management is implemented minimally: token-name
+based package owners (first publish claims ownership; owner or admin required
+for later mutations). Full npm access/org model is still out of scope.
 
 ## 2. Smaller CI-relevant items
 
