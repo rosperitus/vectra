@@ -482,10 +482,14 @@ pip install --index-url http://__token__:vct_...@127.0.0.1:8080/pypi/internal/si
 - Files are immutable: uploading a file name twice returns `409`. `uv publish
   --check-url` skips files already present; twine's `--skip-existing` only
   works against pypi.org.
-- Project pages list the files with their SHA-256 and `requires-python`. There
-  is no yanking or deletion, and the uploaded metadata is not checked against
-  the file contents.
-- Uploads are buffered in memory and limited to 100 MiB per request.
+- Project pages list the files with their SHA-256 and `requires-python`.
+  Admins can yank/unyank a file (PEP 592, sets `yanked` in the simple index)
+  or delete it:
+  `POST /pypi/<repo>/admin/<project>/<filename>/yank`,
+  `POST /pypi/<repo>/admin/<project>/<filename>/unyank`,
+  `DELETE /pypi/<repo>/admin/<project>/<filename>` (admin token required).
+  The uploaded metadata is not checked against the file contents.
+- Uploads are buffered in memory and limited to 100 MiB per request (configurable per repo via `max_upload_bytes`, max 512 MiB).
 - Dependencies that live on PyPI need the proxy as a second index. Put the
   hosted repository and a PyPI proxy in one `group` repository and use the
   group's URL: one token reads both, which also avoids uv's one-credential-

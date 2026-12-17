@@ -72,6 +72,14 @@ pub(crate) enum Route {
     /// Normalized project name and file name.
     File(String, String),
     Upload,
+    Admin { project: String, filename: String, action: AdminAction },
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum AdminAction {
+    Yank,
+    Unyank,
+    Delete,
 }
 
 pub async fn dispatch(State(state): State<AppState>, request: Request) -> Response<Body> {
@@ -114,12 +122,25 @@ pub async fn dispatch(State(state): State<AppState>, request: Request) -> Respon
     let files_url = format!("{}{prefix}", request_base(&state, &headers));
 
     match repository.kind.as_str() {
-        "proxy" => {}
+        "proxy" => {
+            if matches!(route, Route::Admin { .. }) {
+                return response(StatusCode::METHOD_NOT_ALLOWED, "admin actions are only supported for hosted PyPI repositories");
+            }
+        }
         "hosted" => {
+            if let Route::Admin { project, filename, action } = route {
+                if let Err(error) = crate::auth::guard_admin(&state, &headers).await {
+                    return error.into_response();
+                }
+                return crate::pypi_hosted::handle_admin_action(&state, &repository.id, &project, &filename, action).await;
+            }
             return crate::pypi_hosted::handle(&state, &repository.id, &repository.config, route, &files_url, &headers, &method, request)
                 .await;
         }
         "group" => {
+            if matches!(route, Route::Admin { .. }) {
+                return response(StatusCode::METHOD_NOT_ALLOWED, "admin actions are only supported for hosted PyPI repositories");
+            }
             let sources = match read_sources(&state, &repository, "pypi").await {
                 Ok(sources) if !sources.is_empty() => sources,
                 Ok(_) => return response(StatusCode::NOT_FOUND, "PyPI group has no usable members"),
@@ -150,6 +171,7 @@ pub async fn dispatch(State(state): State<AppState>, request: Request) -> Respon
             serve_file(&state, &repository, &settings, &project, &filename, &method).await
         }
         Route::Upload => response(StatusCode::METHOD_NOT_ALLOWED, "this is a proxy repository; upload to a hosted repository"),
+        Route::Admin { .. } => response(StatusCode::METHOD_NOT_ALLOWED, "admin actions are only supported for hosted PyPI repositories"),
     }
 }
 
@@ -159,6 +181,24 @@ pub async fn dispatch(State(state): State<AppState>, request: Request) -> Respon
 fn route(method: &Method, path: &str, prefix: &str) -> Result<Route, Response<Body>> {
     if *method == Method::POST && matches!(path, "" | "legacy" | "legacy/") {
         return Ok(Route::Upload);
+    }
+    if let Some(rest) = path.strip_prefix("admin/") {
+        let mut parts = rest.splitn(3, '/');
+        let (Some(project), Some(filename), action) = (parts.next(), parts.next(), parts.next()) else {
+            return Err(response(StatusCode::NOT_FOUND, "unknown PyPI admin route"));
+        };
+        if !valid_project(project) || !valid_filename(filename) {
+            return Err(response(StatusCode::BAD_REQUEST, "invalid project or filename"));
+        }
+        let project = normalize(project);
+        let route = match (method, action) {
+            (&Method::POST, Some("yank")) => Route::Admin { project, filename: filename.to_owned(), action: AdminAction::Yank },
+            (&Method::POST, Some("unyank")) => Route::Admin { project, filename: filename.to_owned(), action: AdminAction::Unyank },
+            (&Method::DELETE, None) => Route::Admin { project, filename: filename.to_owned(), action: AdminAction::Delete },
+            (&Method::POST, _) | (&Method::DELETE, _) => return Err(response(StatusCode::NOT_FOUND, "unknown PyPI admin route")),
+            _ => return Err(response(StatusCode::METHOD_NOT_ALLOWED, "supported: POST .../yank, POST .../unyank, DELETE .../<filename>")),
+        };
+        return Ok(route);
     }
     if *method != Method::GET && *method != Method::HEAD {
         return Err(response(StatusCode::METHOD_NOT_ALLOWED, "only GET and HEAD are supported here"));
@@ -272,6 +312,7 @@ async fn serve_group(
         Route::Project(project) => group_project_page(state, sources, &project, files_url, headers, method).await,
         Route::File(project, filename) => group_file(state, sources, &project, &filename, method).await,
         Route::Upload => response(StatusCode::METHOD_NOT_ALLOWED, "publish to a hosted member of the group"),
+        Route::Admin { .. } => response(StatusCode::METHOD_NOT_ALLOWED, "admin actions are only supported for hosted PyPI repositories"),
     }
 }
 

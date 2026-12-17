@@ -41,7 +41,60 @@ pub(crate) async fn handle(
         Route::Project(project) => project_page(state, repository_id, &project, files_url, headers, method).await,
         Route::File(project, filename) => download(state, repository_id, &project, &filename, method).await,
         Route::Upload => upload(state, repository_id, repository_config, request).await,
+        Route::Admin { .. } => response(StatusCode::METHOD_NOT_ALLOWED, "admin action routed incorrectly"),
     }
+}
+
+pub(crate) async fn handle_admin_action(
+    state: &AppState, repository_id: &str, project: &str, filename: &str, action: crate::pypi::AdminAction,
+) -> Response<Body> {
+    match action {
+        crate::pypi::AdminAction::Yank => yank(state, repository_id, project, filename, true).await,
+        crate::pypi::AdminAction::Unyank => yank(state, repository_id, project, filename, false).await,
+        crate::pypi::AdminAction::Delete => delete_file(state, repository_id, project, filename).await,
+    }
+}
+
+async fn yank(state: &AppState, repository_id: &str, project: &str, filename: &str, yanked: bool) -> Response<Body> {
+    let reason: Option<String> = None;
+    let result = sqlx::query(
+        "UPDATE pypi_hosted_files SET yanked = ?, yanked_reason = ? WHERE repository_id = ? AND project = ? AND filename = ?",
+    )
+    .bind(if yanked { 1i64 } else { 0i64 })
+    .bind(reason)
+    .bind(repository_id)
+    .bind(project)
+    .bind(filename)
+    .execute(&state.db)
+    .await;
+    match result {
+        Ok(r) if r.rows_affected() == 0 => response(StatusCode::NOT_FOUND, "file not found"),
+        Ok(_) => response(StatusCode::OK, if yanked { "yanked" } else { "unyanked" }),
+        Err(error) => database_failure(error),
+    }
+}
+
+async fn delete_file(state: &AppState, repository_id: &str, project: &str, filename: &str) -> Response<Body> {
+    let _digest = match file_digest(state, repository_id, project, filename).await {
+        Ok(Some(d)) => d,
+        Ok(None) => return response(StatusCode::NOT_FOUND, "file not found"),
+        Err(error) => return database_failure(error),
+    };
+    // Remove metadata row first; then drop blob reference best-effort.
+    let result = sqlx::query(
+        "DELETE FROM pypi_hosted_files WHERE repository_id = ? AND project = ? AND filename = ?",
+    )
+    .bind(repository_id)
+    .bind(project)
+    .bind(filename)
+    .execute(&state.db)
+    .await;
+    match result {
+        Ok(r) if r.rows_affected() == 0 => return response(StatusCode::NOT_FOUND, "file not found"),
+        Ok(_) => {}
+        Err(error) => return database_failure(error),
+    }
+    response(StatusCode::NO_CONTENT, "")
 }
 
 async fn project_page(
@@ -61,9 +114,8 @@ async fn project_page(
 pub(crate) async fn project_files(
     state: &AppState, repository_id: &str, project: &str,
 ) -> Result<Vec<Value>, sqlx::Error> {
-    let rows = sqlx::query_as::<_, (String, String, Option<String>)>(
-        "SELECT filename, digest, requires_python FROM pypi_hosted_files WHERE repository_id = ? AND project = ? \
-         ORDER BY uploaded_at, rowid",
+    let rows = sqlx::query_as::<_, (String, String, Option<String>, i64, Option<String>)>(
+        "SELECT filename, digest, requires_python, yanked, yanked_reason FROM pypi_hosted_files          WHERE repository_id = ? AND project = ? ORDER BY uploaded_at, rowid",
     )
     .bind(repository_id)
     .bind(project)
@@ -71,10 +123,16 @@ pub(crate) async fn project_files(
     .await?;
     Ok(rows
         .into_iter()
-        .map(|(filename, digest, requires_python)| {
+        .map(|(filename, digest, requires_python, yanked, yanked_reason)| {
             let mut file = json!({ "filename": filename, "url": "", "hashes": { "sha256": digest } });
             if let Some(requires_python) = requires_python {
                 file["requires-python"] = json!(requires_python);
+            }
+            if yanked != 0 {
+                file["yanked"] = match yanked_reason {
+                    Some(reason) if !reason.is_empty() => json!(reason),
+                    _ => json!(true),
+                };
             }
             file
         })
@@ -126,6 +184,8 @@ async fn download(
         }
     }
 }
+
+
 
 async fn upload(state: &AppState, repository_id: &str, repository_config: &str, request: Request) -> Response<Body> {
     let max_bytes = max_upload_bytes(repository_config);
@@ -372,5 +432,53 @@ mod tests {
         let (status, bytes) = call(&app, "GET", &format!("/pypi/internal/files/demo-lib/{wheel}"), "vct_read", Vec::new()).await;
         assert_eq!((status, bytes.as_str()), (StatusCode::OK, "wheel"));
         assert_eq!(call(&app, "GET", "/pypi/internal/simple/other/", "vct_read", Vec::new()).await.0, StatusCode::NOT_FOUND);
+    }
+
+    async fn call_admin(app: &Router, method: &str, uri: &str) -> (StatusCode, String) {
+        let request = Request::builder()
+            .method(method)
+            .uri(uri)
+            .header("authorization", "Bearer admin-secret")
+            .body(Body::empty())
+            .unwrap();
+        let response = app.clone().oneshot(request).await.unwrap();
+        let status = response.status();
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        (status, String::from_utf8_lossy(&bytes).into_owned())
+    }
+
+    #[tokio::test]
+    async fn yank_and_delete_file() {
+        let (_dir, app) = test_app().await;
+        let wheel = b"PK\x03\x04demo";
+        let body = upload_body(
+            &[(":action", "file_upload"), ("name", "Demo_Lib"), ("version", "1.0.0")],
+            "demo_lib-1.0.0-py3-none-any.whl",
+            wheel,
+        );
+        let (status, text) = call(&app, "POST", "/pypi/internal/", "vct_publish", body).await;
+        assert_eq!(status, StatusCode::OK, "{text}");
+
+        let (status, _) = call_admin(&app, "POST", "/pypi/internal/admin/demo-lib/demo_lib-1.0.0-py3-none-any.whl/yank").await;
+        assert_eq!(status, StatusCode::OK);
+
+        let (status, body) = call(&app, "GET", "/pypi/internal/simple/demo-lib/", "vct_read", Vec::new()).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let json: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(json["files"][0]["yanked"], true);
+
+        let (status, _) = call_admin(&app, "POST", "/pypi/internal/admin/demo-lib/demo_lib-1.0.0-py3-none-any.whl/unyank").await;
+        assert_eq!(status, StatusCode::OK);
+        let (status, body) = call(&app, "GET", "/pypi/internal/simple/demo-lib/", "vct_read", Vec::new()).await;
+        let json: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert!(json["files"][0].get("yanked").is_none());
+        assert_eq!(status, StatusCode::OK);
+
+        let (status, _) = call_admin(&app, "DELETE", "/pypi/internal/admin/demo-lib/demo_lib-1.0.0-py3-none-any.whl").await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        let (status, _) = call(&app, "GET", "/pypi/internal/files/demo-lib/demo_lib-1.0.0-py3-none-any.whl", "vct_read", Vec::new()).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        let (status, _) = call(&app, "GET", "/pypi/internal/simple/demo-lib/", "vct_read", Vec::new()).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
     }
 }

@@ -39,7 +39,6 @@ for later mutations). Full npm access/org model is still out of scope.
 
 ## 2. Smaller CI-relevant items
 
-- Hosted PyPI: yank (PEP 592 `yanked` in the generated page) and admin delete.
 - Memory peak when preparing large npm documents (~470 MiB for `next`):
   rewrite tarball URLs while streaming the JSON (`serde_json` with a visitor, or
   a byte-level scan for `"tarball":"…"`) instead of building a `Value` tree, or

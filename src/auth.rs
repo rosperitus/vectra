@@ -368,6 +368,14 @@ pub async fn guard_publish(state: &AppState, headers: &HeaderMap, repository: &s
     }
 }
 
+/// Control-plane/admin access (no repository scope).
+pub async fn guard_admin(state: &AppState, headers: &HeaderMap) -> Result<Principal, AuthError> {
+    match authorize(state, headers, None).await? {
+        principal @ Principal::Admin => Ok(principal),
+        _ => Err(AuthError::Forbidden),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

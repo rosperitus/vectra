@@ -29,7 +29,7 @@ PyPI and Cargo behind one URL per format.
   `0004_npm_metadata_variants`, `0005_auth_tokens`, `0006_pypi_proxy_cache`,
   `0007_cargo_proxy_cache`, `0008_go_proxy_cache`, `0009_publishing`,
   `0010_pypi_hosted`, `0011_blob_access`, `0012_npm_hosted`, `0013_npm_owners`,
-  `0014_token_lifecycle` (`expires_at`, `last_used_at`)
+  `0014_token_lifecycle` (`expires_at`, `last_used_at`), `0015_pypi_yank`
 - [x] Prometheus metrics endpoint and structured logging (`RUST_LOG`)
 - [x] Repository management API: list, create, get, update and delete with validation
 - [x] Bearer-token authentication for control and data planes, enabled by
@@ -211,7 +211,7 @@ PyPI and Cargo behind one URL per format.
   `VECTRA_STALE_ON_ERROR`; `VECTRA_PREPARED_CACHE_BYTES` for prepared npm metadata
 
 ### Verification performed
-- `cargo build`, `cargo check`, `cargo test` pass; 104 unit tests green
+- `cargo build`, `cargo check`, `cargo test` pass; 105 unit tests green
   (12 storage, GC, eviction and repair, 3 backup, 2 configuration, 7 upstream
   resilience, 13 npm adapter and group resolution, 4 hosted npm publishing/group,
   7 PyPI adapter, 2 hosted PyPI, 6 Cargo adapter, 3 hosted Cargo, 3 Go adapter,
@@ -330,6 +330,13 @@ PyPI and Cargo behind one URL per format.
   token got `401`, active got `200`. Rotated the active token via
   `POST /api/v1/tokens/{id}/rotate`: old secret returned `401`, new secret
   returned `200`.
+- Real hosted PyPI yank/delete check on a scratch Vectra (release, uv build + twine
+  6.2.0 upload, uv pip install, curl/admin API): uploaded `demo-lib==1.0.0`
+  (wheel+sdist) to hosted repo; project index listed both files. Admin
+  `POST .../admin/demo-lib/demo_lib-1.0.0.tar.gz/yank` set `yanked:true` in
+  JSON simple index; `.../unyank` cleared it; `DELETE .../admin/.../demo_lib-1.0.0.tar.gz`
+  returned `204`, file download became `404`, index listed only wheel.
+  `uv pip install --index-url ... demo-lib==1.0.0` installed the remaining wheel.
 - Repository API: create 201, list/get 200, patch 200, delete 204, duplicate 409,
   invalid format 422; the npm proxy picks up a repository created through the API
   and returns 503 after it is deleted
@@ -420,7 +427,7 @@ PyPI and Cargo behind one URL per format.
 | Deletion | Repository deletion cascades metadata; blob bytes become collectable only after the grace period, and generic owner types other than `npm_tarball`, `pypi_file`, `cargo_crate` and `go_file` are never reference-pruned |
 | Integrity | Audit/repair cannot restore missing or corrupt bytes: referenced breakage is reported as unrepaired and left in place, and repair has to re-hash every catalogued object |
 | Backup | The collection hold lives in the running process, so a restart clears it; snapshots are never pruned automatically, and blob bytes are copied by the operator |
-| Protocols | Go is proxy-only, does not proxy the checksum database and needs HTTPS for authenticated clients; Cargo hosted has publish and yank but no owners or search API and does not inspect `.crate` contents; the Cargo proxy does not read the upstream `config.json`; groups exist for npm, PyPI and Cargo but not Go; PyPI hosted has upload but no yank or delete and does not inspect uploaded metadata; the PyPI proxy has no PEP 658 metadata files or root project list, and the upstream must support PEP 691 JSON |
+| Protocols | Go is proxy-only, does not proxy the checksum database and needs HTTPS for authenticated clients; Cargo hosted has publish and yank but no owners or search API and does not inspect `.crate` contents; the Cargo proxy does not read the upstream `config.json`; groups exist for npm, PyPI and Cargo but not Go; PyPI hosted supports upload, yank/unyank, and admin delete but does not inspect uploaded metadata; the PyPI proxy has no PEP 658 metadata files or root project list, and the upstream must support PEP 691 JSON |
 | Groups | A cold group read queries every proxy member that is not shadowed by a hosted member, and the merged npm/PyPI/Cargo answer is not cached as one row; a package name in a hosted member hides the same name from proxies for every version; deleting a member leaves its id in the config, skipped at read time |
 | UI | No user accounts or CSRF tokens; the session cookie carries the admin token and HTMX is not used yet |
 | Auth limit | Keyed by the TCP peer or, behind `VECTRA_TRUSTED_PROXIES`, the `X-Forwarded-For` client (RFC 7239 `Forwarded` is not read); kept per process, so a restart resets the counters |
