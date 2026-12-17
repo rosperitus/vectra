@@ -18,6 +18,8 @@ pub struct AppState {
     /// long collection is paused; see [`crate::backup::BackupGuard`].
     pub backup: Arc<crate::backup::BackupGuard>,
     cache_locks: Arc<StdMutex<HashMap<String, Weak<AsyncMutex<()>>>>>,
+    /// Token ids seen since last flush; batched into `last_used_at`.
+    token_uses: Arc<StdMutex<std::collections::HashSet<String>>>,
 }
 
 impl AppState {
@@ -32,6 +34,24 @@ impl AppState {
         let lock = Arc::new(AsyncMutex::new(()));
         locks.insert(key.to_owned(), Arc::downgrade(&lock));
         lock
+    }
+
+    pub fn note_token_use(&self, token_id: &str) {
+        self.token_uses.lock().unwrap_or_else(|e| e.into_inner()).insert(token_id.to_owned());
+    }
+
+    pub async fn flush_token_uses(&self) -> Result<u64, sqlx::Error> {
+        let ids: Vec<String> = self.token_uses.lock().unwrap_or_else(|e| e.into_inner()).drain().collect();
+        if ids.is_empty() {
+            return Ok(0);
+        }
+        let result = sqlx::query(
+            "UPDATE auth_tokens SET last_used_at = strftime('%Y-%m-%dT%H:%M:%fZ','now')              WHERE id IN (SELECT value FROM json_each(?))",
+        )
+        .bind(serde_json::Value::from(ids.clone()).to_string())
+        .execute(&self.db)
+        .await?;
+        Ok(result.rows_affected())
     }
 }
 
@@ -93,6 +113,7 @@ impl AppState {
             prepared,
             backup: Arc::default(),
             cache_locks: Arc::new(StdMutex::new(HashMap::new())),
+            token_uses: Arc::new(StdMutex::new(std::collections::HashSet::new())),
         })
     }
 }

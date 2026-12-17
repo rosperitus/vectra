@@ -35,6 +35,11 @@ pub async fn evict_once(state: &AppState) -> Result<EvictionReport, crate::stora
             "proxy cache eviction completed"
         );
     }
+    match state.flush_token_uses().await {
+        Ok(0) => {}
+        Ok(count) => tracing::debug!(count, "flushed token last_used_at updates"),
+        Err(error) => tracing::warn!(%error, "failed to flush token last_used_at updates"),
+    }
     Ok(report)
 }
 

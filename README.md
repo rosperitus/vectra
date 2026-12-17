@@ -160,15 +160,19 @@ creation.
 
 | Method | Path | Result |
 |---|---|---|
-| `GET` | `/api/v1/tokens` | `{items, total}` without token values |
+| `GET` | `/api/v1/tokens` | `{items, total}` without token values (`expires_at`, `last_used_at` included) |
 | `POST` | `/api/v1/tokens` | `201` with the plaintext `token` |
+| `POST` | `/api/v1/tokens/{id}/rotate` | `200` with a new plaintext `token` (old secret invalidated) |
 | `DELETE` | `/api/v1/tokens/{id}` | `204` or `404` |
 
 ```json
 {"name": "ci", "scope": "admin"}
 {"name": "npm-reader", "scope": "repository", "repository_id": "<repo id>"}
 {"name": "ci-publisher", "scope": "publish", "repository_id": "<repo id>"}
+{"name": "temp-ci", "scope": "publish", "repository_id": "<repo id>", "expires_at": "2026-12-31T23:59:59Z"}
 ```
+
+`expires_at` accepts RFC3339 UTC (e.g. `2026-12-31T23:59:59Z`) or `YYYY-MM-DD` (end of day UTC). Expired tokens are rejected with `401`. `last_used_at` is recorded in batches (updated on maintenance/access flush), so it may lag slightly.
 
 Point npm at a repository token through `.npmrc`:
 
@@ -183,7 +187,7 @@ stored tokens and unset `VECTRA_ADMIN_TOKEN` to return to open mode.
 ## Admin UI
 
 `/admin` is a server-rendered management interface with no frontend build:
-dashboard counters, repository create/delete, API token create/delete, and
+dashboard counters, repository create/delete, API token create/rotate/delete, and
 maintenance buttons for garbage collection, audit and repair. The repository and
 token lists are searchable by name and paged 50 rows at a time. Each repository
 has a detail page (`/admin/repositories/{id}`) showing its stored contents:

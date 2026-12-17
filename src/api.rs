@@ -45,6 +45,7 @@ pub fn router(state: &AppState) -> Router<AppState> {
         )
         .route("/tokens", get(list_tokens).post(create_token))
         .route("/tokens/{id}", delete(delete_token))
+        .route("/tokens/{id}/rotate", post(rotate_token))
         .route("/maintenance/gc", post(run_gc))
         .route("/maintenance/audit", post(run_audit))
         .route("/maintenance/repair", post(run_repair))
@@ -60,6 +61,7 @@ pub fn router(state: &AppState) -> Router<AppState> {
 
 /// Control-plane failure: rendered as `{"error": message}` by the JSON API
 /// and as a notice by the admin UI.
+#[derive(Debug)]
 pub(crate) struct ApiError {
     pub(crate) status: StatusCode,
     pub(crate) message: String,
@@ -394,6 +396,8 @@ pub(crate) struct CreateToken {
     #[serde(default = "default_token_scope")]
     pub(crate) scope: String,
     pub(crate) repository_id: Option<String>,
+    #[serde(default)]
+    pub(crate) expires_at: Option<String>,
 }
 
 fn default_token_scope() -> String {
@@ -407,6 +411,8 @@ pub(crate) struct TokenRow {
     pub(crate) scope: String,
     pub(crate) repository_id: Option<String>,
     pub(crate) created_at: String,
+    pub(crate) expires_at: Option<String>,
+    pub(crate) last_used_at: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -428,10 +434,37 @@ fn generate_token() -> String {
     )
 }
 
+fn normalize_expires_at(value: Option<&str>) -> Result<Option<String>, ApiError> {
+    let Some(value) = value.map(str::trim).filter(|v| !v.is_empty()) else {
+        return Ok(None);
+    };
+    // Accept RFC3339-like (YYYY-MM-DDTHH:MM:SSZ) or YYYY-MM-DD (end of day UTC).
+    if value.len() == 10 && value.as_bytes().get(4) == Some(&b'-') && value.as_bytes().get(7) == Some(&b'-') {
+        let (y, m, d) = (&value[0..4], &value[5..7], &value[8..10]);
+        if y.chars().all(|c| c.is_ascii_digit()) && m.chars().all(|c| c.is_ascii_digit()) && d.chars().all(|c| c.is_ascii_digit()) {
+            return Ok(Some(format!("{y}-{m}-{d}T23:59:59Z")));
+        }
+    }
+    // basic RFC3339 validation: YYYY-MM-DDTHH:MM:SSZ / with fractional / timezone offset not stored; require Z/UTC form for simplicity
+    let ok = value.len() >= 20
+        && value.as_bytes().get(4) == Some(&b'-')
+        && value.as_bytes().get(7) == Some(&b'-')
+        && value.as_bytes().get(10) == Some(&b'T')
+        && value.as_bytes().get(13) == Some(&b':')
+        && value.as_bytes().get(16) == Some(&b':')
+        && (value.ends_with('Z') || value.ends_with("+00:00"));
+    if ok {
+        // Normalize to Z form for SQLite text comparison.
+        let normalized = if let Some(base) = value.strip_suffix("+00:00") { format!("{base}Z") } else { value.to_owned() };
+        return Ok(Some(normalized));
+    }
+    Err(unprocessable("expires_at must be YYYY-MM-DD or RFC3339 UTC timestamp (e.g. 2026-12-31T23:59:59Z)".to_owned()))
+}
+
 pub(crate) async fn load_tokens(state: &AppState, query: &ListQuery) -> Result<Page<TokenRow>, ApiError> {
     let pattern = query.pattern();
     let items = sqlx::query_as::<_, TokenRow>(
-        "SELECT id, name, scope, repository_id, created_at FROM auth_tokens \
+        "SELECT id, name, scope, repository_id, created_at, expires_at, last_used_at FROM auth_tokens \
          WHERE name LIKE ? ESCAPE '\\' ORDER BY name LIMIT ? OFFSET ?",
     )
     .bind(&pattern)
@@ -499,16 +532,19 @@ pub(crate) async fn insert_token(state: &AppState, input: CreateToken) -> Result
         }
     };
 
+    let expires_at = normalize_expires_at(input.expires_at.as_deref())?;
+
     let id = uuid::Uuid::new_v4().to_string();
     let secret = generate_token();
     let result = sqlx::query(
-        "INSERT INTO auth_tokens (id, name, token_hash, scope, repository_id) VALUES (?, ?, ?, ?, ?)",
+        "INSERT INTO auth_tokens (id, name, token_hash, scope, repository_id, expires_at) VALUES (?, ?, ?, ?, ?, ?)",
     )
     .bind(&id)
     .bind(name)
     .bind(crate::auth::token_hash(&secret))
     .bind(&input.scope)
     .bind(&repository_id)
+    .bind(&expires_at)
     .execute(&state.db)
     .await;
 
@@ -522,7 +558,7 @@ pub(crate) async fn insert_token(state: &AppState, input: CreateToken) -> Result
     crate::auth::mark_enabled(state);
 
     let row = sqlx::query_as::<_, TokenRow>(
-        "SELECT id, name, scope, repository_id, created_at FROM auth_tokens WHERE id = ?",
+        "SELECT id, name, scope, repository_id, created_at, expires_at, last_used_at FROM auth_tokens WHERE id = ?",
     )
     .bind(&id)
     .fetch_one(&state.db)
@@ -549,6 +585,39 @@ pub(crate) async fn remove_token(state: &AppState, id: &str) -> Result<(), ApiEr
         return Err(api_error(StatusCode::NOT_FOUND, "token not found"));
     }
     Ok(())
+}
+
+async fn rotate_token(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Json<CreatedToken>, ApiError> {
+    Ok(Json(rotate_token_inner(&state, &id).await?))
+}
+
+pub(crate) async fn rotate_token_inner(state: &AppState, id: &str) -> Result<CreatedToken, ApiError> {
+    let exists: Option<String> = sqlx::query_scalar("SELECT id FROM auth_tokens WHERE id = ?")
+        .bind(id)
+        .fetch_optional(&state.db)
+        .await
+        .map_err(|error| database_error(error, "failed to load token"))?;
+    if exists.is_none() {
+        return Err(api_error(StatusCode::NOT_FOUND, "token not found"));
+    }
+    let secret = generate_token();
+    sqlx::query("UPDATE auth_tokens SET token_hash = ?, last_used_at = NULL WHERE id = ?")
+        .bind(crate::auth::token_hash(&secret))
+        .bind(id)
+        .execute(&state.db)
+        .await
+        .map_err(|error| database_error(error, "failed to rotate token"))?;
+    let row = sqlx::query_as::<_, TokenRow>(
+        "SELECT id, name, scope, repository_id, created_at, expires_at, last_used_at FROM auth_tokens WHERE id = ?",
+    )
+    .bind(id)
+    .fetch_one(&state.db)
+    .await
+    .map_err(|error| database_error(error, "failed to load rotated token"))?;
+    Ok(CreatedToken { details: row, token: secret })
 }
 
 async fn run_gc(

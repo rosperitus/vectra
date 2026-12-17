@@ -36,6 +36,7 @@ pub fn router(state: &AppState) -> Router<AppState> {
         .route("/admin/repositories/{id}/members", post(update_group_members_form))
         .route("/admin/tokens", get(tokens_page).post(create_token_form))
         .route("/admin/tokens/{id}/delete", post(delete_token_form))
+        .route("/admin/tokens/{id}/rotate", post(rotate_token_form))
         .route("/admin/maintenance", get(maintenance_page))
         .route("/admin/maintenance/{action}", post(maintenance_action))
         .route("/admin/logout", post(logout))
@@ -805,6 +806,8 @@ struct TokenForm {
     scope: String,
     #[serde(default)]
     repository_id: String,
+    #[serde(default)]
+    expires_at: String,
 }
 
 async fn create_token_form(
@@ -819,6 +822,7 @@ async fn create_token_form(
         name: form.name,
         scope: form.scope,
         repository_id,
+        expires_at: Some(form.expires_at).filter(|v| !v.trim().is_empty()),
     };
     match api::insert_token(&state, input).await {
         Ok(created) => {
@@ -864,6 +868,26 @@ async fn delete_token_form(State(state): State<AppState>, Path(id): Path<String>
     }
 }
 
+async fn rotate_token_form(State(state): State<AppState>, Path(id): Path<String>) -> Response {
+    match api::rotate_token_inner(&state, &id).await {
+        Ok(rotated) => {
+            render_tokens(
+                &state,
+                StatusCode::OK,
+                Some(("ok", "Token rotated. Copy the new value now.".to_owned())),
+                Some((&rotated.details.name, &rotated.token)),
+                &[],
+                "",
+                0,
+            )
+            .await
+        }
+        Err(error) => {
+            render_tokens(&state, error.status, Some(("error", error.message)), None, &[], "", 0).await
+        }
+    }
+}
+
 async fn render_tokens(
     state: &AppState,
     status: StatusCode,
@@ -893,9 +917,13 @@ async fn render_tokens(
     let mut rows = String::new();
     for token in &tokens.items {
         let id = escape(&token.id);
+        let expires = token.expires_at.as_deref().unwrap_or("—");
+        let last_used = token.last_used_at.as_deref().unwrap_or("—");
         rows.push_str(&format!(
-            r#"<tr><td><strong>{}</strong></td><td>{}</td><td>{}</td><td class="muted">{}</td>
-<td><form method="post" action="/admin/tokens/{id}/delete" class="inline"
+            r#"<tr><td><strong>{}</strong></td><td>{}</td><td>{}</td><td class="muted">{}</td><td class="muted">{}</td><td class="muted">{}</td>
+<td><form method="post" action="/admin/tokens/{id}/rotate" class="inline"
+onsubmit="return confirm('Rotate token {}? The old value will stop working.')"><button>Rotate</button></form>
+<form method="post" action="/admin/tokens/{id}/delete" class="inline"
 onsubmit="return confirm('Delete token {}?')"><button class="danger">Delete</button></form></td></tr>"#,
             escape(&token.name),
             escape(&token.scope),
@@ -907,11 +935,14 @@ onsubmit="return confirm('Delete token {}?')"><button class="danger">Delete</but
                     .unwrap_or("—")
             ),
             escape(&token.created_at),
+            escape(expires),
+            escape(last_used),
+            escape(&token.name),
             escape(&token.name),
         ));
     }
     if rows.is_empty() {
-        rows.push_str("<tr><td colspan=\"5\" class=\"muted\">No tokens found.</td></tr>");
+        rows.push_str("<tr><td colspan=\"7\" class=\"muted\">No tokens found.</td></tr>");
     }
 
     let mut options = String::new();
@@ -935,17 +966,18 @@ onsubmit="return confirm('Delete token {}?')"><button class="danger">Delete</but
         .unwrap_or_default();
 
     let body = format!(
-        r#"{}{created_html}{controls}<table><thead><tr><th>Name</th><th>Scope</th><th>Repository</th><th>Created</th><th></th></tr></thead>
+        r#"{}{created_html}{controls}<table><thead><tr><th>Name</th><th>Scope</th><th>Repository</th><th>Created</th><th>Expires</th><th>Last used</th><th></th></tr></thead>
 <tbody>{rows}</tbody></table>
 <h2>Create token</h2>
 <form method="post" action="/admin/tokens" class="grid">
 <input name="name" placeholder="name" maxlength="128" required>
 <select name="scope"><option>admin</option><option>repository</option><option>publish</option></select>
 <select name="repository_id"><option value="">(repository scope only)</option>{options}</select>
+<input name="expires_at" placeholder="expires (YYYY-MM-DD or RFC3339 UTC, optional)">
 <button>Create</button></form>
 <p class="muted">Admin tokens manage the control plane and the admin UI. Repository tokens only read
-the data plane of their repository; publish tokens also publish to it. With no <code>VECTRA_ADMIN_TOKEN</code> set, deleting every token
-locks the control plane until a token is stored again.</p>"#,
+the data plane of their repository; publish tokens also publish to it. Expired tokens are rejected. Last-used is batched and may lag.
+With no <code>VECTRA_ADMIN_TOKEN</code> set, deleting every token locks the control plane until a token is stored again.</p>"#,
         notice_html(notice)
     );
     html_response(status, layout(state, "API tokens", body), cookies)

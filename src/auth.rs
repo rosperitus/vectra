@@ -144,6 +144,7 @@ fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
 
 #[derive(FromRow)]
 struct TokenRecord {
+    id: String,
     name: String,
     scope: String,
     repository_id: Option<String>,
@@ -179,7 +180,7 @@ pub async fn authorize_token(
     }
 
     let record = sqlx::query_as::<_, TokenRecord>(
-        "SELECT name, scope, repository_id FROM auth_tokens WHERE token_hash = ?",
+        "SELECT id, name, scope, repository_id FROM auth_tokens          WHERE token_hash = ? AND (expires_at IS NULL OR expires_at > strftime('%Y-%m-%dT%H:%M:%fZ','now'))",
     )
     .bind(token_hash(token))
     .fetch_optional(&state.db)
@@ -189,6 +190,8 @@ pub async fn authorize_token(
         AuthError::Internal
     })?
     .ok_or(AuthError::Unauthorized)?;
+
+    state.note_token_use(&record.id);
 
     match record.scope.as_str() {
         "admin" => Ok(Principal::Admin),
@@ -536,6 +539,31 @@ mod tests {
             authorize(&state, &bearer("secret-admin"), Some("repo")).await,
             Ok(Principal::Admin)
         );
+    }
+
+    #[tokio::test]
+    async fn expired_token_is_rejected() {
+        let (_dir, state) = test_state(None).await;
+        let repo = sqlx::query_as::<_, (String,)>("INSERT INTO repositories(id,name,format,kind,config) VALUES ('r2','cargo','cargo','hosted','{}') RETURNING id")
+            .fetch_one(&state.db).await.unwrap().0;
+        let expired = crate::api::insert_token(&state, crate::api::CreateToken {
+            name: "old".into(), scope: "repository".into(), repository_id: Some(repo.clone()),
+            expires_at: Some("2000-01-01T00:00:00Z".into()),
+        }).await.expect("insert expired token");
+        let active = crate::api::insert_token(&state, crate::api::CreateToken {
+            name: "new".into(), scope: "repository".into(), repository_id: Some(repo.clone()),
+            expires_at: Some("2099-01-01T00:00:00Z".into()),
+        }).await.expect("insert active token");
+        let err = authorize(&state, &bearer(&expired.token), Some("r2")).await.unwrap_err();
+        assert!(matches!(err, AuthError::Unauthorized));
+        authorize(&state, &bearer(&active.token), Some("r2")).await.unwrap();
+        state.flush_token_uses().await.unwrap();
+        let row: (Option<String>,) = sqlx::query_as("SELECT last_used_at FROM auth_tokens WHERE name='new'")
+            .fetch_one(&state.db).await.unwrap();
+        assert!(row.0.is_some());
+        let old_row: (Option<String>,) = sqlx::query_as("SELECT last_used_at FROM auth_tokens WHERE name='old'")
+            .fetch_one(&state.db).await.unwrap();
+        assert!(old_row.0.is_none());
     }
 
     #[tokio::test]

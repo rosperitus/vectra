@@ -39,10 +39,6 @@ for later mutations). Full npm access/org model is still out of scope.
 
 ## 2. Smaller CI-relevant items
 
-- Token expiry and rotation: `expires_at` and `last_used_at` on `auth_tokens`
-  (migration), shown and set in the UI and API; expired tokens get 401.
-  `last_used_at` should be batched like blob access times, not written per
-  request.
 - Hosted PyPI: yank (PEP 592 `yanked` in the generated page) and admin delete.
 - Memory peak when preparing large npm documents (~470 MiB for `next`):
   rewrite tarball URLs while streaming the JSON (`serde_json` with a visitor, or
