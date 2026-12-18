@@ -211,9 +211,9 @@ PyPI and Cargo behind one URL per format.
   `VECTRA_STALE_ON_ERROR`; `VECTRA_PREPARED_CACHE_BYTES` for prepared npm metadata
 
 ### Verification performed
-- `cargo build`, `cargo check`, `cargo test` pass; 110 unit tests green
+- `cargo build`, `cargo check`, `cargo test` pass; 111 unit tests green
   (12 storage, GC, eviction and repair, 3 backup, 2 configuration, 7 upstream
-  resilience, 13 npm adapter and group resolution, 4 hosted npm publishing/group,
+  resilience, 14 npm adapter and group resolution, 4 hosted npm publishing/group,
   7 PyPI adapter, 3 hosted PyPI, 6 Cargo adapter, 3 hosted Cargo, 3 Go adapter,
   3 cache policy, 4 upstream network policy, 10 authentication, 12 repository,
   token and maintenance API, 1 observability, 9 admin UI) plus one gated npm CLI
@@ -361,6 +361,10 @@ PyPI and Cargo behind one URL per format.
   0.6 MB, instead of waiting for it. The slow client finished in 21.6 s; both
   files matched the metadata `shasum`. A client aborted after 1 s on a cold
   `lodash-4.17.21.tgz` still left it cached (next request a hit in 1.5 ms).
+- Tarball URL rewrite back on URL parsing (scratch release Vectra, npm CLI
+  e2e): `typescript` metadata (16 MB, 3918 versions) served in 2.1 s cold;
+  every tarball URL pointed at Vectra and ended in `.tgz`, and the 5.6.3 one
+  downloaded with `200`.
 - Repository API: create 201, list/get 200, patch 200, delete 204, duplicate 409,
   invalid format 422; the npm proxy picks up a repository created through the API
   and returns 503 after it is deleted

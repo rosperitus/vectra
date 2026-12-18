@@ -518,74 +518,32 @@ fn prepare_document(raw: &str, package: &str, base: &str, fresh_for: Duration) -
 /// Rewrites `"tarball":"..."` values without building a JSON DOM.
 /// Keeps memory to roughly raw + rewritten body + gzip (no Value tree).
 fn rewrite_tarball_urls_in_json(raw: &str, package: &str, base: &str) -> String {
-    let bytes = raw.as_bytes();
+    const KEY: &str = "\"tarball\"";
     let mut out = String::with_capacity(raw.len() + 64);
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'"' && raw[i..].starts_with("\"tarball\"") {
-            let mut j = i + "\"tarball\"".len();
-            while j < bytes.len() && bytes[j].is_ascii_whitespace() { j += 1; }
-            if j < bytes.len() && bytes[j] == b':' {
-                j += 1;
-                while j < bytes.len() && bytes[j].is_ascii_whitespace() { j += 1; }
-                if j < bytes.len() && bytes[j] == b'"' {
-                    if let Some((value, end)) = parse_json_string(&raw[j..]) {
-                        if let Some(filename) = value.rsplit('/').next().filter(|n| *n != ".." && *n != ".") {
-                            let url = format!("{}/{}/-/{}", base, encode_package_name(package), filename);
-                            let replacement = format!("\"tarball\":{}", serde_json::to_string(&url).expect("json string"));
-                            out.push_str(&replacement);
-                            i = j + end;
-                            continue;
-                        }
-                    }
-                }
-            }
+    let mut rest = raw;
+    while let Some(at) = rest.find(KEY) {
+        out.push_str(&rest[..at]);
+        out.push_str(KEY);
+        rest = &rest[at + KEY.len()..];
+        // `raw` is valid JSON (checked by the caller), so a string after `"tarball":` is its value.
+        let Some(value) = rest.trim_start().strip_prefix(':').map(str::trim_start).filter(|v| v.starts_with('"')) else { continue };
+        let mut strings = serde_json::Deserializer::from_str(value).into_iter::<String>();
+        if let Some(Ok(url)) = strings.next() && let Some(filename) = tarball_filename(&url) {
+            let local = format!("{base}/{}/-/{filename}", encode_package_name(package));
+            out.push(':');
+            out.push_str(&serde_json::to_string(&local).expect("a string serializes"));
+            rest = &value[strings.byte_offset()..];
         }
-        let ch = raw[i..].chars().next().unwrap();
-        out.push(ch);
-        i += ch.len_utf8();
     }
+    out.push_str(rest);
     out
 }
 
-fn parse_json_string(s: &str) -> Option<(String, usize)> {
-    let bytes = s.as_bytes();
-    if bytes.first() != Some(&b'"') { return None; }
-    let mut i = 1usize;
-    let mut out = String::new();
-    while i < bytes.len() {
-        match bytes[i] {
-            b'"' => return Some((out, i + 1)),
-            b'\\' => {
-                i += 1;
-                if i >= bytes.len() { return None; }
-                match bytes[i] {
-                    b'"' => { out.push('"'); i += 1; }
-                    b'\\' => { out.push('\\'); i += 1; }
-                    b'/' => { out.push('/'); i += 1; }
-                    b'b' => { out.push('\u{0008}'); i += 1; }
-                    b'f' => { out.push('\u{000C}'); i += 1; }
-                    b'n' => { out.push('\n'); i += 1; }
-                    b'r' => { out.push('\r'); i += 1; }
-                    b't' => { out.push('\t'); i += 1; }
-                    b'u' => {
-                        if i + 5 > bytes.len() { return None; }
-                        let hex = &s[i + 1..i + 5];
-                        let code = u16::from_str_radix(hex, 16).ok()?;
-                        if let Some(ch) = char::from_u32(code as u32) { out.push(ch); }
-                        i += 5;
-                    }
-                    _ => return None,
-                }
-            }
-            _ => {
-                let ch = s[i..].chars().next()?;
-                out.push(ch);
-                i += ch.len_utf8();
-            }
-        }
-    }
-    None
+/// Last path segment of an absolute tarball URL, as `serve_tarball` receives
+/// it back; `None` (leave the value alone) for anything that is not one.
+fn tarball_filename(url: &str) -> Option<String> {
+    let parsed = reqwest::Url::parse(url).ok()?;
+    parsed.path_segments()?.next_back().filter(|segment| !segment.is_empty()).map(str::to_owned)
 }
 
 /// Sends a prepared document, gzip-encoded to clients that accept it. Each
@@ -1170,9 +1128,7 @@ fn find_tarball_url(value: &Value, filename: &str) -> Option<String> {
     let versions = value.get("versions")?.as_object()?;
     versions.values().find_map(|version| {
         let url = version.get("dist")?.get("tarball")?.as_str()?;
-        let parsed = reqwest::Url::parse(url).ok()?;
-        let last = parsed.path_segments()?.next_back()?;
-        (last == filename).then(|| url.to_owned())
+        (tarball_filename(url)? == filename).then(|| url.to_owned())
     })
 }
 
@@ -1358,6 +1314,27 @@ mod tests {
         let rewritten = rewrite_tarball_urls_in_json(scoped, "@scope/pkg", "http://registry.example:8080/npm/ns");
         let metadata: serde_json::Value = serde_json::from_str(&rewritten).unwrap();
         assert_eq!(metadata["versions"]["1.0.0"]["dist"]["tarball"], "http://registry.example:8080/npm/ns/@scope%2Fpkg/-/pkg-1.0.0.tgz");
+    }
+
+    #[test]
+    fn tarball_rewrite_takes_the_url_path_and_leaves_other_text_alone() {
+        let raw = r#"{"description":"emoji \ud83d\ude00 and \"tarball\" in text","versions":{
+            "1.0.0":{"dist":{"tarball" : "https:\/\/registry.npmjs.org\/pkg\/-\/pkg-1.0.0.tgz?sig=abc#frag"}},
+            "2.0.0":{"dist":{"tarball":"not a url"}},
+            "3.0.0":{"dist":{"tarball":""}},
+            "4.0.0":{"dist":{"tarball":7}}}}"#;
+        let rewritten = rewrite_tarball_urls_in_json(raw, "pkg", "http://vectra/npm");
+        let before: Value = serde_json::from_str(raw).unwrap();
+        let after: Value = serde_json::from_str(&rewritten).unwrap();
+        assert_eq!(after["versions"]["1.0.0"]["dist"]["tarball"], "http://vectra/npm/pkg/-/pkg-1.0.0.tgz");
+        for version in ["2.0.0", "3.0.0", "4.0.0"] {
+            assert_eq!(after["versions"][version], before["versions"][version], "{version}");
+        }
+        assert_eq!(after["description"], before["description"]);
+        // The served URL and the upstream lookup agree on the file name.
+        let upstream = before["versions"]["1.0.0"]["dist"]["tarball"].as_str().unwrap();
+        assert_eq!(tarball_filename(upstream).as_deref(), Some("pkg-1.0.0.tgz"));
+        assert_eq!(find_tarball_url(&before, "pkg-1.0.0.tgz").as_deref(), Some(upstream));
     }
 
     #[test]
