@@ -25,6 +25,23 @@ use std::{net::SocketAddr, path::PathBuf, time::Duration};
 use tokio::net::TcpListener;
 use tracing::{info, warn};
 
+const USAGE: &str = "usage: vectra [backup [directory] | healthcheck | --version]";
+
+/// Exits non-zero unless this host's server answers `/ready` (for container
+/// health checks: the runtime image has no curl).
+async fn healthcheck() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let port = std::env::var("VECTRA_PORT").unwrap_or_else(|_| "8080".to_owned());
+    let status = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(std::time::Duration::from_secs(5))
+        .build()?
+        .get(format!("http://127.0.0.1:{port}/ready"))
+        .send()
+        .await?
+        .status();
+    if status.is_success() { Ok(()) } else { Err(format!("/ready returned {status}").into()) }
+}
+
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     match std::env::args().nth(1).as_deref() {
@@ -33,15 +50,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             let directory = std::env::args().nth(2).map(PathBuf::from);
             return backup_command(directory).await;
         }
+        Some("healthcheck") => return healthcheck().await,
+        Some("-V" | "--version" | "version") => {
+            println!("vectra {}", env!("CARGO_PKG_VERSION"));
+            return Ok(());
+        }
         Some("-h" | "--help" | "help") => {
-            println!("usage: vectra [backup [directory]]");
+            println!("{USAGE}");
             return Ok(());
         }
         Some(command) => {
-            return Err(format!(
-                "unknown command `{command}`; usage: vectra [backup [directory]]"
-            )
-            .into());
+            return Err(format!("unknown command `{command}`; {USAGE}").into());
         }
     }
 

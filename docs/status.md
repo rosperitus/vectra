@@ -330,6 +330,17 @@ PyPI and Cargo behind one URL per format.
   while index rows are fresh, 14.0 s once they are past the 300 s TTL (each of
   259 index files revalidated upstream in turn as cargo walks the graph),
   against 11.2 s straight from crates.io
+- Version 0.2.0 packaging (2026-12-18): `vectra --version` and `/health`
+  report 0.2.0; the steps of `.github/workflows/release.yml` run locally
+  accepted tag `v0.2.0`, rejected `v0.3.0` against Cargo.toml and packed a
+  4.5 MB archive (binary, LICENSE, README, `.env.example`) whose SHA-256
+  checked. The release binary needs glibc 2.34 at most. The binary with the
+  image's environment (empty `VECTRA_ADMIN_TOKEN` etc.) started in open mode;
+  with a token, `/api/v1/repositories` gave 401 without it and 200 with it;
+  `vectra healthcheck` exited 0 in both and 1 with nothing listening. The
+  image itself was not built here: Docker Hub layer downloads stall on this
+  machine (0 B after 100 s) and podman is sandboxed, so the Dockerfile awaits
+  its first build in CI or on a deploy host
 - Behind a simulated proxy (`VECTRA_TRUSTED_PROXIES=127.0.0.1`, limit 3):
   runner A got 401 three times and then 429, also with the right token and
   with a forged leftmost `X-Forwarded-For`, while runner B through the same

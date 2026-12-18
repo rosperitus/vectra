@@ -329,10 +329,34 @@ Open http://localhost:8080. Check `/health`, `/ready`, `/metrics`, and `/api/v1/
 ## Docker
 
 ```bash
+docker build -t vectra .
+cp .env.example vectra.env        # set VECTRA_ADMIN_TOKEN at least
+docker run -d --name vectra -p 8080:8080 -v vectra-data:/data --env-file vectra.env vectra
+```
+
+Or with Compose (reads `VECTRA_ADMIN_TOKEN`, `VECTRA_PUBLIC_URL` and the
+other variables it lists from the environment or a `.env` next to it):
+
+```bash
 docker compose -f deployments/compose/docker-compose.yml up --build
 ```
 
-The named `vectra_data` volume persists both the SQLite database and artifact storage.
+The `/data` volume holds the SQLite database, the blobs and the backups. The
+image sets the paths, host and port for it; everything else is an environment
+variable from the [configuration table](#configuration), and `.env.example`
+lists them all with their defaults (its relative `./data/...` paths resolve
+to the same `/data` locations inside the container). The container runs as an unprivileged user and
+reports its health with `vectra healthcheck` (a request to `/ready`).
+
+## Release binaries
+
+Pushing a tag `vX.Y.Z` that matches the version in `Cargo.toml` runs
+`.github/workflows/release.yml`: tests, a release build for Linux x86_64
+(glibc 2.35 or newer: Debian 12, Ubuntu 22.04, RHEL 9 and later; SQLite and
+TLS are built in) and a GitHub release with
+`vectra-X.Y.Z-x86_64-unknown-linux-gnu.tar.gz` and its SHA-256. A manual run of
+the workflow keeps the archive as a workflow artifact instead. `vectra
+--version` prints the version, and `/health` reports it.
 
 ## Configuration
 

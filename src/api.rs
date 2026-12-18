@@ -20,10 +20,11 @@ const MAX_GROUP_MEMBERS: usize = 32;
 pub struct HealthResponse {
     status: &'static str,
     service: &'static str,
+    version: &'static str,
 }
 
 pub async fn health() -> Json<HealthResponse> {
-    Json(HealthResponse { status: "ok", service: "vectra" })
+    Json(HealthResponse { status: "ok", service: "vectra", version: env!("CARGO_PKG_VERSION") })
 }
 
 pub async fn ready(State(state): State<AppState>) -> StatusCode {
