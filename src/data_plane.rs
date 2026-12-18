@@ -1106,7 +1106,9 @@ async fn serve_tarball(
         return blob_response_body(Body::empty(), blob.size, content_type.as_deref());
     }
 
-    let (tx, rx) = tokio::sync::mpsc::channel::<Result<Vec<u8>, io::Error>>(8);
+    let (file_tx, file_rx) = tokio::sync::oneshot::channel();
+    let (progress_tx, progress_rx) = tokio::sync::watch::channel(crate::storage::TeeProgress::default());
+    let tee = crate::storage::Tee { file: file_tx, progress: progress_tx };
     let state_for_store = state.clone();
     let repo_id = repo.id.clone();
     let package_name = package.to_owned();
@@ -1114,10 +1116,11 @@ async fn serve_tarball(
     let target_url = target.to_string();
     let content_type_owned = content_type.clone();
     tokio::spawn(async move {
-        let _guard = guard; // keep cache lock until store+insert completes
+        // The lock is held while storing at upstream speed, not at the client's.
+        let _guard = guard;
         let result = state_for_store
             .storage
-            .put_with_tee(&mut reader, content_type_owned.as_deref(), Some(tx))
+            .put_with_tee(&mut reader, content_type_owned.as_deref(), Some(tee))
             .await;
         match result {
             Ok(blob) => {
@@ -1134,17 +1137,18 @@ async fn serve_tarball(
                 }
             }
             Err(error) => {
-                // put_with_tee forwards read/write errors to the client when the
-                // tee is still connected; post-stream/storage errors happen after
-                // bytes may already be sent, so only log here.
+                // A failure before the last byte ends the client's stream with
+                // an error; one after it (fsync, publish) only costs the cache.
                 tracing::error!(%error, "failed to store npm tarball");
             }
         }
     });
+    let Ok(file) = file_rx.await else {
+        // The temporary file could not be created or opened; the task logged why.
+        return response(StatusCode::INTERNAL_SERVER_ERROR, "tarball storage failed");
+    };
     record_cache("npm", "tarball", CacheResult::Miss);
-    let body = Body::from_stream(futures_util::stream::unfold(rx, |mut rx| async move {
-        rx.recv().await.map(|item| (item, rx))
-    }));
+    let body = Body::from_stream(crate::storage::follow(file, progress_rx));
     let mut builder = Response::builder().status(StatusCode::OK)
         .header(header::CACHE_CONTROL, "public, max-age=31536000, immutable");
     if let Some(len) = content_length { builder = builder.header(header::CONTENT_LENGTH, len.to_string()); }

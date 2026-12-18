@@ -354,6 +354,13 @@ PyPI and Cargo behind one URL per format.
 - Real npm cold-path tee smoke (scratch release Vectra, npm 11.8.0, curl): `npm install is-number@7.0.0`
   succeeded through proxy; interrupted cold tarball download (client aborted mid-stream) did not poison cache —
   subsequent full download returned `200` with complete gzip tarball (`3730` bytes).
+- Slow-client check after the cold tarball stream moved to following the
+  temporary file (scratch release Vectra, curl, npm CLI e2e): one client read a
+  cold `typescript-5.6.3.tgz` (4.2 MB) at 200 KB/s; a second request for the
+  same tarball finished in 2.0 s (upstream speed) while the slow one had
+  0.6 MB, instead of waiting for it. The slow client finished in 21.6 s; both
+  files matched the metadata `shasum`. A client aborted after 1 s on a cold
+  `lodash-4.17.21.tgz` still left it cached (next request a hit in 1.5 ms).
 - Repository API: create 201, list/get 200, patch 200, delete 204, duplicate 409,
   invalid format 422; the npm proxy picks up a repository created through the API
   and returns 503 after it is deleted

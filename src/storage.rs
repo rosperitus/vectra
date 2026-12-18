@@ -2,10 +2,50 @@ use sha2::{Digest as _, Sha256};
 use sqlx::SqlitePool;
 use std::{collections::HashSet, io, path::{Path, PathBuf}, sync::{Arc, Mutex as StdMutex}, time::Duration};
 use thiserror::Error;
-use tokio::{fs, io::{AsyncRead, AsyncReadExt, AsyncWriteExt}, sync::mpsc};
+use tokio::{fs, io::{AsyncRead, AsyncReadExt, AsyncWriteExt}, sync::{oneshot, watch}};
 use uuid::Uuid;
 
 const CHUNK_SIZE: usize = 256 * 1024;
+
+/// How far a [`FilesystemBlobStorage::put_with_tee`] write has got.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TeeProgress {
+    pub written: u64,
+    pub done: bool,
+}
+
+/// The follower's side of [`FilesystemBlobStorage::put_with_tee`] is
+/// [`follow`]; this is the writer's.
+pub struct Tee {
+    pub file: oneshot::Sender<fs::File>,
+    pub progress: watch::Sender<TeeProgress>,
+}
+
+/// Streams an object that is still being written, from the temporary file
+/// handle `put_with_tee` sent, as fast as the consumer reads. Ends after the
+/// last byte; yields an error if the write failed before it finished.
+pub fn follow(
+    file: fs::File,
+    progress: watch::Receiver<TeeProgress>,
+) -> impl futures_util::Stream<Item = io::Result<Vec<u8>>> + Send {
+    futures_util::stream::unfold(Some((file, progress, 0u64)), |state| async move {
+        let (mut file, mut progress, read) = state?;
+        loop {
+            let now = *progress.borrow_and_update();
+            if read < now.written {
+                let mut chunk = vec![0_u8; (now.written - read).min(CHUNK_SIZE as u64) as usize];
+                return Some(match file.read_exact(&mut chunk).await {
+                    Ok(_) => { let read = read + chunk.len() as u64; (Ok(chunk), Some((file, progress, read))) }
+                    Err(error) => (Err(error), None),
+                });
+            }
+            if now.done { return None; }
+            if progress.changed().await.is_err() {
+                return Some((Err(io::Error::other("object write failed before it finished")), None));
+            }
+        }
+    })
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Digest(String);
@@ -141,17 +181,20 @@ impl FilesystemBlobStorage {
         self.put_with_tee(&mut reader, content_type, None).await
     }
 
-    /// Like [`Self::put`], but also forwards each chunk to `tee` as it is read.
-    /// If the receiver is dropped, storing continues so the cache can still be filled.
+    /// Like [`Self::put`], but lets a reader follow the object while it is
+    /// written: `tee` receives a read handle on the temporary file, and its
+    /// progress says how many bytes are on disk. The writer never waits for
+    /// the reader, so a slow client cannot slow the store (or whoever waits for
+    /// it); a dropped reader changes nothing. See [`follow`].
     pub async fn put_with_tee<R>(
         &self,
         reader: &mut R,
         content_type: Option<&str>,
-        mut tee: Option<mpsc::Sender<Result<Vec<u8>, io::Error>>>,
+        tee: Option<Tee>,
     ) -> Result<BlobMetadata, StorageError>
     where R: AsyncRead + Unpin + Send {
         let temp_path = self.root.join(".tmp").join(format!("{}.part", Uuid::new_v4()));
-        let result = self.put_to_temp(reader, &temp_path, content_type, &mut tee).await;
+        let result = self.put_to_temp(reader, &temp_path, content_type, tee).await;
         if result.is_err() {
             let _ = fs::remove_file(&temp_path).await;
         }
@@ -163,46 +206,40 @@ impl FilesystemBlobStorage {
         reader: &mut R,
         temp_path: &Path,
         content_type: Option<&str>,
-        tee: &mut Option<mpsc::Sender<Result<Vec<u8>, io::Error>>>,
+        tee: Option<Tee>,
     ) -> Result<BlobMetadata, StorageError>
     where R: AsyncRead + Unpin + Send {
         let mut file = fs::OpenOptions::new().write(true).create_new(true).open(temp_path).await?;
+        // Dropping the progress sender before `done` tells the follower the object failed.
+        let mut progress = match tee {
+            Some(Tee { file: handle, progress }) => {
+                let _ = handle.send(fs::File::open(temp_path).await?);
+                Some(progress)
+            }
+            None => None,
+        };
         let mut hasher = Sha256::new();
         let mut size: u64 = 0;
         let mut buffer = vec![0_u8; CHUNK_SIZE];
 
         loop {
-            let read = match reader.read(&mut buffer).await {
-                Ok(read) => read,
-                Err(error) => {
-                    if let Some(sender) = tee.as_ref() {
-                        let _ = sender.send(Err(io::Error::new(error.kind(), error.to_string()))).await;
-                    }
-                    return Err(StorageError::Io(error));
-                }
-            };
-            if read == 0 {
-                // Every byte is forwarded: end the client's stream now instead of after fsync and the catalog insert.
-                *tee = None;
-                break;
-            }
-            if let Err(error) = file.write_all(&buffer[..read]).await {
-                if let Some(sender) = tee.as_ref() {
-                    let _ = sender.send(Err(io::Error::new(error.kind(), error.to_string()))).await;
-                }
-                return Err(StorageError::Io(error));
-            }
+            let read = reader.read(&mut buffer).await?;
+            if read == 0 { break; }
+            file.write_all(&buffer[..read]).await?;
             hasher.update(&buffer[..read]);
             size = size.checked_add(read as u64)
                 .ok_or_else(|| StorageError::Inconsistent("object size overflow".into()))?;
-            if let Some(sender) = tee.as_ref() {
-                if sender.send(Ok(buffer[..read].to_vec())).await.is_err() {
-                    // Client disconnected; keep storing so the cache still warms.
-                    *tee = None;
-                }
+            if let Some(sender) = &progress {
+                // tokio's File buffers one write: flush so the follower can read these bytes.
+                file.flush().await?;
+                let _ = sender.send(TeeProgress { written: size, done: false });
             }
         }
         file.flush().await?;
+        if let Some(sender) = progress.take() {
+            // Every byte is on disk: end the follower now, not after fsync and the catalog insert.
+            let _ = sender.send(TeeProgress { written: size, done: true });
+        }
         file.sync_all().await?;
         drop(file);
 
@@ -1235,76 +1272,71 @@ mod tests {
         assert!(storage.exists(&blob.digest).await.unwrap());
     }
 
-    #[tokio::test]
-    async fn put_with_tee_streams_bytes_and_still_stores_when_receiver_drops() {
-        use tokio::io::AsyncReadExt;
-        let (_dir, storage) = test_storage().await;
+    fn new_tee() -> (Tee, oneshot::Receiver<fs::File>, watch::Receiver<TeeProgress>) {
+        let (file, file_rx) = oneshot::channel();
+        let (progress, progress_rx) = watch::channel(TeeProgress::default());
+        (Tee { file, progress }, file_rx, progress_rx)
+    }
 
-        // Receiver reads one chunk then drops (simulates client disconnect).
-        let (tx, mut rx) = tokio::sync::mpsc::channel::<Result<Vec<u8>, std::io::Error>>(1);
-        let content = b"hello from tee stream - this payload is stored even if client drops".to_vec();
-        let mut reader: &[u8] = &content;
-        let seen = tokio::spawn(async move {
-            let first = rx.recv().await.unwrap().unwrap();
-            drop(rx); // disconnect
-            first
-        });
-        let blob = storage.put_with_tee(&mut reader, Some("application/octet-stream"), Some(tx)).await.unwrap();
-        let first = seen.await.unwrap();
-        assert!(!first.is_empty());
-        assert_eq!(blob.size, content.len() as i64);
-        let (_meta, mut file) = storage.open(&blob.digest).await.unwrap();
-        let mut out = Vec::new();
-        file.read_to_end(&mut out).await.unwrap();
-        assert_eq!(out, content);
+    async fn collect(file: fs::File, progress: watch::Receiver<TeeProgress>) -> io::Result<Vec<u8>> {
+        use futures_util::TryStreamExt;
+        let chunks: Vec<Vec<u8>> = follow(file, progress).try_collect().await?;
+        Ok(chunks.concat())
     }
 
     #[tokio::test]
-    async fn put_with_tee_reports_read_error_and_stores_nothing() {
-        struct FailReader {
-            sent: bool,
-        }
+    async fn put_with_tee_does_not_wait_for_the_follower() {
+        let (_dir, storage) = test_storage().await;
+        // Several chunks; nobody reads while the store runs (a stalled client).
+        let content: Vec<u8> = (0..CHUNK_SIZE * 20 + 123).map(|i| (i % 251) as u8).collect();
+        let (tee, file_rx, progress_rx) = new_tee();
+        let blob = tokio::time::timeout(Duration::from_secs(5), storage.put_with_tee(&mut &content[..], None, Some(tee)))
+            .await.expect("store must not wait for the follower").unwrap();
+        // The follower still gets every byte afterwards, from the unlinked temporary file.
+        let followed = collect(file_rx.await.unwrap(), progress_rx).await.unwrap();
+        assert_eq!(followed, content);
+        assert_eq!(blob.size, content.len() as i64);
+
+        // A follower that never shows up changes nothing either.
+        let (tee, file_rx, progress_rx) = new_tee();
+        drop((file_rx, progress_rx));
+        storage.put_with_tee(&mut &b"other"[..], None, Some(tee)).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn follower_reads_concurrently_and_errors_when_the_write_fails() {
+        struct FailReader { sent: bool }
         impl tokio::io::AsyncRead for FailReader {
             fn poll_read(
                 mut self: std::pin::Pin<&mut Self>,
                 _cx: &mut std::task::Context<'_>,
                 buf: &mut tokio::io::ReadBuf<'_>,
-            ) -> std::task::Poll<std::io::Result<()>> {
-                if !self.sent {
-                    self.sent = true;
-                    let data = b"partial";
-                    buf.put_slice(data);
-                    return std::task::Poll::Ready(Ok(()));
+            ) -> std::task::Poll<io::Result<()>> {
+                if self.sent {
+                    return std::task::Poll::Ready(Err(io::Error::new(io::ErrorKind::ConnectionReset, "boom")));
                 }
-                std::task::Poll::Ready(Err(std::io::Error::new(std::io::ErrorKind::ConnectionReset, "boom")))
+                self.sent = true;
+                buf.put_slice(b"partial");
+                std::task::Poll::Ready(Ok(()))
             }
         }
 
         let (dir, storage) = test_storage().await;
-        let (tx, mut rx) = tokio::sync::mpsc::channel::<Result<Vec<u8>, std::io::Error>>(4);
-        let mut reader = FailReader { sent: false };
-        let err = storage.put_with_tee(&mut reader, None, Some(tx)).await.unwrap_err();
+        let (tee, file_rx, progress_rx) = new_tee();
+        let follower = tokio::spawn(async move { collect(file_rx.await.unwrap(), progress_rx).await });
+        let err = storage.put_with_tee(&mut FailReader { sent: false }, None, Some(tee)).await.unwrap_err();
         assert!(matches!(err, StorageError::Io(_)));
-        // tee saw the partial chunk and then an error
-        let first = rx.recv().await.unwrap().unwrap();
-        assert_eq!(first, b"partial");
-        let second = rx.recv().await.unwrap();
-        assert!(second.is_err());
-        // no blob catalog rows / files were published
+        assert!(follower.await.unwrap().is_err(), "a truncated object must not look complete");
         let count: i64 = sqlx::query_scalar("SELECT count(*) FROM blobs").fetch_one(&storage.db).await.unwrap();
         assert_eq!(count, 0);
-        fn walk(p: std::path::PathBuf) -> bool {
-            let mut found = false;
-            if let Ok(rd) = std::fs::read_dir(p) {
-                for e in rd.flatten() {
-                    let ft = e.file_type().unwrap();
-                    if ft.is_file() { found = true; }
-                    if ft.is_dir() && walk(e.path()) { found = true; }
-                }
-            }
-            found
-        }
-        assert!(!walk(dir.path().join("sha256")));
+        assert_eq!(std::fs::read_dir(dir.path().join("objects/.tmp")).unwrap().count(), 0);
+
+        // Following while the write is in progress yields the same bytes.
+        let content: Vec<u8> = (0..CHUNK_SIZE * 3).map(|i| (i % 7) as u8).collect();
+        let (tee, file_rx, progress_rx) = new_tee();
+        let follower = tokio::spawn(async move { collect(file_rx.await.unwrap(), progress_rx).await });
+        storage.put_with_tee(&mut &content[..], None, Some(tee)).await.unwrap();
+        assert_eq!(follower.await.unwrap().unwrap(), content);
     }
 
     #[tokio::test]
