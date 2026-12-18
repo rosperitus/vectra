@@ -542,7 +542,9 @@ PyPI and Cargo behind one URL per format.
 ## Next steps
 
 The ordered plan, with approach, touch points and done criteria for each
-stage, is in [docs/next-steps.md](next-steps.md): production and scale.
+stage, is in [docs/next-steps.md](next-steps.md): PostgreSQL, S3-compatible
+blob storage, Go improvements, several nodes, then the rest of production and
+scale.
 
 ## Phase map (from `docs/vectra-technical-specification.md`)
 

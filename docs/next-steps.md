@@ -29,13 +29,105 @@ serve that goal come first.
   parallel there. An `errno -122` (EDQUOT) or an empty npm error log means the
   quota, not Vectra.
 
-## 1. Production and scale (later)
+## 1. PostgreSQL backend
+
+Why: one SQLite file ties Vectra to one host; PostgreSQL is the first half of
+running several nodes behind a load balancer (the blob half is stage 2).
+SQLite stays the default and the single-node choice.
+
+Where the SQLite dialect lives today (counted 2026-12-18): about 175
+`sqlx::query*` calls over `api`, `ui`, `storage`, `npm_hosted`, `data_plane`
+and the format modules; 45 `strftime(...)` (timestamps are ISO text), 12
+`ON CONFLICT`, 4 `julianday`, 3 `rowid`, `PRAGMA` and `VACUUM INTO` in
+`backup.rs`; the pool type `SqlitePool` in `state.rs`, `storage.rs`,
+`backup.rs` and test helpers.
+
+Approach:
+- First decide, and verify against the sqlx 0.8 docs, how one set of queries
+  runs on both: `sqlx::Any` (placeholders, type mapping for bool/timestamps)
+  or a pool enum with the few dialect-specific statements split out. Prefer
+  the variant that keeps one query text per statement.
+- Timestamps: keep ISO-8601 text in both, produced by one SQL expression or
+  by the application, so `strftime` defaults and comparisons do not fork;
+  replace `julianday` arithmetic and `rowid` ordering with portable forms.
+- Migrations in `migrations/sqlite` and `migrations/postgres`, chosen at start.
+- `VECTRA_DATABASE_URL` (`sqlite:` or `postgres:`); `VECTRA_DATABASE_PATH` keeps
+  working. Backup via `VACUUM INTO` stays SQLite-only; on PostgreSQL the
+  endpoint answers that `pg_dump` is the operator's tool.
+- Integrity: unique keys, not in-process locks, must decide races that matter
+  (version already published, owner claim); check each `cache_lock` user.
+
+Done when: unit tests run against both backends (PostgreSQL from a container,
+skipped without `VECTRA_TEST_POSTGRES_URL`), the npm e2e and live npm/pip/cargo/go
+checks pass on PostgreSQL, load test before/after shows SQLite not slower.
+
+## 2. S3-compatible blob storage
+
+Why: the second half of several nodes; also lets the blob store outgrow a disk.
+
+Today: `FilesystemBlobStorage` writes a temp file with incremental SHA-256,
+`fsync`, hard-link publish, serves blobs from a memory map, tees cold
+tarballs to the client through the growing temp file, and walks the
+directory for audit, repair and GC.
+
+Approach:
+- A blob backend with two implementations, filesystem and S3; keep the
+  digest key layout `sha256/<2>/<2>/<digest>` as the object key.
+- Writes still land in a local temp file (hash, size, tee to the client), then
+  upload (multipart for large blobs); the object is published only after the
+  upload completes, so a reader never sees a partial object.
+- Reads: stream from S3, or redirect to a presigned URL where the client
+  allows it (configurable; npm, pip, cargo and go follow redirects).
+- GC, audit, repair list and delete objects; eviction keeps using the access
+  times in the database.
+- Pick the client crate at stage start (verify features: multipart, custom
+  endpoint, path-style addressing for MinIO); config: endpoint, region,
+  bucket, prefix, credentials from env.
+
+Done when: unit tests run against MinIO from a container (skipped without
+`VECTRA_TEST_S3_URL`), live npm/pip/cargo/go installs work with S3, load test
+recorded for both backends.
+
+## 3. Go improvements
+
+Why: Go is the least complete format: one unnamed proxy, no groups, no
+checksum database, no hosted modules.
+
+- Named routes `/go/<repository>/...`, like the other formats, so several Go
+  repositories can coexist; the unnamed route keeps its single-proxy rule.
+- Checksum database proxy (`<proxy>/sumdb/<name>/supported`, `/lookup/...`,
+  `/tile/...`): tiles and lookups are immutable and cached as blobs, `latest`
+  with a TTL; `GOSUMDB` verification then works without direct internet access.
+- Go groups: merge `@v/list`, first member wins for files.
+- Hosted Go modules: upload `.zip`/`.mod`/`.info` per version (immutable),
+  serve them through the same routes; check that `.zip` paths match the module.
+- Document what authenticated go clients need (credentials only over HTTPS,
+  `GONOSUMDB`/`GOPRIVATE` for hosted modules).
+
+Done when: `go mod download` and `go build` work through named, group and
+hosted repositories with `GOSUMDB` verification through Vectra, recorded in
+`docs/status.md`.
+
+## 4. Several nodes
+
+Why: stages 1 and 2 make shared state possible; this stage makes it correct.
+
+- `cache_lock` per-key locks become PostgreSQL advisory locks when the database
+  is PostgreSQL (in-process locks stay for SQLite).
+- One node runs GC, eviction and repair at a time (advisory lock as a lease).
+- Failed-credential limiter, upstream circuit breakers and the backup GC hold
+  move to the database, or are documented as per-node where that is harmless.
+- The prepared npm cache and token-use batching stay per node.
+
+Done when: two Vectra processes on one PostgreSQL and one bucket pass a
+parallel `npm ci`/`uv pip install` run with no duplicate upstream fetches per
+key beyond one per node, and GC on one node never deletes a blob the other is
+writing.
+
+## 5. Later
 
 - RBAC, user accounts, OIDC; audit log of admin actions.
-- PostgreSQL backend and S3-compatible blob storage for several nodes; shared
-  limiter and resilience state.
 - OpenTelemetry tracing.
-- Go: proxy the checksum database; Go hosted modules.
 - Formats from the specification: Maven, OCI, NuGet.
 - Benchmark against Nexus and Verdaccio with `examples/load.rs`.
 
