@@ -337,6 +337,9 @@ PyPI and Cargo behind one URL per format.
   JSON simple index; `.../unyank` cleared it; `DELETE .../admin/.../demo_lib-1.0.0.tar.gz`
   returned `204`, file download became `404`, index listed only wheel.
   `uv pip install --index-url ... demo-lib==1.0.0` installed the remaining wheel.
+- Real PyPI streaming-upload/limit check on a scratch Vectra (release, uv build + twine):
+  hosted repo configured with `max_upload_bytes=200`; `twine upload` was rejected
+  with `413 Payload Too Large` (file larger than limit).
 - Repository API: create 201, list/get 200, patch 200, delete 204, duplicate 409,
   invalid format 422; the npm proxy picks up a repository created through the API
   and returns 503 after it is deleted

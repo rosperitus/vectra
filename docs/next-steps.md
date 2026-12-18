@@ -47,7 +47,6 @@ for later mutations). Full npm access/org model is still out of scope.
   (tee to the client and the temporary blob file). Saves ~1.5 s for the largest
   `next` tarball on the first install only; touches the integrity-check path,
   so do it only with a test for interrupted downloads.
-- PyPI uploads streamed to storage instead of buffered (currently buffered in memory).
 
 ## 3. Production and scale (later)
 

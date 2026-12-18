@@ -12,6 +12,7 @@ use axum::{
 };
 use serde_json::{json, Value};
 use std::collections::HashMap;
+use tokio_util::io::StreamReader;
 
 use crate::{
     data_plane::{blob_response, response},
@@ -194,7 +195,9 @@ async fn upload(state: &AppState, repository_id: &str, repository_config: &str, 
         Err(rejection) => return rejection.into_response(),
     };
     let mut fields = HashMap::new();
-    let mut content = None;
+    let mut filename: Option<String> = None;
+    let mut blob: Option<crate::storage::BlobMetadata> = None;
+
     loop {
         let field = match multipart.next_field().await {
             Ok(Some(field)) => field,
@@ -203,23 +206,46 @@ async fn upload(state: &AppState, repository_id: &str, repository_config: &str, 
         };
         let name = field.name().unwrap_or_default().to_owned();
         if name == "content" {
-            let filename = field.file_name().unwrap_or_default().to_owned();
-            match field.bytes().await {
-                Ok(bytes) => {
-                    if bytes.len() > max_bytes {
-                        return response(StatusCode::PAYLOAD_TOO_LARGE, format!("upload is larger than {} bytes", max_bytes));
+            filename = Some(field.file_name().unwrap_or_default().to_owned());
+            let max = max_bytes as u64;
+            let stream = futures_util::stream::try_unfold((field, 0u64, max), |(mut f, seen, max)| async move {
+                match f.chunk().await {
+                    Ok(Some(bytes)) => {
+                        let next = seen + bytes.len() as u64;
+                        if next > max + 1 {
+                            return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "upload exceeds configured size limit"));
+                        }
+                        Ok(Some((bytes, (f, next, max))))
                     }
-                    content = Some((filename, bytes));
+                    Ok(None) => Ok(None),
+                    Err(e) => Err(std::io::Error::other(e.to_string())),
                 }
-                Err(error) => return error.into_response(),
+            });
+            let mut reader = StreamReader::new(Box::pin(stream));
+            let stored = match state.storage.put(&mut reader, None).await {
+                Ok(stored) => stored,
+                Err(crate::storage::StorageError::Io(error)) if error.kind() == std::io::ErrorKind::InvalidData => {
+                    return response(StatusCode::PAYLOAD_TOO_LARGE, format!("upload is larger than {} bytes", max_bytes));
+                }
+                Err(error) => {
+                    tracing::error!(%error, "failed to store uploaded PyPI file");
+                    return response(StatusCode::INTERNAL_SERVER_ERROR, "file storage failed");
+                }
+            };
+            if stored.size as u64 > max {
+                // Unreferenced blob is reclaimed by GC.
+                return response(StatusCode::PAYLOAD_TOO_LARGE, format!("upload is larger than {} bytes", max_bytes));
             }
+            blob = Some(stored);
         } else {
-            match field.text().await {
-                Ok(text) => {
-                    fields.insert(name, text);
-                }
+            let text = match field.text().await {
+                Ok(text) => text,
                 Err(error) => return error.into_response(),
+            };
+            if text.len() > 16 * 1024 {
+                return response(StatusCode::BAD_REQUEST, "form field too large");
             }
+            fields.insert(name, text);
         }
     }
 
@@ -227,23 +253,12 @@ async fn upload(state: &AppState, repository_id: &str, repository_config: &str, 
     if field(":action") != Some("file_upload") {
         return response(StatusCode::BAD_REQUEST, "only :action=file_upload is supported");
     }
-    let (Some(name), Some(version), Some((filename, bytes))) = (field("name"), field("version"), content) else {
+    let (Some(name), Some(version), Some(filename), Some(blob)) = (field("name"), field("version"), filename, blob) else {
         return response(StatusCode::BAD_REQUEST, "name, version and content are required");
     };
-    if bytes.len() > max_bytes {
-        return response(StatusCode::PAYLOAD_TOO_LARGE, format!("upload is larger than {} bytes", max_bytes));
-    }
     if let Err(problem) = validate(name, version, &filename) {
         return response(StatusCode::BAD_REQUEST, problem);
     }
-
-    let blob = match state.storage.put(&bytes[..], None).await {
-        Ok(blob) => blob,
-        Err(error) => {
-            tracing::error!(%error, "failed to store uploaded PyPI file");
-            return response(StatusCode::INTERNAL_SERVER_ERROR, "file storage failed");
-        }
-    };
     // A mismatched blob is left unowned for the collector to reclaim.
     if field("sha256_digest").is_some_and(|expected| !expected.eq_ignore_ascii_case(&blob.digest)) {
         return response(StatusCode::BAD_REQUEST, "sha256_digest does not match the uploaded file");

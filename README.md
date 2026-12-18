@@ -489,7 +489,7 @@ pip install --index-url http://__token__:vct_...@127.0.0.1:8080/pypi/internal/si
   `POST /pypi/<repo>/admin/<project>/<filename>/unyank`,
   `DELETE /pypi/<repo>/admin/<project>/<filename>` (admin token required).
   The uploaded metadata is not checked against the file contents.
-- Uploads are buffered in memory and limited to 100 MiB per request (configurable per repo via `max_upload_bytes`, max 512 MiB).
+- Uploads are streamed to blob storage and limited per request (default 100 MiB, configurable per repo via `max_upload_bytes`, max 512 MiB).
 - Dependencies that live on PyPI need the proxy as a second index. Put the
   hosted repository and a PyPI proxy in one `group` repository and use the
   group's URL: one token reads both, which also avoids uv's one-credential-
