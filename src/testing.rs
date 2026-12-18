@@ -62,3 +62,21 @@ pub(crate) async fn insert_repository(
         .await
         .expect("insert repository");
 }
+
+/// A TCP listener standing in for an upstream: it counts connections, holds
+/// each for `hold` and drops it without answering. Returns its port.
+pub(crate) fn counting_upstream(hold: std::time::Duration) -> (u16, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+    use std::sync::{atomic::{AtomicUsize, Ordering}, Arc};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("listener");
+    let port = listener.local_addr().expect("address").port();
+    let connections = Arc::new(AtomicUsize::new(0));
+    let counter = connections.clone();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            counter.fetch_add(1, Ordering::SeqCst);
+            let stream = stream;
+            std::thread::spawn(move || { std::thread::sleep(hold); drop(stream); });
+        }
+    });
+    (port, connections)
+}

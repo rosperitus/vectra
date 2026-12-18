@@ -211,10 +211,10 @@ PyPI and Cargo behind one URL per format.
   `VECTRA_STALE_ON_ERROR`; `VECTRA_PREPARED_CACHE_BYTES` for prepared npm metadata
 
 ### Verification performed
-- `cargo build`, `cargo check`, `cargo test` pass; 114 unit tests green
+- `cargo build`, `cargo check`, `cargo test` pass; 116 unit tests green
   (12 storage, GC, eviction and repair, 3 backup, 2 configuration, 7 upstream
-  resilience, 16 npm adapter and group resolution, 4 hosted npm publishing/group,
-  8 PyPI adapter, 3 hosted PyPI, 6 Cargo adapter, 3 hosted Cargo, 3 Go adapter,
+  resilience, 17 npm adapter and group resolution, 4 hosted npm publishing/group,
+  9 PyPI adapter, 3 hosted PyPI, 6 Cargo adapter, 3 hosted Cargo, 3 Go adapter,
   3 cache policy, 4 upstream network policy, 10 authentication, 12 repository,
   token and maintenance API, 1 observability, 9 admin UI) plus one gated npm CLI
   end-to-end test
@@ -341,6 +341,12 @@ PyPI and Cargo behind one URL per format.
   image itself was not built here: Docker Hub layer downloads stall on this
   machine (0 B after 100 s) and podman is sandboxed, so the Dockerfile awaits
   its first build in CI or on a deploy host
+- Stale-while-revalidate (2026-12-18, release, same data as the PyPI and
+  Cargo load test, index rows moved 600 s past their TTL, one binary with
+  `VECTRA_STALE_WHILE_REVALIDATE_SECONDS=0` against the default):
+  `cargo fetch` 14.0 s -> 4.18 s (the same as with fresh rows; 259 answers
+  `stale_revalidating`, then 259 background `revalidated`), `uv pip install`
+  of the ten-package set 1.70 s -> 0.85 s (35 pages)
 - Behind a simulated proxy (`VECTRA_TRUSTED_PROXIES=127.0.0.1`, limit 3):
   runner A got 401 three times and then 429, also with the right token and
   with a forged leftmost `X-Forwarded-For`, while runner B through the same

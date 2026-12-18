@@ -465,8 +465,8 @@ async fn load_project(
         format: "pypi",
         table: "pypi_project_cache",
         key_column: "project",
-        repository_id: &repo.id,
-        key: project,
+        repository_id: repo.id.clone(),
+        key: project.to_owned(),
         url,
         accept: Some(JSON_TYPE),
         policy: settings.cache,
@@ -736,14 +736,10 @@ mod tests {
         use axum::body::Body;
         use axum::http::Request;
         use http_body_util::BodyExt;
-        use std::sync::{atomic::{AtomicUsize, Ordering}, Arc};
+        use std::sync::atomic::Ordering;
         use tower::ServiceExt;
         // An "upstream" that only counts connections: a load that misses the row reaches it.
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = listener.local_addr().unwrap().port();
-        let connections = Arc::new(AtomicUsize::new(0));
-        let counter = connections.clone();
-        std::thread::spawn(move || for stream in listener.incoming() { drop(stream); counter.fetch_add(1, Ordering::SeqCst); });
+        let (port, connections) = crate::testing::counting_upstream(std::time::Duration::ZERO);
 
         let (_dir, state) = crate::testing::app_state(true).await;
         let index = format!("https://127.0.0.1:{port}/simple/");
@@ -766,6 +762,38 @@ mod tests {
         assert_eq!(body(app.clone().oneshot(get(JSON_TYPE)).await.unwrap()).await, json_first);
         assert_eq!(body(app.clone().oneshot(get(HTML_TYPE)).await.unwrap()).await, html_first);
         assert_eq!(connections.load(Ordering::SeqCst), 0, "a prepared hit loaded the project document");
+    }
+
+    #[tokio::test]
+    async fn stale_project_page_is_answered_at_once_and_revalidated_once() {
+        use axum::body::Body;
+        use axum::http::Request;
+        use std::{sync::atomic::Ordering, time::{Duration, Instant}};
+        use tower::ServiceExt;
+        let (port, connections) = crate::testing::counting_upstream(Duration::from_millis(400));
+        let (_dir, state) = crate::testing::app_state(true).await;
+        let index = format!("https://127.0.0.1:{port}/simple/");
+        for (id, name, window) in [("p", "pypi", 3600), ("strict", "strict", 0)] {
+            crate::testing::insert_repository(&state, id, name, "pypi", "proxy", &json!({
+                "upstream": {"url": index}, "cache": {"stale_on_error": false, "stale_while_revalidate_seconds": window}
+            })).await;
+            let document = json!({"meta": {"api-version": "1.0"}, "name": "demo", "files": [
+                {"filename": "demo-1.0.tar.gz", "url": format!("{index}demo/demo-1.0.tar.gz"), "hashes": {"sha256": "ab12"}}
+            ]});
+            sqlx::query("INSERT INTO pypi_project_cache (repository_id, project, document_json, expires_at) VALUES (?, 'demo', ?, strftime('%Y-%m-%dT%H:%M:%fZ','now','-60 seconds'))")
+                .bind(id).bind(document.to_string()).execute(&state.db).await.unwrap();
+        }
+        let app = crate::data_plane::router().with_state(state.clone());
+        let get = |name: &str| Request::builder().uri(format!("/pypi/{name}/simple/demo/")).header("accept", JSON_TYPE).body(Body::empty()).unwrap();
+
+        let started = Instant::now();
+        let responses = futures_util::future::join_all((0..20).map(|_| app.clone().oneshot(get("pypi")))).await;
+        assert!(responses.iter().all(|response| response.as_ref().unwrap().status() == StatusCode::OK));
+        assert!(started.elapsed() < Duration::from_millis(300), "stale answers waited for the upstream: {:?}", started.elapsed());
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(connections.load(Ordering::SeqCst), 1, "one background revalidation for twenty stale requests");
+
+        assert_eq!(app.clone().oneshot(get("strict")).await.unwrap().status(), StatusCode::BAD_GATEWAY);
     }
 
     #[tokio::test]

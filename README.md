@@ -379,6 +379,7 @@ the workflow keeps the archive as a workflow artifact instead. `vectra
 | `VECTRA_METADATA_MAX_BYTES` | `64MiB` | Default `metadata_max_bytes` for repositories |
 | `VECTRA_CLIENT_MAX_AGE_SECONDS` | `60` | Default `client_max_age_seconds` for repositories |
 | `VECTRA_STALE_ON_ERROR` | `true` | Default `stale_on_error` for repositories |
+| `VECTRA_STALE_WHILE_REVALIDATE_SECONDS` | `86400` | Default `stale_while_revalidate_seconds` for repositories |
 | `VECTRA_PREPARED_CACHE_BYTES` | `256MiB` | Memory for npm metadata kept ready to send |
 | `VECTRA_UPSTREAM_CONCURRENCY` | `32` | Concurrent requests per upstream `host:port` |
 | `VECTRA_UPSTREAM_RETRIES` | `2` | Extra attempts for transient upstream failures |
@@ -438,7 +439,8 @@ Tarball URLs in metadata are rewritten to absolute URLs pointing at Vectra. The 
 
 The repository `config.cache` object tunes the metadata cache. Each field it
 leaves out takes the server default from the `VECTRA_METADATA_*`,
-`VECTRA_CLIENT_MAX_AGE_SECONDS` and `VECTRA_STALE_ON_ERROR` variables, clamped
+`VECTRA_CLIENT_MAX_AGE_SECONDS`, `VECTRA_STALE_ON_ERROR` and
+`VECTRA_STALE_WHILE_REVALIDATE_SECONDS` variables, clamped
 to the same bounds:
 
 | Field | Default | Bounds |
@@ -447,7 +449,14 @@ to the same bounds:
 | `metadata_max_bytes` | `67108864` (64 MiB) | 1024–268435456 (256 MiB) |
 | `client_max_age_seconds` | `60` | 0–31536000 |
 | `stale_on_error` | `true` | boolean |
+| `stale_while_revalidate_seconds` | `86400` | 0–2592000 (30 days) |
 
+An index document (npm metadata, PyPI project page, Cargo sparse index file,
+Go list) that expired less than `stale_while_revalidate_seconds` ago is
+answered at once from the cache while one background task per document
+revalidates it, so clients that walk a dependency graph do not wait for the
+upstream level by level; `0` makes every expired document wait for its
+revalidation. Metrics count these answers as `result="stale_revalidating"`.
 Stale metadata is served after a transport failure or a 5xx response only when `stale_on_error` is enabled. Values are clamped when read from storage and rejected by the repository API when out of range. Tarball responses stay immutable (`max-age=31536000`) because their blob digest cannot change. Size and idle limits for cached files are described under [Proxy cache eviction](#proxy-cache-eviction).
 
 This is still not production-complete: the SSRF policy is IP-based without a per-upstream allowlist, resilience state is per process, and upstream tarball host policy is intentionally restrictive. Run `cargo check` and `cargo test` in an environment with stable Rust before deployment.

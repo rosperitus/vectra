@@ -102,6 +102,7 @@ fn cache_defaults() -> crate::cache::CachePolicy {
         metadata_max_bytes: env_optional("VECTRA_METADATA_MAX_BYTES").and_then(|value| parse_bytes(&value)),
         client_max_age_seconds: optional_u64("VECTRA_CLIENT_MAX_AGE_SECONDS"),
         stale_on_error: env_optional("VECTRA_STALE_ON_ERROR").map(|_| env_flag("VECTRA_STALE_ON_ERROR")),
+        stale_while_revalidate_seconds: optional_u64("VECTRA_STALE_WHILE_REVALIDATE_SECONDS"),
     };
     crate::cache::CachePolicy::with_defaults(&config, crate::cache::CachePolicy::default())
 }

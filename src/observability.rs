@@ -147,6 +147,9 @@ pub enum CacheResult {
     Revalidated,
     /// The upstream failed and an expired entry was served instead.
     Stale,
+    /// An expired entry within `stale_while_revalidate_seconds` was served at
+    /// once while a background task revalidates it.
+    StaleRevalidating,
 }
 
 pub fn record_cache(format: &'static str, kind: &'static str, result: CacheResult) {
@@ -155,6 +158,7 @@ pub fn record_cache(format: &'static str, kind: &'static str, result: CacheResul
         CacheResult::Miss => "miss",
         CacheResult::Revalidated => "revalidated",
         CacheResult::Stale => "stale",
+        CacheResult::StaleRevalidating => "stale_revalidating",
     };
     registry().cache_requests.with_label_values(&[format, kind, result]).inc();
 }

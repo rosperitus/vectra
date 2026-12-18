@@ -107,13 +107,13 @@ pub async fn dispatch(
                 format: "go",
                 table: "go_index_cache",
                 key_column: "path",
-                repository_id: &repository.id,
-                key: &path,
+                repository_id: repository.id.clone(),
+                key: path.clone(),
                 url,
                 accept: None,
                 policy: settings.cache,
             };
-            let accept_body = |body: &[u8]| {
+            let accept_body = move |body: &[u8]| {
                 let text = std::str::from_utf8(body).ok()?;
                 // `.info` and `@latest` must be JSON naming a version; `list` is text.
                 let json_ok = content_type != JSON

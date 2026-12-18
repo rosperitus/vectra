@@ -22,6 +22,21 @@ pub struct AppState {
     token_uses: Arc<StdMutex<std::collections::HashSet<String>>>,
     /// Limits concurrent npm metadata preparation (each can allocate hundreds of MB).
     pub npm_prepare: Arc<tokio::sync::Semaphore>,
+    /// Cache keys with a background revalidation in flight.
+    refreshing: Arc<StdMutex<std::collections::HashSet<String>>>,
+}
+
+/// Marks a background revalidation of one key as running; dropping it (also
+/// on panic) lets the next stale request start another.
+pub struct RefreshGuard {
+    refreshing: Arc<StdMutex<std::collections::HashSet<String>>>,
+    key: String,
+}
+
+impl Drop for RefreshGuard {
+    fn drop(&mut self) {
+        self.refreshing.lock().unwrap_or_else(|e| e.into_inner()).remove(&self.key);
+    }
 }
 
 impl AppState {
@@ -36,6 +51,12 @@ impl AppState {
         let lock = Arc::new(AsyncMutex::new(()));
         locks.insert(key.to_owned(), Arc::downgrade(&lock));
         lock
+    }
+
+    /// `Some` for the first caller while no revalidation of `key` is running.
+    pub fn start_refresh(&self, key: &str) -> Option<RefreshGuard> {
+        let inserted = self.refreshing.lock().unwrap_or_else(|e| e.into_inner()).insert(key.to_owned());
+        inserted.then(|| RefreshGuard { refreshing: self.refreshing.clone(), key: key.to_owned() })
     }
 
     pub fn note_token_use(&self, token_id: &str) {
@@ -117,6 +138,7 @@ impl AppState {
             cache_locks: Arc::new(StdMutex::new(HashMap::new())),
             token_uses: Arc::new(StdMutex::new(std::collections::HashSet::new())),
             npm_prepare: Arc::new(tokio::sync::Semaphore::new(2)),
+            refreshing: Arc::default(),
         })
     }
 }

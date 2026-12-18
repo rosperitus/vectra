@@ -75,7 +75,7 @@ impl MetadataVariant {
     }
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 struct RepositorySettings {
     upstream: reqwest::Url,
     cache: CachePolicy,
@@ -97,6 +97,8 @@ struct CachedMetadata {
     fresh: i64,
     /// Seconds until `expires_at`, zero once expired.
     fresh_seconds: f64,
+    /// Seconds since `expires_at`, zero while fresh.
+    stale_seconds: f64,
 }
 
 #[derive(Debug, FromRow)]
@@ -720,6 +722,54 @@ async fn load_metadata(
     state: &AppState, repo: &RepositoryRecord, settings: &RepositorySettings, package: &str,
     variant: MetadataVariant, search_all_variants: bool,
 ) -> Result<(String, Duration), StatusCode> {
+    // Without the per-key lock, which a revalidation holds while it waits for the upstream.
+    if let Some(cached) = read_metadata_row(state, repo, package, variant, search_all_variants).await? {
+        if cached.fresh == 1 {
+            record_cache("npm", "metadata", CacheResult::Hit);
+            return Ok((cached.metadata_json, Duration::from_secs_f64(cached.fresh_seconds)));
+        }
+        if within_revalidate_window(cached.stale_seconds, &settings.cache) {
+            let key = format!("npm:metadata:{}:{}:{}", repo.id, variant.as_str(), package);
+            if let Some(guard) = state.start_refresh(&key) {
+                let (state, repo, settings, package) = (state.clone(), repo.clone(), settings.clone(), package.to_owned());
+                tokio::spawn(async move {
+                    let _guard = guard;
+                    if let Err(status) = revalidate_metadata(&state, &repo, &settings, &package, variant, search_all_variants).await {
+                        tracing::warn!(%status, package, "background npm metadata revalidation failed");
+                    }
+                });
+            }
+            record_cache("npm", "metadata", CacheResult::StaleRevalidating);
+            return Ok((cached.metadata_json, STALE_SERVE_FOR));
+        }
+    }
+    revalidate_metadata(state, repo, settings, package, variant, search_all_variants).await
+}
+
+/// The cached row for `variant`; tarball lookups (`search_all_variants`) may
+/// reuse metadata cached under a different `Accept` variant.
+async fn read_metadata_row(
+    state: &AppState, repo: &RepositoryRecord, package: &str, variant: MetadataVariant, search_all_variants: bool,
+) -> Result<Option<CachedMetadata>, StatusCode> {
+    let cached = sqlx::query_as::<_, CachedMetadata>(&format!(
+        "SELECT variant, metadata_json, etag, last_modified, {FRESHNESS_COLUMNS} FROM npm_package_cache WHERE repository_id = ? AND package_name = ? AND variant = ?"
+    )).bind(&repo.id).bind(package).bind(variant.as_str()).fetch_optional(&state.db).await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    if cached.is_some() || !search_all_variants {
+        return Ok(cached);
+    }
+    sqlx::query_as::<_, CachedMetadata>(&format!(
+        "SELECT variant, metadata_json, etag, last_modified, {FRESHNESS_COLUMNS} FROM npm_package_cache WHERE repository_id = ? AND package_name = ? ORDER BY expires_at DESC LIMIT 1"
+    )).bind(&repo.id).bind(package).fetch_optional(&state.db).await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
+}
+
+/// The document after revalidating it upstream if it is not fresh, coalesced
+/// per key: whoever waited for the lock finds the refreshed row.
+async fn revalidate_metadata(
+    state: &AppState, repo: &RepositoryRecord, settings: &RepositorySettings, package: &str,
+    variant: MetadataVariant, search_all_variants: bool,
+) -> Result<(String, Duration), StatusCode> {
     let key = format!("npm:metadata:{}:{}:{}", repo.id, variant.as_str(), package);
     let lock = state.cache_lock(&key);
     let _guard = lock.lock().await;
@@ -728,19 +778,7 @@ async fn load_metadata(
     let expires = policy.expires_modifier();
     let fresh_for = Duration::from_secs(policy.metadata_ttl_seconds);
 
-    let cached = sqlx::query_as::<_, CachedMetadata>(
-        "SELECT variant, metadata_json, etag, last_modified, CASE WHEN expires_at > strftime('%Y-%m-%dT%H:%M:%fZ','now') THEN 1 ELSE 0 END AS fresh, MAX(0.0, (julianday(expires_at) - julianday('now')) * 86400.0) AS fresh_seconds FROM npm_package_cache WHERE repository_id = ? AND package_name = ? AND variant = ?"
-    ).bind(&repo.id).bind(package).bind(variant.as_str()).fetch_optional(&state.db).await
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-    // Tarball lookups may reuse metadata cached under a different Accept variant.
-    let cached = if cached.is_none() && search_all_variants {
-        sqlx::query_as::<_, CachedMetadata>(
-            "SELECT variant, metadata_json, etag, last_modified, CASE WHEN expires_at > strftime('%Y-%m-%dT%H:%M:%fZ','now') THEN 1 ELSE 0 END AS fresh, MAX(0.0, (julianday(expires_at) - julianday('now')) * 86400.0) AS fresh_seconds FROM npm_package_cache WHERE repository_id = ? AND package_name = ? ORDER BY expires_at DESC LIMIT 1"
-        ).bind(&repo.id).bind(package).fetch_optional(&state.db).await
-            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
-    } else {
-        cached
-    };
+    let cached = read_metadata_row(state, repo, package, variant, search_all_variants).await?;
     if let Some(value) = cached.as_ref().filter(|v| v.fresh == 1) {
         record_cache("npm", "metadata", CacheResult::Hit);
         return Ok((value.metadata_json.clone(), Duration::from_secs_f64(value.fresh_seconds)));
@@ -830,12 +868,13 @@ async fn read_capped(response: reqwest::Response, max: usize) -> Result<Vec<u8>,
 /// An upstream index document cached in `table`, which has the columns
 /// `repository_id`, `key_column`, `document_json`, `etag`, `last_modified`,
 /// `expires_at` and `updated_at`. `format` labels locks and metrics.
-pub(crate) struct IndexCache<'a> {
+#[derive(Clone)]
+pub(crate) struct IndexCache {
     pub(crate) format: &'static str,
     pub(crate) table: &'static str,
     pub(crate) key_column: &'static str,
-    pub(crate) repository_id: &'a str,
-    pub(crate) key: &'a str,
+    pub(crate) repository_id: String,
+    pub(crate) key: String,
     pub(crate) url: reqwest::Url,
     pub(crate) accept: Option<&'static str>,
     pub(crate) policy: CachePolicy,
@@ -848,7 +887,25 @@ struct CachedIndex {
     last_modified: Option<String>,
     fresh: i64,
     fresh_seconds: f64,
+    stale_seconds: f64,
 }
+
+/// How long a document answered stale-while-revalidating counts as fresh for
+/// what is built from it (prepared bodies), so a large document is rebuilt at
+/// most this often while its refresh runs.
+const STALE_SERVE_FOR: Duration = Duration::from_secs(5);
+
+/// Whether a row `stale_seconds` past its TTL may be answered at once while it
+/// is revalidated in the background.
+fn within_revalidate_window(stale_seconds: f64, policy: &CachePolicy) -> bool {
+    policy.stale_while_revalidate_seconds > 0 && stale_seconds <= policy.stale_while_revalidate_seconds as f64
+}
+
+/// SQL columns that say whether a cache row is fresh, for how much longer, or
+/// how long ago it expired.
+const FRESHNESS_COLUMNS: &str = "CASE WHEN expires_at > strftime('%Y-%m-%dT%H:%M:%fZ','now') THEN 1 ELSE 0 END AS fresh, \
+     MAX(0.0, (julianday(expires_at) - julianday('now')) * 86400.0) AS fresh_seconds, \
+     MAX(0.0, (julianday('now') - julianday(expires_at)) * 86400.0) AS stale_seconds";
 
 /// Returns the cached document when fresh; otherwise revalidates it with the
 /// stored `ETag` / `Last-Modified`, serving the stale copy on upstream failure
@@ -857,8 +914,8 @@ struct CachedIndex {
 /// misses for one key are coalesced.
 pub(crate) async fn load_index(
     state: &AppState,
-    cache: &IndexCache<'_>,
-    accept_body: impl Fn(&[u8]) -> Option<String>,
+    cache: &IndexCache,
+    accept_body: impl Fn(&[u8]) -> Option<String> + Send + 'static,
 ) -> Result<String, StatusCode> {
     load_index_fresh(state, cache, accept_body).await.map(|(document, _)| document)
 }
@@ -867,21 +924,54 @@ pub(crate) async fn load_index(
 /// a stale copy served after an upstream failure).
 pub(crate) async fn load_index_fresh(
     state: &AppState,
-    cache: &IndexCache<'_>,
+    cache: &IndexCache,
+    accept_body: impl Fn(&[u8]) -> Option<String> + Send + 'static,
+) -> Result<(String, Duration), StatusCode> {
+    // Without the per-key lock, which a revalidation holds while it waits for the upstream.
+    if let Some(cached) = read_index_row(state, cache).await? {
+        if cached.fresh == 1 {
+            record_cache(cache.format, "index", CacheResult::Hit);
+            return Ok((cached.document_json, Duration::from_secs_f64(cached.fresh_seconds)));
+        }
+        if within_revalidate_window(cached.stale_seconds, &cache.policy) {
+            let lock_key = format!("{}:index:{}:{}", cache.format, cache.repository_id, cache.key);
+            if let Some(guard) = state.start_refresh(&lock_key) {
+                let (state, cache) = (state.clone(), cache.clone());
+                tokio::spawn(async move {
+                    let _guard = guard;
+                    if let Err(status) = revalidate_index(&state, &cache, accept_body).await {
+                        tracing::warn!(%status, format = cache.format, key = %cache.key, "background index revalidation failed");
+                    }
+                });
+            }
+            record_cache(cache.format, "index", CacheResult::StaleRevalidating);
+            return Ok((cached.document_json, STALE_SERVE_FOR));
+        }
+    }
+    revalidate_index(state, cache, accept_body).await
+}
+
+async fn read_index_row(state: &AppState, cache: &IndexCache) -> Result<Option<CachedIndex>, StatusCode> {
+    sqlx::query_as::<_, CachedIndex>(&format!(
+        "SELECT document_json, etag, last_modified, {FRESHNESS_COLUMNS} FROM {} WHERE repository_id = ? AND {} = ?",
+        cache.table, cache.key_column
+    ))
+    .bind(&cache.repository_id).bind(&cache.key)
+    .fetch_optional(&state.db).await
+    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
+}
+
+/// The document after revalidating it upstream if it is not fresh, coalesced
+/// per key: whoever waited for the lock finds the refreshed row.
+async fn revalidate_index(
+    state: &AppState,
+    cache: &IndexCache,
     accept_body: impl Fn(&[u8]) -> Option<String>,
 ) -> Result<(String, Duration), StatusCode> {
-    let IndexCache { format, table, key_column, repository_id, key, ref url, accept, policy } = *cache;
+    let IndexCache { format, table, key_column, ref repository_id, ref key, ref url, accept, policy } = *cache;
     let lock = state.cache_lock(&format!("{format}:index:{repository_id}:{key}"));
     let _guard = lock.lock().await;
-    let cached = sqlx::query_as::<_, CachedIndex>(&format!(
-        "SELECT document_json, etag, last_modified, \
-         CASE WHEN expires_at > strftime('%Y-%m-%dT%H:%M:%fZ','now') THEN 1 ELSE 0 END AS fresh, \
-         MAX(0.0, (julianday(expires_at) - julianday('now')) * 86400.0) AS fresh_seconds \
-         FROM {table} WHERE repository_id = ? AND {key_column} = ?"
-    ))
-    .bind(repository_id).bind(key)
-    .fetch_optional(&state.db).await
-    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let cached = read_index_row(state, cache).await?;
     if let Some(cached) = cached.as_ref().filter(|cached| cached.fresh == 1) {
         record_cache(format, "index", CacheResult::Hit);
         return Ok((cached.document_json.clone(), Duration::from_secs_f64(cached.fresh_seconds)));
@@ -1507,14 +1597,10 @@ mod tests {
 
     #[tokio::test]
     async fn prepared_metadata_hit_does_not_load_the_package_document() {
-        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::atomic::Ordering;
         use tower::ServiceExt;
         // An "upstream" that only counts connections: any metadata load that misses the row reaches it.
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = listener.local_addr().unwrap().port();
-        let connections = Arc::new(AtomicUsize::new(0));
-        let counter = connections.clone();
-        std::thread::spawn(move || for stream in listener.incoming() { drop(stream); counter.fetch_add(1, Ordering::SeqCst); });
+        let (port, connections) = crate::testing::counting_upstream(Duration::ZERO);
 
         let (_dir, state) = crate::testing::app_state(true).await;
         let upstream = format!("https://127.0.0.1:{port}");
@@ -1529,6 +1615,36 @@ mod tests {
         sqlx::query("DELETE FROM npm_package_cache").execute(&state.db).await.unwrap();
         assert_eq!(app.clone().oneshot(get()).await.unwrap().status(), StatusCode::OK);
         assert_eq!(connections.load(Ordering::SeqCst), 0, "a prepared-cache hit loaded the package document");
+    }
+
+    #[tokio::test]
+    async fn stale_metadata_is_answered_at_once_and_revalidated_once_in_the_background() {
+        use std::sync::atomic::Ordering;
+        use tower::ServiceExt;
+        // The upstream holds each connection for a while and then fails it.
+        let (port, connections) = crate::testing::counting_upstream(Duration::from_millis(400));
+        let (_dir, state) = crate::testing::app_state(true).await;
+        let upstream = format!("https://127.0.0.1:{port}");
+        for (id, name, window) in [("p", "npmjs", 3600), ("strict", "strict", 0)] {
+            crate::testing::insert_repository(&state, id, name, "npm", "proxy", &serde_json::json!({
+                "upstream_url": upstream, "cache": {"stale_on_error": false, "stale_while_revalidate_seconds": window}
+            })).await;
+            sqlx::query("INSERT INTO npm_package_cache(repository_id, package_name, variant, metadata_json, expires_at) VALUES (?, 'pkg', 'default', ?, strftime('%Y-%m-%dT%H:%M:%fZ','now','-60 seconds'))")
+                .bind(id).bind(format!(r#"{{"name":"pkg","versions":{{"1.0.0":{{"dist":{{"tarball":"{upstream}/pkg/-/pkg-1.0.0.tgz"}}}}}}}}"#))
+                .execute(&state.db).await.unwrap();
+        }
+        let app = router().with_state(state.clone());
+        let get = |name: &str| Request::builder().uri(format!("/npm/{name}/pkg")).body(Body::empty()).unwrap();
+
+        let started = Instant::now();
+        let responses = futures_util::future::join_all((0..20).map(|_| app.clone().oneshot(get("npmjs")))).await;
+        assert!(responses.iter().all(|response| response.as_ref().unwrap().status() == StatusCode::OK));
+        assert!(started.elapsed() < Duration::from_millis(300), "stale answers waited for the upstream: {:?}", started.elapsed());
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(connections.load(Ordering::SeqCst), 1, "one background revalidation for twenty stale requests");
+
+        // Window 0: the request waits for the (failing) upstream, as before.
+        assert_eq!(app.clone().oneshot(get("strict")).await.unwrap().status(), StatusCode::BAD_GATEWAY);
     }
 
     #[tokio::test]

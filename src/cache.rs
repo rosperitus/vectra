@@ -9,6 +9,11 @@ pub const DEFAULT_METADATA_MAX_BYTES: u64 = 64 * 1024 * 1024;
 pub const MIN_METADATA_MAX_BYTES: u64 = 1024;
 pub const MAX_METADATA_MAX_BYTES: u64 = 256 * 1024 * 1024;
 
+/// How long past its TTL an index document is still answered at once while
+/// it is revalidated in the background (HTTP `stale-while-revalidate`).
+pub const DEFAULT_STALE_WHILE_REVALIDATE_SECONDS: u64 = 86_400;
+pub const MAX_STALE_WHILE_REVALIDATE_SECONDS: u64 = 30 * 86_400;
+
 pub const DEFAULT_CLIENT_MAX_AGE_SECONDS: u64 = 60;
 pub const MAX_CLIENT_MAX_AGE_SECONDS: u64 = 31_536_000;
 
@@ -18,6 +23,7 @@ pub struct CachePolicy {
     pub metadata_max_bytes: u64,
     pub client_max_age_seconds: u64,
     pub stale_on_error: bool,
+    pub stale_while_revalidate_seconds: u64,
 }
 
 /// Defaults set once at startup from the environment (`VECTRA_METADATA_TTL_SECONDS`
@@ -36,6 +42,7 @@ impl CachePolicy {
             metadata_max_bytes: DEFAULT_METADATA_MAX_BYTES,
             client_max_age_seconds: DEFAULT_CLIENT_MAX_AGE_SECONDS,
             stale_on_error: true,
+            stale_while_revalidate_seconds: DEFAULT_STALE_WHILE_REVALIDATE_SECONDS,
         }
     }
 }
@@ -54,6 +61,7 @@ pub struct CacheConfig {
     pub metadata_max_bytes: Option<u64>,
     pub client_max_age_seconds: Option<u64>,
     pub stale_on_error: Option<bool>,
+    pub stale_while_revalidate_seconds: Option<u64>,
 }
 
 impl CachePolicy {
@@ -77,6 +85,10 @@ impl CachePolicy {
                 .unwrap_or(defaults.client_max_age_seconds)
                 .min(MAX_CLIENT_MAX_AGE_SECONDS),
             stale_on_error: config.stale_on_error.unwrap_or(defaults.stale_on_error),
+            stale_while_revalidate_seconds: config
+                .stale_while_revalidate_seconds
+                .unwrap_or(defaults.stale_while_revalidate_seconds)
+                .min(MAX_STALE_WHILE_REVALIDATE_SECONDS),
         }
     }
 
@@ -135,6 +147,17 @@ pub fn validate_json(value: &Value) -> Result<(), String> {
         return Err("cache.stale_on_error must be a boolean".to_owned());
     }
 
+    if let Some(raw) = object.get("stale_while_revalidate_seconds")
+        && raw
+            .as_u64()
+            .filter(|value| *value <= MAX_STALE_WHILE_REVALIDATE_SECONDS)
+            .is_none()
+    {
+        return Err(format!(
+            "cache.stale_while_revalidate_seconds must be an integer between 0 and {MAX_STALE_WHILE_REVALIDATE_SECONDS}"
+        ));
+    }
+
     Ok(())
 }
 
@@ -150,6 +173,7 @@ mod tests {
         assert_eq!(policy.metadata_max_bytes, 64 * 1024 * 1024);
         assert_eq!(policy.client_max_age_seconds, 60);
         assert!(policy.stale_on_error);
+        assert_eq!(policy.stale_while_revalidate_seconds, 86_400);
         assert_eq!(policy.expires_modifier(), "+300 seconds");
     }
 
@@ -159,10 +183,12 @@ mod tests {
             "metadata_ttl_seconds": 30,
             "metadata_max_bytes": 2048,
             "client_max_age_seconds": 5,
-            "stale_on_error": false
+            "stale_on_error": false,
+            "stale_while_revalidate_seconds": 0
         }))
         .expect("cache config");
         let policy = CachePolicy::from_config(&config);
+        assert_eq!(policy.stale_while_revalidate_seconds, 0);
         assert_eq!(policy.metadata_ttl_seconds, 30);
         assert_eq!(policy.metadata_max_bytes, 2048);
         assert_eq!(policy.client_max_age_seconds, 5);
