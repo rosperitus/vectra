@@ -20,6 +20,8 @@ pub struct AppState {
     cache_locks: Arc<StdMutex<HashMap<String, Weak<AsyncMutex<()>>>>>,
     /// Token ids seen since last flush; batched into `last_used_at`.
     token_uses: Arc<StdMutex<std::collections::HashSet<String>>>,
+    /// Limits concurrent npm metadata preparation (each can allocate hundreds of MB).
+    pub npm_prepare: Arc<tokio::sync::Semaphore>,
 }
 
 impl AppState {
@@ -114,6 +116,7 @@ impl AppState {
             backup: Arc::default(),
             cache_locks: Arc::new(StdMutex::new(HashMap::new())),
             token_uses: Arc::new(StdMutex::new(std::collections::HashSet::new())),
+            npm_prepare: Arc::new(tokio::sync::Semaphore::new(2)),
         })
     }
 }

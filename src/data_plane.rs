@@ -478,9 +478,16 @@ async fn prepared_metadata(
     let (raw, fresh_for) = fetch.await?;
     let package = package.to_owned();
     let base = base.to_owned();
+    // Limit concurrent preparations: each one builds a full JSON Value tree + gzip buffer.
+    let _permit = state
+        .npm_prepare
+        .acquire()
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     let document = tokio::task::spawn_blocking(move || prepare_document(&raw, &package, &base, fresh_for))
         .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)??;
+    drop(_permit);
     let document = Arc::new(document);
     if !fresh_for.is_zero() {
         state.prepared.insert(key, document.clone());

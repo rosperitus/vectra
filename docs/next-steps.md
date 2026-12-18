@@ -41,8 +41,9 @@ for later mutations). Full npm access/org model is still out of scope.
 
 - Memory peak when preparing large npm documents (~470 MiB for `next`):
   rewrite tarball URLs while streaming the JSON (`serde_json` with a visitor, or
-  a byte-level scan for `"tarball":"…"`) instead of building a `Value` tree, or
-  limit how many documents are prepared at once with a semaphore.
+  a byte-level scan for `"tarball":"…"`) instead of building a `Value` tree.
+  A small semaphore now limits concurrent npm metadata preparations (mitigation,
+  not a full fix).
 - Cold path: stream a tarball to the client while it is being downloaded
   (tee to the client and the temporary blob file). Saves ~1.5 s for the largest
   `next` tarball on the first install only; touches the integrity-check path,
