@@ -48,7 +48,7 @@ impl AppState {
             return Ok(0);
         }
         let result = sqlx::query(
-            "UPDATE auth_tokens SET last_used_at = strftime('%Y-%m-%dT%H:%M:%fZ','now')              WHERE id IN (SELECT value FROM json_each(?))",
+            "UPDATE auth_tokens SET last_used_at = strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE id IN (SELECT value FROM json_each(?))",
         )
         .bind(serde_json::Value::from(ids.clone()).to_string())
         .execute(&self.db)

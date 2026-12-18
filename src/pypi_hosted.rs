@@ -78,12 +78,7 @@ async fn yank(state: &AppState, repository_id: &str, project: &str, filename: &s
 }
 
 async fn delete_file(state: &AppState, repository_id: &str, project: &str, filename: &str) -> Response<Body> {
-    let _digest = match file_digest(state, repository_id, project, filename).await {
-        Ok(Some(d)) => d,
-        Ok(None) => return response(StatusCode::NOT_FOUND, "file not found"),
-        Err(error) => return database_failure(error),
-    };
-    // Remove metadata row first; then drop blob reference best-effort.
+    // Rows like this one keep a blob alive; once none points at it, the collector reclaims it.
     let result = sqlx::query(
         "DELETE FROM pypi_hosted_files WHERE repository_id = ? AND project = ? AND filename = ?",
     )
@@ -118,7 +113,7 @@ pub(crate) async fn project_files(
     state: &AppState, repository_id: &str, project: &str,
 ) -> Result<Vec<Value>, sqlx::Error> {
     let rows = sqlx::query_as::<_, (String, String, Option<String>, i64, Option<String>)>(
-        "SELECT filename, digest, requires_python, yanked, yanked_reason FROM pypi_hosted_files          WHERE repository_id = ? AND project = ? ORDER BY uploaded_at, rowid",
+        "SELECT filename, digest, requires_python, yanked, yanked_reason FROM pypi_hosted_files WHERE repository_id = ? AND project = ? ORDER BY uploaded_at, rowid",
     )
     .bind(repository_id)
     .bind(project)
@@ -187,8 +182,6 @@ async fn download(
         }
     }
 }
-
-
 
 async fn upload(state: &AppState, repository_id: &str, repository_config: &str, request: Request) -> Response<Body> {
     let max_bytes = max_upload_bytes(repository_config);

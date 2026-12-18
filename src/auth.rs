@@ -180,7 +180,7 @@ pub async fn authorize_token(
     }
 
     let record = sqlx::query_as::<_, TokenRecord>(
-        "SELECT id, name, scope, repository_id FROM auth_tokens          WHERE token_hash = ? AND (expires_at IS NULL OR expires_at > strftime('%Y-%m-%dT%H:%M:%fZ','now'))",
+        "SELECT id, name, scope, repository_id FROM auth_tokens WHERE token_hash = ? AND (expires_at IS NULL OR expires_at > strftime('%Y-%m-%dT%H:%M:%fZ','now'))",
     )
     .bind(token_hash(token))
     .fetch_optional(&state.db)

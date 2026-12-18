@@ -143,34 +143,6 @@ fn parse_bytes(value: &str) -> Option<u64> {
     number.parse::<u64>().ok()?.checked_mul(1 << shift)
 }
 
-#[cfg(test)]
-mod tests {
-    use super::{parse_bytes, public_origin};
-
-    #[test]
-    fn public_url_is_an_origin() {
-        assert_eq!(public_origin("https://vectra.example.com").unwrap(), "https://vectra.example.com");
-        assert_eq!(public_origin("https://Vectra.Example.com:443/").unwrap(), "https://vectra.example.com");
-        assert_eq!(public_origin("http://10.0.0.5:8080/").unwrap(), "http://10.0.0.5:8080");
-        for bad in ["vectra.example.com", "ftp://vectra.example.com", "https://vectra.example.com/registry",
-                    "https://user:pw@vectra.example.com", "https://vectra.example.com/?a=1"] {
-            assert!(public_origin(bad).is_err(), "{bad}");
-        }
-    }
-
-    #[test]
-    fn parses_byte_sizes() {
-        assert_eq!(parse_bytes("1048576"), Some(1 << 20));
-        assert_eq!(parse_bytes("50G"), Some(50 << 30));
-        assert_eq!(parse_bytes("50GiB"), Some(50 << 30));
-        assert_eq!(parse_bytes("512 MB"), Some(512 << 20));
-        assert_eq!(parse_bytes("2t"), Some(2 << 40));
-        for bad in ["", "G", "1.5G", "10X", "-1", "99999999999T"] {
-            assert_eq!(parse_bytes(bad), None, "{bad}");
-        }
-    }
-}
-
 fn env_or(key: &str, default: &str) -> String {
     std::env::var(key).unwrap_or_else(|_| default.to_owned())
 }
@@ -202,4 +174,32 @@ fn env_u64(key: &str, default: u64) -> u64 {
         .ok()
         .and_then(|value| value.trim().parse().ok())
         .unwrap_or(default)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{parse_bytes, public_origin};
+
+    #[test]
+    fn public_url_is_an_origin() {
+        assert_eq!(public_origin("https://vectra.example.com").unwrap(), "https://vectra.example.com");
+        assert_eq!(public_origin("https://Vectra.Example.com:443/").unwrap(), "https://vectra.example.com");
+        assert_eq!(public_origin("http://10.0.0.5:8080/").unwrap(), "http://10.0.0.5:8080");
+        for bad in ["vectra.example.com", "ftp://vectra.example.com", "https://vectra.example.com/registry",
+                    "https://user:pw@vectra.example.com", "https://vectra.example.com/?a=1"] {
+            assert!(public_origin(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn parses_byte_sizes() {
+        assert_eq!(parse_bytes("1048576"), Some(1 << 20));
+        assert_eq!(parse_bytes("50G"), Some(50 << 30));
+        assert_eq!(parse_bytes("50GiB"), Some(50 << 30));
+        assert_eq!(parse_bytes("512 MB"), Some(512 << 20));
+        assert_eq!(parse_bytes("2t"), Some(2 << 40));
+        for bad in ["", "G", "1.5G", "10X", "-1", "99999999999T"] {
+            assert_eq!(parse_bytes(bad), None, "{bad}");
+        }
+    }
 }

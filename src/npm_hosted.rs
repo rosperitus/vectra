@@ -170,19 +170,16 @@ async fn owner_mutation(state: &AppState, repository_id: &str, package: &str, ac
             Err(error) => return database_failure(error),
         }
     }
-    if let Some(actor) = actor {
-        if !owners.is_empty() && !owners.iter().any(|(name, _)| name == actor) {
+    if let Some(actor) = actor
+        && !owners.is_empty() && !owners.iter().any(|(name, _)| name == actor) {
             return response(StatusCode::FORBIDDEN, format!("token '{actor}' is not an owner of package '{package}'"));
         }
-    }
     // Ensure actor remains/ becomes an owner when taking ownership of an ownerless package.
-    if owners.is_empty() {
-        if let Some(actor) = actor {
-            if !desired.iter().any(|(n, _)| n == actor) {
+    if owners.is_empty()
+        && let Some(actor) = actor
+            && !desired.iter().any(|(n, _)| n == actor) {
                 desired.push((actor.to_owned(), String::new()));
             }
-        }
-    }
 
     let mut tx = match state.db.begin().await {
         Ok(tx) => tx,
@@ -308,11 +305,10 @@ pub(crate) async fn dist_tags_dispatch(
         return response(StatusCode::NOT_IMPLEMENTED, "dist-tags are only supported for hosted npm repositories");
     }
 
-    if is_write {
-        if let Err(resp) = ensure_publish_allowed(state, &repository.id, &package, actor.as_deref()).await {
+    if is_write
+        && let Err(resp) = ensure_publish_allowed(state, &repository.id, &package, actor.as_deref()).await {
             return resp;
         }
-    }
 
     match (method, tag.as_deref()) {
         (&Method::GET | &Method::HEAD, None) => list_dist_tags(state, &repository.id, &package, headers, method).await,
@@ -432,13 +428,12 @@ fn urlencoding_decode(value: &str) -> String {
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
     while i < bytes.len() {
-        if bytes[i] == b'%' && i + 2 < bytes.len() {
-            if let (Some(h), Some(l)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2])) {
+        if bytes[i] == b'%' && i + 2 < bytes.len()
+            && let (Some(h), Some(l)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2])) {
                 out.push((h << 4) | l);
                 i += 3;
                 continue;
             }
-        }
         out.push(bytes[i]);
         i += 1;
     }
@@ -516,11 +511,10 @@ pub(crate) async fn render_packument(
     // expose maintainers on versions too (npm clients read either)
     if let Some(versions) = out.get_mut("versions").and_then(Value::as_object_mut) {
         for (_v, manifest) in versions.iter_mut() {
-            if let Some(obj) = manifest.as_object_mut() {
-                if !maintainers.is_empty() {
+            if let Some(obj) = manifest.as_object_mut()
+                && !maintainers.is_empty() {
                     obj.entry("maintainers".to_owned()).or_insert_with(|| Value::Array(maintainers.clone()));
                 }
-            }
         }
     }
     Ok(Some(out))
@@ -694,8 +688,8 @@ async fn publish(
         }
     }
     // First publish establishes ownership. Existing owner lists are preserved.
-    if let Some(actor) = actor {
-        if let Err(error) = sqlx::query(
+    if let Some(actor) = actor
+        && let Err(error) = sqlx::query(
             "INSERT OR IGNORE INTO npm_package_owners (repository_id, package_name, username, email) VALUES (?, ?, ?, '')",
         )
         .bind(repository_id)
@@ -706,7 +700,6 @@ async fn publish(
         {
             return database_failure(error);
         }
-    }
     if let Err(error) = tx.commit().await {
         return database_failure(error);
     }
