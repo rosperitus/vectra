@@ -7,6 +7,7 @@ mod cargo_hosted;
 mod config;
 mod data_plane;
 mod go;
+mod go_hosted;
 mod maintenance;
 mod net;
 mod npm_hosted;

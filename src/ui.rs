@@ -712,6 +712,32 @@ async fn repository_content(
                     rows.into_iter().map(|(p, f, d)| ContentRow { cols: vec![p, f, d] }).collect(),
                 )
             }
+            ("go", "hosted") => {
+                let filter = "repository_id = $1 AND (lower(module) LIKE lower($2) ESCAPE '\\' OR lower(version) LIKE lower($3) ESCAPE '\\')";
+                let total: i64 = sqlx::query_scalar(&format!("SELECT count(*) FROM go_hosted_versions WHERE {filter}"))
+                    .bind(&repository.id)
+                    .bind(&pattern)
+                    .bind(&pattern)
+                    .fetch_one(&state.db)
+                    .await?;
+                let rows = sqlx::query_as::<_, (String, String, String, String)>(&format!(
+                    "SELECT module, version, substr(digest, 1, 16), published_at FROM go_hosted_versions \
+                     WHERE {filter} ORDER BY published_at DESC, module, version LIMIT $4 OFFSET $5"
+                ))
+                .bind(&repository.id)
+                .bind(&pattern)
+                .bind(&pattern)
+                .bind(page.sql_limit())
+                .bind(i64::from(page.offset))
+                .fetch_all(&state.db)
+                .await?;
+                (
+                    "Uploaded versions",
+                    &["Module", "Version", "Digest", "Uploaded"][..],
+                    total,
+                    rows.into_iter().map(|(m, v, d, t)| ContentRow { cols: vec![m, v, d, t] }).collect(),
+                )
+            }
             ("go", "proxy") => {
                 let total: i64 = sqlx::query_scalar(
                     "SELECT count(*) FROM go_file_cache WHERE repository_id = $1 AND lower(path) LIKE lower($2) ESCAPE '\\'",

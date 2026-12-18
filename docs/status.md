@@ -3,7 +3,7 @@
 Living document: what is implemented, what is verified, and what comes next.
 Update it whenever a milestone lands.
 
-- Last updated: 2026-12-18 (PostgreSQL backend, S3-compatible storage)
+- Last updated: 2026-12-18 (PostgreSQL backend, S3-compatible storage, Go improvements)
 - Branch: `main`
 - Recent commits: group repositories, repository detail page in the admin UI,
   and hosted npm publishing (`npm publish`)
@@ -168,20 +168,31 @@ PyPI and Cargo behind one URL per format.
 - [x] Upstream defaults to crates.io; other registries set `download_url`
   (cargo `dl` template) and downloads stay on its host and port
 
-### Go Proxy (read-only GOPROXY, exactly one repository)
+### Go modules (proxy, hosted, group)
 - [x] `@v/list`, `@latest`, `.info`, `.mod`, `.zip` forwarded with the go
   command's case escaping, percent-encoded `!` included
 - [x] Mutable answers (`list`, `@latest`, branch `.info`) in the shared index
   cache; canonical-version files cached as blobs
-- [x] Upstream `404`/`410` answered as `404`; `sumdb` paths `404` so the go
-  command uses the checksum database directly
+- [x] Upstream `404`/`410` answered as `404`
+- [x] Named routes `/go/<repository>/...` (a name wins over a module path with
+  the same first segment; `sumdb` reserved); `/go/...` keeps the single-proxy
+  rule
+- [x] Checksum database through a proxy: `sumdb/sum.golang.org/supported`
+  answered locally, lookups and tiles fetched from `https://sum.golang.org/`
+  and cached as blobs, `latest` with the TTL; other names `404`
+- [x] Hosted modules: `PUT <module>/@v/<version>.zip` with a publish token;
+  prefix, path, duplicate and size checks, `go.mod` module directive must
+  match; immutable versions; `.info` time is the upload time
+- [x] Go groups: hosted members shadow proxies per module, `@v/list` merged,
+  files from the first member, checksum database from the first proxy
+- [x] Admin UI lists uploaded versions of a hosted Go repository
 
 ### Shared data plane
 - [x] `Authorization: Basic` with the token as password, for pip and go
 - [x] One index cache (`load_index`) and one upstream-to-blob download with
   optional SHA-256 check (`fetch_to_blob`) shared by PyPI, Cargo and Go
 
-### Group repositories (npm, PyPI, Cargo)
+### Group repositories (npm, PyPI, Cargo, Go)
 - [x] `kind: "group"` with `config.members`, an ordered list of repository ids
   of the same format; validated on create and update (existence, format, no
   nested groups, no duplicates, no self, at most 32)
@@ -224,12 +235,12 @@ PyPI and Cargo behind one URL per format.
   `VECTRA_STALE_ON_ERROR`; `VECTRA_PREPARED_CACHE_BYTES` for prepared npm metadata
 
 ### Verification performed
-- `cargo build`, `cargo check`, `cargo test` pass; 118 unit tests green,
+- `cargo build`, `cargo check`, `cargo test` pass; 120 unit tests green,
   on SQLite and on PostgreSQL (`VECTRA_TEST_POSTGRES_URL`), with blobs on the
   filesystem and in S3 (`VECTRA_TEST_S3_BUCKET`)
   (1 database connection settings, 1 S3 storage, 12 storage, GC, eviction and repair, 3 backup, 2 configuration, 7 upstream
   resilience, 17 npm adapter and group resolution, 4 hosted npm publishing/group,
-  9 PyPI adapter, 3 hosted PyPI, 6 Cargo adapter, 3 hosted Cargo, 3 Go adapter,
+  9 PyPI adapter, 3 hosted PyPI, 6 Cargo adapter, 3 hosted Cargo, 4 Go adapter and group, 1 hosted Go,
   3 cache policy, 4 upstream network policy, 10 authentication, 12 repository,
   token and maintenance API, 1 observability, 9 admin UI) plus one gated npm CLI
   end-to-end test
@@ -425,6 +436,27 @@ PyPI and Cargo behind one URL per format.
   JSON simple index; `.../unyank` cleared it; `DELETE .../admin/.../demo_lib-1.0.0.tar.gz`
   returned `204`, file download became `404`, index listed only wheel.
   `uv pip install --index-url ... demo-lib==1.0.0` installed the remaining wheel.
+- Go improvements (2026-12-18, go 1.25.5, release build, SQLite): 120 unit
+  tests pass on SQLite, PostgreSQL and with blobs in S3. Live, with a proxy
+  `gopub`, a hosted `gopriv` and a group `goall` (proxy first in the member
+  list): `go get github.com/google/uuid` through `/go/gopub/` with
+  `GOSUMDB=sum.golang.org` (`go get -x` shows `supported`, lookups and tiles
+  through Vectra and no request to `sum.golang.org`, also through the group and
+  with an empty `GOPATH`); two versions of `example.com/vectra/hello` made with
+  `git archive --prefix` and uploaded with curl (`201`, the same again `409`);
+  `go get example.com/vectra/hello@latest` through the group picks v1.1.0 from
+  the merged list, `go build` of a program using it and uuid runs, `go list -m
+  -versions` shows both; the unnamed `/go/` route still serves the single
+  proxy. With authentication on and TLS in front (socat): uploads `401`
+  without a token and `201` with a publish token; `go mod download` works with
+  the token in `GOPROXY` user info and with `.netrc` once its machine is
+  `127.0.0.1:18772` (host alone is not matched); plain HTTP is refused by the
+  go command. Found on the way: proxy.golang.org answers `404` to `/sumdb/`,
+  so lookups go to sum.golang.org itself, and `supported` must be answered
+  locally. Load (50 clients, 20 rounds over 11 cached module files):
+  6.2-6.3k req/s on `/go/`, 6.3-6.4k by name, 6.1k through the group, about
+  4.7 GiB/s, no errors; the extra name lookup of the unnamed route costs about
+  2%.
 - S3-compatible storage (2026-12-18, release build, SeaweedFS 4.58 S3 gateway in a
   local container, SQLite catalog): 118 unit tests pass with
   `VECTRA_TEST_S3_BUCKET` (also together with PostgreSQL), including an S3
@@ -580,7 +612,7 @@ PyPI and Cargo behind one URL per format.
 | Backup | The collection hold lives in the running process, so a restart clears it; snapshots are never pruned automatically, and blob bytes are copied by the operator; snapshots are SQLite-only (PostgreSQL: `pg_dump`) |
 | S3 storage | Audit downloads every object; GC and audit keep the bucket listing in memory; no move of existing local blobs into a bucket; redirect mode needs clients that can reach the bucket (and, for npm with auth, a bucket host name other than Vectra's); go not checked with authentication |
 | PostgreSQL | One node per database: per-key locks, the collection hold, limiters and background workers are per process; no SQLite-to-PostgreSQL data migration; list ordering follows the database collation |
-| Protocols | Go is proxy-only, does not proxy the checksum database and needs HTTPS for authenticated clients; Cargo hosted has publish and yank but no owners or search API and does not inspect `.crate` contents; the Cargo proxy does not read the upstream `config.json`; groups exist for npm, PyPI and Cargo but not Go; PyPI hosted supports upload, yank/unyank (with an optional reason), and admin delete but does not inspect uploaded metadata; the PyPI proxy has no PEP 658 metadata files or root project list, and the upstream must support PEP 691 JSON |
+| Protocols | Go hosted has no delete, retraction or `@latest` and checks zips less strictly than the go command, only sum.golang.org is proxied, and authenticated go clients need HTTPS; Cargo hosted has publish and yank but no owners or search API and does not inspect `.crate` contents; the Cargo proxy does not read the upstream `config.json`;  PyPI hosted supports upload, yank/unyank (with an optional reason), and admin delete but does not inspect uploaded metadata; the PyPI proxy has no PEP 658 metadata files or root project list, and the upstream must support PEP 691 JSON |
 | Groups | A cold group read queries every proxy member that is not shadowed by a hosted member, and the merged npm/PyPI/Cargo answer is not cached as one row; a package name in a hosted member hides the same name from proxies for every version; deleting a member leaves its id in the config, skipped at read time |
 | UI | No user accounts or CSRF tokens; the session cookie carries the admin token and HTMX is not used yet |
 | Auth limit | Keyed by the TCP peer or, behind `VECTRA_TRUSTED_PROXIES`, the `X-Forwarded-For` client (RFC 7239 `Forwarded` is not read); kept per process, so a restart resets the counters |
@@ -590,15 +622,15 @@ PyPI and Cargo behind one URL per format.
 ## Next steps
 
 The ordered plan, with approach, touch points and done criteria for each
-stage, is in [docs/next-steps.md](next-steps.md): Go improvements, several
-nodes, then the rest of production and scale.
+stage, is in [docs/next-steps.md](next-steps.md): several nodes, then the
+rest of production and scale.
 
 ## Phase map (from `docs/vectra-technical-specification.md`)
 
 | Phase | Scope | Status |
 |---|---|---|
 | 1 | Core infrastructure (server, router, storage, repos API, auth, metrics, logging, Docker) | Done except a shared cache engine across nodes |
-| 2 | npm / PyPI / Go / Cargo ecosystems | Proxies for all four, hosted npm, Cargo and PyPI and groups for npm/PyPI/Cargo done |
+| 2 | npm / PyPI / Go / Cargo ecosystems | Proxies, hosted repositories and groups for all four done |
 | 3 | Performance and reliability | Mostly done: coalescing, prepared gzip npm metadata, cache eviction, load generator and a measured run; no cross-node coordination |
 | 4 | Management and production hardening | Not started |
 | 5 | Maven, OCI, NuGet | Not started |

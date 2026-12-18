@@ -37,27 +37,7 @@ serve that goal come first.
   parallel there. An `errno -122` (EDQUOT) or an empty npm error log means the
   quota, not Vectra.
 
-## 1. Go improvements
-
-Why: Go is the least complete format: one unnamed proxy, no groups, no
-checksum database, no hosted modules.
-
-- Named routes `/go/<repository>/...`, like the other formats, so several Go
-  repositories can coexist; the unnamed route keeps its single-proxy rule.
-- Checksum database proxy (`<proxy>/sumdb/<name>/supported`, `/lookup/...`,
-  `/tile/...`): tiles and lookups are immutable and cached as blobs, `latest`
-  with a TTL; `GOSUMDB` verification then works without direct internet access.
-- Go groups: merge `@v/list`, first member wins for files.
-- Hosted Go modules: upload `.zip`/`.mod`/`.info` per version (immutable),
-  serve them through the same routes; check that `.zip` paths match the module.
-- Document what authenticated go clients need (credentials only over HTTPS,
-  `GONOSUMDB`/`GOPRIVATE` for hosted modules).
-
-Done when: `go mod download` and `go build` work through named, group and
-hosted repositories with `GOSUMDB` verification through Vectra, recorded in
-`docs/status.md`.
-
-## 2. Several nodes
+## 1. Several nodes
 
 Why: PostgreSQL and S3-compatible storage make shared state possible; this
 stage makes it correct.
@@ -79,7 +59,7 @@ parallel `npm ci`/`uv pip install` run with no duplicate upstream fetches per
 key beyond one per node, and GC on one node never deletes a blob the other is
 writing.
 
-## 3. Later
+## 2. Later
 
 - RBAC, user accounts, OIDC; audit log of admin actions.
 - OpenTelemetry tracing.

@@ -21,8 +21,9 @@ Initial Rust service scaffold for the Vectra package and artifact registry.
   caching and hosted repositories with `twine upload` / `uv publish`
 - Cargo sparse registries: a proxy with checksum-verified crate caching and
   hosted repositories with `cargo publish` and `cargo yank`
-- Read-only Go module proxy (`GOPROXY` protocol)
-- Group repositories for npm, PyPI and Cargo: one URL per format, host-first
+- Go modules (`GOPROXY` protocol): a proxy that also serves the checksum
+  database, and hosted repositories with zip uploads
+- Group repositories for npm, PyPI, Cargo and Go: one URL per format, host-first
   resolution and merged package metadata
 - Dockerfile and Docker Compose deployment with persistent `/data` volume
 
@@ -132,15 +133,16 @@ A `group` puts several repositories of one format behind a single URL:
 
 - `config.members` is an ordered list of repository ids of the group's own
   format. Members must exist, must not be groups and must not repeat; the list
-  is validated on create and update. Groups are not available for Go yet. The
-  admin UI creates a group from member names and edits the list in place.
+  is validated on create and update. The admin UI creates a group from member names and edits the list in place.
 - Reads consult hosted members first, then proxy members in the configured
   order. `versions`, `dist-tags` and `time` from every npm member that has the
   package are merged, keeping the first member's value on conflict; PyPI files
-  and Cargo index lines are merged the same way, by file name and `vers`. A
+  and Cargo index lines are merged the same way, by file name and `vers`, and Go
+  `@v/list` by version. A
   package name present in a hosted member is served from hosted members only,
   so a public package cannot shadow a private one with the same name.
-- The first member that has a tarball, distribution file or crate serves it; a
+- The first member that has a tarball, distribution file, crate or module file
+  serves it; a
   member answering `404` is passed over, and other failures are reported only
   when no member could serve.
 - Writes are refused with `405`: upload or publish to the hosted member
@@ -152,7 +154,8 @@ A `group` puts several repositories of one format behind a single URL:
   remaining members; the stale id is skipped.
 
 Address a group by name, exactly like any other repository:
-`/npm/<group>/...`, `/pypi/<group>/simple/...`, `/cargo/<group>/index/...`.
+`/npm/<group>/...`, `/pypi/<group>/simple/...`, `/cargo/<group>/index/...`,
+`/go/<group>/...`.
 Tarball, file, `dl` and `api` links stay below that prefix.
 
 ## Authentication and API tokens
@@ -636,28 +639,56 @@ CARGO_REGISTRIES_INTERNAL_TOKEN="Bearer vct_..." cargo yank --registry internal 
   served: whoever holds a publish token is trusted.
 - Proxy repositories refuse `publish` and `yank` with `405`.
 
-## Go Proxy (read-only GOPROXY)
+## Go modules
 
-`/go/` speaks the module proxy protocol for exactly one Go proxy repository:
+`/go/` speaks the module proxy protocol for the single Go proxy repository, as
+before; `/go/<repository>/` for any Go repository by name (proxy, hosted or
+group). A repository name wins over a module path that starts with the same
+segment, and `sumdb` is reserved.
 
 ```bash
-GOPROXY=http://127.0.0.1:8080/go go mod download
+GOPROXY=http://127.0.0.1:8080/go/go-all/ go build ./...
 ```
 
-- Without configuration the upstream is `https://proxy.golang.org/`; set
+- Proxy: without configuration the upstream is `https://proxy.golang.org/`; set
   `{"upstream":{"url":"https://goproxy.example/"}}` for another proxy. Paths
   keep the go command's case escaping (`!b` for `B`) and are forwarded as is.
-- `@v/list`, `@latest` and `.info` for a branch or other query change over time
-  and are cached with the `config.cache` TTL and revalidation. `.info`, `.mod`
-  and `.zip` of a canonical version (pseudo-versions included) are immutable
-  and cached as blobs.
-- Nothing is verified here: the go command checks modules against `go.sum` and
-  the checksum database. `/go/sumdb/...` answers `404`, so the go command
-  contacts `sum.golang.org` directly; set `GONOSUMDB`/`GOPRIVATE` for private
-  modules as usual.
+  `@v/list`, `@latest` and `.info` for a branch or other query change over
+  time and are cached with the `config.cache` TTL and revalidation. `.info`,
+  `.mod` and `.zip` of a canonical version (pseudo-versions included) are
+  immutable and cached as blobs.
+- Checksum database: a proxy answers `<prefix>/sumdb/sum.golang.org/supported`,
+  so the go command fetches lookups and tiles through Vectra (from
+  `https://sum.golang.org/`, cached forever; `latest` with the TTL) and clients
+  need no direct internet access for `GOSUMDB` verification. The data is signed
+  and checked by the go command. Other checksum databases answer `404` and the
+  go command contacts them itself.
+- Hosted: upload a module zip as the go command builds it, every file below
+  `<module>@<version>/` (case-escaped path in the URL), with a publish token:
+
+  ```bash
+  git archive --prefix=example.com/team/lib@v1.2.0/ -o lib.zip v1.2.0
+  curl -H "Authorization: Bearer $TOKEN" -T lib.zip \
+    https://vectra.example/go/go-internal/example.com/team/lib/@v/v1.2.0.zip
+  ```
+
+  Vectra checks the file paths (prefix, no `..`, no case-insensitive
+  duplicates, at most 500 MiB unpacked) and that `go.mod` declares this module;
+  without `go.mod` the `.mod` is `module <path>`. Versions are immutable
+  (`409`); the size limit is `config.max_publish_bytes` (32 MiB by default).
+  `.info` carries the upload time; `@latest` and branch queries answer `404`, so
+  the go command picks from `@v/list`. Mark hosted modules with
+  `GONOSUMDB=example.com/team` (not `GOPRIVATE`, which would also bypass the
+  proxy): the public checksum database does not know them.
+- Group: hosted members shadow proxy members for every module they have, so a
+  private module cannot be replaced by a public one of the same path. `@v/list`
+  merges the members that have the module; files come from the first member
+  that has them; the checksum database from the first proxy member. Uploads go
+  to the hosted repository itself.
 - With authentication on, the go command needs HTTPS in front of Vectra: it
-  refuses to send `.netrc` or `GOAUTH` credentials over plain HTTP. Put a
-  repository token in `.netrc` as the password for the Vectra host.
+  refuses to send credentials over plain HTTP. Put the token in the proxy URL
+  (`GOPROXY=https://x:$TOKEN@vectra.example/go/go-all/`) or in `.netrc` as the
+  password; with a non-default port the `.netrc` machine is `host:port`.
 - Upstream `404`/`410` are passed on as `404`, so `GOPROXY` lists such as
   `https://vectra.example/go,direct` fall through.
 

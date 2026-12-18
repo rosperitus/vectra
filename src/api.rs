@@ -707,7 +707,10 @@ fn validate_name(name: &str) -> Result<(), ApiError> {
 /// the single proxy of their format, so a repository by those names could never
 /// be reached at `/<format>/<name>/`.
 fn validate_reserved(name: &str, format: &str) -> Result<(), ApiError> {
-    if format == "cargo" && matches!(name, "index" | "api") || format == "pypi" && matches!(name, "simple" | "files") {
+    if format == "cargo" && matches!(name, "index" | "api")
+        || format == "pypi" && matches!(name, "simple" | "files")
+        || format == "go" && name == "sumdb"
+    {
         return Err(unprocessable(format!("'{name}' is reserved for {format} repositories")));
     }
     Ok(())
@@ -817,9 +820,6 @@ async fn validate_group(
             return Err(unprocessable("config.members is only valid for group repositories".to_owned()));
         }
         return Ok(());
-    }
-    if format == "go" {
-        return Err(unprocessable("Go repositories cannot be grouped yet".to_owned()));
     }
     if config.get("upstream").is_some() || config.get("upstream_url").is_some() {
         return Err(unprocessable("a group reads from its members; remove upstream".to_owned()));
@@ -999,7 +999,7 @@ mod tests {
     #[tokio::test]
     async fn cargo_route_names_are_reserved_and_publish_tokens_need_a_repository() {
         let (_dir, _state, app) = test_app().await;
-        for (name, format) in [("index", "cargo"), ("api", "cargo"), ("simple", "pypi"), ("files", "pypi")] {
+        for (name, format) in [("index", "cargo"), ("api", "cargo"), ("simple", "pypi"), ("files", "pypi"), ("sumdb", "go")] {
             let payload = json!({"name": name, "format": format, "kind": "hosted"});
             let (status, _) = send(&app, Method::POST, "/repositories", Some(payload)).await;
             assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{name}");
@@ -1492,7 +1492,6 @@ mod tests {
             json!({"name": "other-format", "format": "npm", "kind": "group", "config": {"members": [pypi_id]}}),
             json!({"name": "nested", "format": "npm", "kind": "group", "config": {"members": [group_id]}}),
             json!({"name": "dupe", "format": "npm", "kind": "group", "config": {"members": [proxy_id, proxy_id]}}),
-            json!({"name": "go-group", "format": "go", "kind": "group", "config": {"members": [proxy_id]}}),
             json!({"name": "upstream", "format": "npm", "kind": "group",
                    "config": {"members": [proxy_id], "upstream": {"url": "https://registry.npmjs.org"}}}),
             json!({"name": "not-a-group", "format": "npm", "kind": "proxy", "config": {"members": [proxy_id]}}),

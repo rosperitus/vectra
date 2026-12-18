@@ -118,7 +118,10 @@ pub fn router() -> Router<AppState> {
             "/pypi/{*path}",
             any(crate::pypi::dispatch).layer(axum::extract::DefaultBodyLimit::max(crate::pypi_hosted::MAX_UPLOAD_BYTES_CEILING)),
         )
-        .route("/go/{*path}", any(crate::go::dispatch))
+        .route(
+            "/go/{*path}",
+            any(crate::go::dispatch).layer(axum::extract::DefaultBodyLimit::max(crate::cargo_hosted::MAX_PUBLISH_BYTES_CEILING)),
+        )
         .route(
             "/cargo/{*path}",
             any(crate::cargo::dispatch).layer(axum::extract::DefaultBodyLimit::max(crate::cargo_hosted::MAX_PUBLISH_BYTES_CEILING)),
