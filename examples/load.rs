@@ -4,7 +4,12 @@
 //! ```text
 //! cargo run --release --example load -- <package-lock.json> <base-url> <token> \
 //!     [--clients 20] [--rounds 1] [--sockets 16] [--metadata]
+//! cargo run --release --example load -- <paths.txt> <base-url> <token> [--accept <type>] ...
 //! ```
+//!
+//! Any other format: give a text file with one request path per line (for
+//! example `/pypi/simple/requests/` or `/cargo/index/se/rd/serde`), taken from
+//! what a real client fetched, and the `Accept` header its client sends.
 //!
 //! Each client has its own connection pool and up to `--sockets` requests in
 //! flight (npm's default `maxsockets` is 15–16). By default a client fetches
@@ -27,11 +32,12 @@ struct Options {
     rounds: usize,
     sockets: usize,
     metadata: bool,
+    accept: Option<String>,
 }
 
 fn options() -> Result<Options, String> {
     let mut args = std::env::args().skip(1);
-    let usage = "usage: load <package-lock.json> <base-url> <token> [--clients N] [--rounds N] [--sockets N] [--metadata]";
+    let usage = "usage: load <package-lock.json | paths.txt> <base-url> <token> [--clients N] [--rounds N] [--sockets N] [--metadata] [--accept TYPE]";
     let (Some(lockfile), Some(base), Some(token)) = (args.next(), args.next(), args.next()) else {
         return Err(usage.to_owned());
     };
@@ -43,6 +49,7 @@ fn options() -> Result<Options, String> {
         rounds: 1,
         sockets: 16,
         metadata: false,
+        accept: None,
     };
     while let Some(flag) = args.next() {
         let mut number = || args.next().and_then(|value| value.parse().ok()).ok_or(usage.to_owned());
@@ -51,6 +58,7 @@ fn options() -> Result<Options, String> {
             "--rounds" => options.rounds = number()?,
             "--sockets" => options.sockets = number()?,
             "--metadata" => options.metadata = true,
+            "--accept" => options.accept = Some(args.next().ok_or(usage.to_owned())?),
             _ => return Err(usage.to_owned()),
         }
     }
@@ -86,11 +94,11 @@ struct Sample {
     ok: bool,
 }
 
-async fn fetch(client: &reqwest::Client, url: String, token: &str, metadata: bool) -> Sample {
+async fn fetch(client: &reqwest::Client, url: String, token: &str, accept: Option<&str>) -> Sample {
     let started = Instant::now();
     let mut request = client.get(&url).bearer_auth(token);
-    if metadata {
-        request = request.header("accept", "application/vnd.npm.install-v1+json");
+    if let Some(accept) = accept {
+        request = request.header("accept", accept);
     }
     let (ok, bytes) = match request.send().await {
         Ok(response) => {
@@ -111,17 +119,20 @@ async fn main() {
             std::process::exit(2);
         }
     };
-    let lockfile: serde_json::Value = std::fs::read(&options.lockfile)
-        .ok()
-        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-        .unwrap_or_else(|| panic!("cannot read {}", options.lockfile));
-    let paths = request_paths(&lockfile, options.metadata);
+    let text = std::fs::read_to_string(&options.lockfile).unwrap_or_else(|_| panic!("cannot read {}", options.lockfile));
+    let (paths, kind) = if options.lockfile.ends_with(".json") {
+        let lockfile: serde_json::Value = serde_json::from_str(&text).unwrap_or_else(|_| panic!("{} is not JSON", options.lockfile));
+        let kind = if options.metadata { "npm metadata" } else { "npm tarball" };
+        (request_paths(&lockfile, options.metadata), kind)
+    } else {
+        (text.lines().map(str::trim).filter(|line| !line.is_empty()).map(str::to_owned).collect(), "listed")
+    };
+    let accept = options.accept.clone().or_else(|| options.metadata.then(|| "application/vnd.npm.install-v1+json".to_owned()));
     println!(
-        "{} clients x {} rounds x {} {} requests, {} in flight per client",
+        "{} clients x {} rounds x {} {kind} requests, {} in flight per client",
         options.clients,
         options.rounds,
         paths.len(),
-        if options.metadata { "metadata" } else { "tarball" },
         options.sockets
     );
 
@@ -131,11 +142,11 @@ async fn main() {
         let urls: Vec<String> = (0..options.rounds)
             .flat_map(|_| paths.iter().map(|path| format!("{}{path}", options.base)))
             .collect();
-        let (token, metadata, sockets) = (options.token.clone(), options.metadata, options.sockets);
+        let (token, accept, sockets) = (options.token.clone(), accept.clone(), options.sockets);
         tokio::spawn(async move {
             let install_started = Instant::now();
             let samples: Vec<Sample> = stream::iter(urls)
-                .map(|url| fetch(&client, url, &token, metadata))
+                .map(|url| fetch(&client, url, &token, accept.as_deref()))
                 .buffer_unordered(sockets)
                 .collect()
                 .await;

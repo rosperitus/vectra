@@ -470,19 +470,37 @@ async fn prepared_metadata(
     fetch: impl std::future::Future<Output = Result<(String, Duration), StatusCode>>,
 ) -> Result<Arc<PreparedDocument>, StatusCode> {
     let key = format!("{repository_id}\n{}\n{package}\n{base}", variant.as_str());
+    let (package, base) = (package.to_owned(), base.to_owned());
+    prepared(state, ("npm", "metadata"), key, fetch, move |raw| npm_document_body(&raw, &package, &base)).await
+}
+
+/// The npm document as served: tarball URLs pointed at `base`.
+fn npm_document_body(raw: &str, package: &str, base: &str) -> Result<Vec<u8>, StatusCode> {
+    // Validate JSON without building a DOM tree, preserving BAD_GATEWAY on corrupt upstream/cache data.
+    serde_json::from_str::<serde::de::IgnoredAny>(raw).map_err(|_| StatusCode::BAD_GATEWAY)?;
+    Ok(rewrite_tarball_urls_in_json(raw, package, base).into_bytes())
+}
+
+/// A response body ready to send, from memory while it is fresh. On a miss
+/// (coalesced per `key`) `fetch` loads the source document with how long it
+/// stays fresh, and `build` turns it into the body on the blocking pool. A hit
+/// polls neither. `metric` is the `(format, kind)` recorded for hits.
+pub(crate) async fn prepared(
+    state: &AppState, metric: (&'static str, &'static str), key: String,
+    fetch: impl std::future::Future<Output = Result<(String, Duration), StatusCode>>,
+    build: impl FnOnce(String) -> Result<Vec<u8>, StatusCode> + Send + 'static,
+) -> Result<Arc<PreparedDocument>, StatusCode> {
     if let Some(document) = state.prepared.get(&key) {
-        record_cache("npm", "metadata", CacheResult::Hit);
+        record_cache(metric.0, metric.1, CacheResult::Hit);
         return Ok(document);
     }
-    let lock = state.cache_lock(&format!("npm:prepared:{key}"));
+    let lock = state.cache_lock(&format!("prepared:{key}"));
     let _guard = lock.lock().await;
     if let Some(document) = state.prepared.get(&key) {
-        record_cache("npm", "metadata", CacheResult::Hit);
+        record_cache(metric.0, metric.1, CacheResult::Hit);
         return Ok(document);
     }
     let (raw, fresh_for) = fetch.await?;
-    let package = package.to_owned();
-    let base = base.to_owned();
     // Limit concurrent preparations: each holds the raw document, its rewrite and gzip.
     // The permit moves into the blocking task so a cancelled request cannot release it early.
     let permit = state
@@ -493,7 +511,7 @@ async fn prepared_metadata(
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     let document = tokio::task::spawn_blocking(move || {
         let _permit = permit;
-        prepare_document(&raw, &package, &base, fresh_for)
+        PreparedDocument::from_body(build(raw)?, fresh_for)
     })
         .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)??;
@@ -504,20 +522,19 @@ async fn prepared_metadata(
     Ok(document)
 }
 
-fn prepare_document(raw: &str, package: &str, base: &str, fresh_for: Duration) -> Result<PreparedDocument, StatusCode> {
-    use std::io::Write;
-    // Validate JSON without building a DOM tree, preserving BAD_GATEWAY on corrupt upstream/cache data.
-    serde_json::from_str::<serde::de::IgnoredAny>(raw).map_err(|_| StatusCode::BAD_GATEWAY)?;
-    let body = rewrite_tarball_urls_in_json(raw, package, base).into_bytes();
-    let mut encoder = flate2::write::GzEncoder::new(Vec::with_capacity(body.len() / 8), flate2::Compression::default());
-    encoder.write_all(&body).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-    let gzip = encoder.finish().map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-    Ok(PreparedDocument {
-        digest: hex::encode(sha2::Sha256::digest(&body)),
-        body: body.into(),
-        gzip: gzip.into(),
-        fresh_until: Instant::now() + fresh_for,
-    })
+impl PreparedDocument {
+    fn from_body(body: Vec<u8>, fresh_for: Duration) -> Result<Self, StatusCode> {
+        use std::io::Write;
+        let mut encoder = flate2::write::GzEncoder::new(Vec::with_capacity(body.len() / 8), flate2::Compression::default());
+        encoder.write_all(&body).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        let gzip = encoder.finish().map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        Ok(Self {
+            digest: hex::encode(sha2::Sha256::digest(&body)),
+            body: body.into(),
+            gzip: gzip.into(),
+            fresh_until: Instant::now() + fresh_for,
+        })
+    }
 }
 
 /// Rewrites `"tarball":"..."` values without building a JSON DOM.
@@ -554,7 +571,7 @@ fn tarball_filename(url: &str) -> Option<String> {
 /// Sends a prepared document, gzip-encoded to clients that accept it. Each
 /// encoding has its own strong ETag; `If-None-Match` matches either, since
 /// both carry the same document.
-fn prepared_response(
+pub(crate) fn prepared_response(
     headers: &HeaderMap, method: &Method, content_type: &'static str, document: &PreparedDocument, max_age: u64,
 ) -> Response<Body> {
     let gzip = accepts_gzip(headers);
@@ -830,6 +847,7 @@ struct CachedIndex {
     etag: Option<String>,
     last_modified: Option<String>,
     fresh: i64,
+    fresh_seconds: f64,
 }
 
 /// Returns the cached document when fresh; otherwise revalidates it with the
@@ -842,12 +860,23 @@ pub(crate) async fn load_index(
     cache: &IndexCache<'_>,
     accept_body: impl Fn(&[u8]) -> Option<String>,
 ) -> Result<String, StatusCode> {
+    load_index_fresh(state, cache, accept_body).await.map(|(document, _)| document)
+}
+
+/// [`load_index`] that also says how long the document stays fresh (zero for
+/// a stale copy served after an upstream failure).
+pub(crate) async fn load_index_fresh(
+    state: &AppState,
+    cache: &IndexCache<'_>,
+    accept_body: impl Fn(&[u8]) -> Option<String>,
+) -> Result<(String, Duration), StatusCode> {
     let IndexCache { format, table, key_column, repository_id, key, ref url, accept, policy } = *cache;
     let lock = state.cache_lock(&format!("{format}:index:{repository_id}:{key}"));
     let _guard = lock.lock().await;
     let cached = sqlx::query_as::<_, CachedIndex>(&format!(
         "SELECT document_json, etag, last_modified, \
-         CASE WHEN expires_at > strftime('%Y-%m-%dT%H:%M:%fZ','now') THEN 1 ELSE 0 END AS fresh \
+         CASE WHEN expires_at > strftime('%Y-%m-%dT%H:%M:%fZ','now') THEN 1 ELSE 0 END AS fresh, \
+         MAX(0.0, (julianday(expires_at) - julianday('now')) * 86400.0) AS fresh_seconds \
          FROM {table} WHERE repository_id = ? AND {key_column} = ?"
     ))
     .bind(repository_id).bind(key)
@@ -855,7 +884,7 @@ pub(crate) async fn load_index(
     .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     if let Some(cached) = cached.as_ref().filter(|cached| cached.fresh == 1) {
         record_cache(format, "index", CacheResult::Hit);
-        return Ok(cached.document_json.clone());
+        return Ok((cached.document_json.clone(), Duration::from_secs_f64(cached.fresh_seconds)));
     }
 
     let etag = cached.as_ref().and_then(|cached| cached.etag.clone());
@@ -876,7 +905,7 @@ pub(crate) async fn load_index(
     let stale = |cached: Option<CachedIndex>, status: StatusCode| match cached {
         Some(cached) if policy.stale_on_error => {
             record_cache(format, "index", CacheResult::Stale);
-            Ok(cached.document_json)
+            Ok((cached.document_json, Duration::ZERO))
         }
         _ => Err(status),
     };
@@ -892,6 +921,7 @@ pub(crate) async fn load_index(
         }
     };
     let expires = policy.expires_modifier();
+    let fresh_for = Duration::from_secs(policy.metadata_ttl_seconds);
     match upstream.status() {
         StatusCode::NOT_MODIFIED => {
             let Some(cached) = cached else { return Err(StatusCode::BAD_GATEWAY) };
@@ -903,7 +933,7 @@ pub(crate) async fn load_index(
             .execute(&state.db).await
             .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
             record_cache(format, "index", CacheResult::Revalidated);
-            return Ok(cached.document_json);
+            return Ok((cached.document_json, fresh_for));
         }
         StatusCode::NOT_FOUND | StatusCode::GONE => return Err(StatusCode::NOT_FOUND),
         status if status.is_server_error() => return stale(cached, StatusCode::BAD_GATEWAY),
@@ -929,7 +959,7 @@ pub(crate) async fn load_index(
     .execute(&state.db).await
     .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     record_cache(format, "index", CacheResult::Miss);
-    Ok(document)
+    Ok((document, fresh_for))
 }
 
 /// Downloads `target` through the resilience layer into blob storage and
@@ -1248,7 +1278,7 @@ mod tests {
         assert!(!accepts_gzip(&with(header::ACCEPT_ENCODING, "identity")));
 
         let raw = r#"{"name":"demo","versions":{"1.0.0":{"dist":{"tarball":"https://registry.npmjs.org/demo/-/demo-1.0.0.tgz"}}}}"#;
-        let document = prepare_document(raw, "demo", "http://vectra:8080/npm", Duration::from_secs(60)).unwrap();
+        let document = PreparedDocument::from_body(npm_document_body(raw, "demo", "http://vectra:8080/npm").unwrap(), Duration::from_secs(60)).unwrap();
         let identity = String::from_utf8(document.body.to_vec()).unwrap();
         assert!(identity.contains("http://vectra:8080/npm/demo/-/demo-1.0.0.tgz"), "{identity}");
 
@@ -1368,8 +1398,8 @@ mod tests {
     }
 
     #[test]
-    fn prepare_document_rejects_invalid_json() {
-        let result = prepare_document("not json", "pkg", "http://localhost/npm", Duration::from_secs(1));
+    fn npm_document_body_rejects_invalid_json() {
+        let result = npm_document_body("not json", "pkg", "http://localhost/npm");
         assert!(matches!(result, Err(status) if status == StatusCode::BAD_GATEWAY));
     }
 

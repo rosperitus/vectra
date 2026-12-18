@@ -211,10 +211,10 @@ PyPI and Cargo behind one URL per format.
   `VECTRA_STALE_ON_ERROR`; `VECTRA_PREPARED_CACHE_BYTES` for prepared npm metadata
 
 ### Verification performed
-- `cargo build`, `cargo check`, `cargo test` pass; 113 unit tests green
+- `cargo build`, `cargo check`, `cargo test` pass; 114 unit tests green
   (12 storage, GC, eviction and repair, 3 backup, 2 configuration, 7 upstream
   resilience, 16 npm adapter and group resolution, 4 hosted npm publishing/group,
-  7 PyPI adapter, 3 hosted PyPI, 6 Cargo adapter, 3 hosted Cargo, 3 Go adapter,
+  8 PyPI adapter, 3 hosted PyPI, 6 Cargo adapter, 3 hosted Cargo, 3 Go adapter,
   3 cache policy, 4 upstream network policy, 10 authentication, 12 repository,
   token and maintenance API, 1 observability, 9 admin UI) plus one gated npm CLI
   end-to-end test
@@ -308,6 +308,28 @@ PyPI and Cargo behind one URL per format.
   Blobs are now memory-mapped (prefaulted, one blocking-pool trip per
   response) and written from the page cache; the peak RSS that
   `/usr/bin/time` reports (1.1 GB) is mapped page cache, not heap
+- PyPI and Cargo load test (2026-12-18, release, 50 runners x 3 rounds, path
+  lists from a real `uv pip install` of django, requests, pandas, numpy,
+  boto3, pytest, fastapi, sqlalchemy, pydantic, httpx (35 projects, 65 MB) and
+  a real `cargo fetch` of tokio, serde, serde_json, reqwest, clap, axum, sqlx,
+  tracing, anyhow (260 index files, 276 crates, 48 MB)):
+
+  | Scenario | Result |
+  |---|---|
+  | PyPI project pages (JSON), before | 421 req/s, 3.6 s per install, 41.6 s CPU, 1.5 GB |
+  | PyPI project pages (JSON), after | 4190 req/s, 0.26 s per install, 1.1 s CPU, 264 MB |
+  | PyPI files | 2261 req/s, 4.0 GB/s, 0.6 s per install |
+  | Cargo sparse index | 15973 req/s, 0.73 s per install |
+  | Cargo crates | 11432 req/s, 1.9 GB/s, 0.8 s per install |
+
+  PyPI project pages were read from SQLite, parsed and rewritten on every
+  request (`pydantic-core` is 10 MB); they now go through the npm prepared
+  cache (generalized to `data_plane::prepared`). Real clients through the warm
+  proxy: `uv pip install` of the same set 1.04 s (11.8 s through a cold one),
+  `pip install requests` 1.12 s. `cargo fetch` through the warm proxy: 4.2 s
+  while index rows are fresh, 14.0 s once they are past the 300 s TTL (each of
+  259 index files revalidated upstream in turn as cargo walks the graph),
+  against 11.2 s straight from crates.io
 - Behind a simulated proxy (`VECTRA_TRUSTED_PROXIES=127.0.0.1`, limit 3):
   runner A got 401 three times and then 429, also with the right token and
   with a forged leftmost `X-Forwarded-For`, while runner B through the same
@@ -501,7 +523,7 @@ streaming), then production and scale.
 | Phase | Scope | Status |
 |---|---|---|
 | 1 | Core infrastructure (server, router, storage, repos API, auth, metrics, logging, Docker) | Done except a shared cache engine across nodes |
-| 2 | npm / PyPI / Go / Cargo ecosystems | Proxies for all four, hosted Cargo and PyPI and groups for npm/PyPI/Cargo done; npm publishing pending |
+| 2 | npm / PyPI / Go / Cargo ecosystems | Proxies for all four, hosted npm, Cargo and PyPI and groups for npm/PyPI/Cargo done |
 | 3 | Performance and reliability | Mostly done: coalescing, prepared gzip npm metadata, cache eviction, load generator and a measured run; no cross-node coordination |
 | 4 | Management and production hardening | Not started |
 | 5 | Maven, OCI, NuGet | Not started |
@@ -524,6 +546,13 @@ server, and prints throughput and latency percentiles:
 cargo run --release --example load -- package-lock.json http://127.0.0.1:8080 <token> --clients 50
 cargo run --release --example load -- package-lock.json http://127.0.0.1:8080 <token> --clients 50 --metadata
 ```
+
+For other formats give a text file with one request path per line instead of
+the lock file, and the client's `Accept` with `--accept`. A realistic list comes
+from a real install through an empty Vectra: the rows of `pypi_project_cache`,
+`pypi_file_cache`, `cargo_index_cache` and `cargo_crate_cache` are what the
+client requested (`/pypi/simple/<project>/`, `/pypi/files/<project>/<file>`,
+`/cargo/index/<sparse path>`, `/cargo/api/v1/crates/<name>/<version>/download`).
 
 End-to-end npm check: run the `npm-proxy-smoke` skill
 (`.opencode/skills/npm-proxy-smoke/scripts/smoke.sh`) or follow the manual steps

@@ -22,7 +22,7 @@ use sqlx::FromRow;
 use crate::{
     cache::{CacheConfig, CachePolicy},
     data_plane::{
-        blob_response, document_response, fetch_to_blob, find_named, find_single_proxy, load_index, read_sources,
+        blob_response, document_response, fetch_to_blob, find_named, find_single_proxy, read_sources,
         request_base, response, IndexCache, RepositoryRecord,
     },
     net::ensure_allowed_host,
@@ -158,15 +158,24 @@ pub async fn dispatch(State(state): State<AppState>, request: Request) -> Respon
         }
     };
     match route {
-        Route::Project(project) => match load_project(&state, &repository, &settings, &project).await {
-            Ok(raw) => match serde_json::from_str::<Value>(&raw) {
-                Ok(document) => project_response(
-                    document, &project, &files_url, &headers, &method, settings.cache.client_max_age_seconds,
+        Route::Project(project) => {
+            // Served from a prepared body while the cached document is fresh: a large
+            // project (pydantic-core: 10 MB) is otherwise read, parsed and rewritten per request.
+            let content_type = negotiate(&headers);
+            let key = format!("pypi\n{}\n{project}\n{content_type}\n{files_url}", repository.id);
+            let fetch = load_project(&state, &repository, &settings, &project);
+            let (name, url) = (project.clone(), files_url.clone());
+            let build = move |raw: String| {
+                let document = serde_json::from_str::<Value>(&raw).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+                project_body(document, &name, &url, content_type)
+            };
+            match crate::data_plane::prepared(&state, ("pypi", "index"), key, fetch, build).await {
+                Ok(document) => crate::data_plane::prepared_response(
+                    &headers, &method, content_type, &document, settings.cache.client_max_age_seconds,
                 ),
-                Err(_) => response(StatusCode::INTERNAL_SERVER_ERROR, "cached project page is not valid JSON"),
-            },
-            Err(status) => response(status, "PyPI upstream request failed"),
-        },
+                Err(status) => response(status, "PyPI upstream request failed"),
+            }
+        }
         Route::File(project, filename) => {
             serve_file(&state, &repository, &settings, &project, &filename, &method).await
         }
@@ -223,20 +232,24 @@ fn route(method: &Method, path: &str, prefix: &str) -> Result<Route, Response<Bo
 /// A project page in the representation the client asked for. `document` is
 /// PEP 691 JSON; its file URLs are pointed at `files_url`.
 pub(crate) fn project_response(
-    mut document: Value, project: &str, files_url: &str, headers: &HeaderMap, method: &Method, max_age: u64,
+    document: Value, project: &str, files_url: &str, headers: &HeaderMap, method: &Method, max_age: u64,
 ) -> Response<Body> {
+    let content_type = negotiate(headers);
+    match project_body(document, project, files_url, content_type) {
+        Ok(bytes) => document_response(headers, method, content_type, bytes, max_age),
+        Err(status) => response(status, "project page serialization failed"),
+    }
+}
+
+/// The project page in `content_type` (from [`negotiate`]), file URLs pointed at `files_url`.
+fn project_body(mut document: Value, project: &str, files_url: &str, content_type: &str) -> Result<Vec<u8>, StatusCode> {
     let files = client_files(&document, project, files_url);
-    let (content_type, bytes) = match negotiate(headers) {
-        JSON_TYPE => {
-            document["files"] = Value::Array(files);
-            match serde_json::to_vec(&document) {
-                Ok(bytes) => (JSON_TYPE, bytes),
-                Err(_) => return response(StatusCode::INTERNAL_SERVER_ERROR, "project page serialization failed"),
-            }
-        }
-        html => (html, render_html(project, &files).into_bytes()),
-    };
-    document_response(headers, method, content_type, bytes, max_age)
+    if content_type == JSON_TYPE {
+        document["files"] = Value::Array(files);
+        serde_json::to_vec(&document).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
+    } else {
+        Ok(render_html(project, &files).into_bytes())
+    }
 }
 
 async fn serve_file(
@@ -258,7 +271,7 @@ async fn serve_file(
     }
 
     let raw = match load_project(state, repo, settings, project).await {
-        Ok(raw) => raw,
+        Ok((raw, _)) => raw,
         Err(status) => return response(status, "unable to load project page"),
     };
     let Ok(document) = serde_json::from_str::<Value>(&raw) else {
@@ -347,7 +360,7 @@ async fn group_project_page(
                 }
             };
             match load_project(state, source, &settings, project).await {
-                Ok(raw) => match serde_json::from_str::<Value>(&raw) {
+                Ok((raw, _)) => match serde_json::from_str::<Value>(&raw) {
                     Ok(document) => {
                         if let Some(items) = document["files"].as_array() {
                             push_unique(&mut files, items.iter().cloned());
@@ -446,7 +459,7 @@ fn database_failure(error: sqlx::Error) -> Response<Body> {
 /// index cache.
 async fn load_project(
     state: &AppState, repo: &RepositoryRecord, settings: &Settings, project: &str,
-) -> Result<String, StatusCode> {
+) -> Result<(String, std::time::Duration), StatusCode> {
     let url = settings.index.join(&format!("{project}/")).map_err(|_| StatusCode::BAD_REQUEST)?;
     let cache = IndexCache {
         format: "pypi",
@@ -458,7 +471,7 @@ async fn load_project(
         accept: Some(JSON_TYPE),
         policy: settings.cache,
     };
-    load_index(state, &cache, |body| {
+    crate::data_plane::load_index_fresh(state, &cache, |body| {
         let document: Value = serde_json::from_slice(body).ok()?;
         document.get("files").is_some_and(Value::is_array).then(|| serde_json::to_string(&document).ok())?
     })
@@ -716,6 +729,43 @@ mod tests {
         );
         assert_eq!(with_accept("application/vnd.pypi.simple.v1+html"), HTML_TYPE);
         assert_eq!(negotiate(&HeaderMap::new()), "text/html; charset=utf-8");
+    }
+
+    #[tokio::test]
+    async fn proxy_project_page_hit_does_not_load_the_document() {
+        use axum::body::Body;
+        use axum::http::Request;
+        use http_body_util::BodyExt;
+        use std::sync::{atomic::{AtomicUsize, Ordering}, Arc};
+        use tower::ServiceExt;
+        // An "upstream" that only counts connections: a load that misses the row reaches it.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let connections = Arc::new(AtomicUsize::new(0));
+        let counter = connections.clone();
+        std::thread::spawn(move || for stream in listener.incoming() { drop(stream); counter.fetch_add(1, Ordering::SeqCst); });
+
+        let (_dir, state) = crate::testing::app_state(true).await;
+        let index = format!("https://127.0.0.1:{port}/simple/");
+        crate::testing::insert_repository(&state, "p", "pypi", "pypi", "proxy", &json!({"upstream": {"url": index}})).await;
+        let document = json!({"meta": {"api-version": "1.0"}, "name": "demo", "files": [
+            {"filename": "demo-1.0.tar.gz", "url": format!("{index}demo/demo-1.0.tar.gz"), "hashes": {"sha256": "ab12"}}
+        ]});
+        sqlx::query("INSERT INTO pypi_project_cache (repository_id, project, document_json, expires_at) VALUES ('p', 'demo', ?, strftime('%Y-%m-%dT%H:%M:%fZ','now','+1 hour'))")
+            .bind(document.to_string()).execute(&state.db).await.unwrap();
+        let app = crate::data_plane::router().with_state(state.clone());
+        let get = |accept: &str| Request::builder().uri("/pypi/simple/demo/").header("accept", accept).body(Body::empty()).unwrap();
+        let body = |response: Response<Body>| async move { String::from_utf8(response.into_body().collect().await.unwrap().to_bytes().to_vec()).unwrap() };
+
+        let json_first = body(app.clone().oneshot(get(JSON_TYPE)).await.unwrap()).await;
+        let html_first = body(app.clone().oneshot(get(HTML_TYPE)).await.unwrap()).await;
+        assert!(json_first.contains("/pypi/files/demo/demo-1.0.tar.gz"), "{json_first}");
+        assert!(html_first.contains("<a href="), "{html_first}");
+        // Without the row, loading the page would go upstream; prepared hits must not, per representation.
+        sqlx::query("DELETE FROM pypi_project_cache").execute(&state.db).await.unwrap();
+        assert_eq!(body(app.clone().oneshot(get(JSON_TYPE)).await.unwrap()).await, json_first);
+        assert_eq!(body(app.clone().oneshot(get(HTML_TYPE)).await.unwrap()).await, html_first);
+        assert_eq!(connections.load(Ordering::SeqCst), 0, "a prepared hit loaded the project document");
     }
 
     #[tokio::test]

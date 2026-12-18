@@ -29,17 +29,29 @@ serve that goal come first.
   parallel there. An `errno -122` (EDQUOT) or an empty npm error log means the
   quota, not Vectra.
 
-## 1. npm publishing follow-ups
+## 1. Serve stale index documents while revalidating
 
-`npm publish`, `npm dist-tag add/rm/ls`, `npm deprecate`/undeprecate are
-implemented for hosted npm repositories; `npm unpublish` is refused (versions
-are immutable). Owner/access management is implemented minimally: token-name
-based package owners (first publish claims ownership; owner or admin required
-for later mutations). Full npm access/org model is still out of scope.
+Index documents (npm metadata, PyPI project pages, Cargo sparse index, Go
+lists) are fresh for `metadata_ttl_seconds` (300 s by default). After that the
+next request waits for an upstream revalidation, and clients that walk a
+dependency graph do so one level at a time: a `cargo fetch` of tokio, axum,
+sqlx and friends takes 4.2 s through a warm Vectra while rows are fresh and
+14.0 s once they have expired (11.2 s straight from crates.io), because 259
+index files are revalidated in turn. CI runs further apart than the TTL pay
+this every time; `npm ci` does not (it reads tarballs only).
 
-## 2. Smaller CI-relevant items
+Approach: when a row is stale but within a grace window, answer from it at
+once and revalidate in the background (one task per key, under the existing
+per-key lock), as HTTP `stale-while-revalidate` does. Measure with
+`cargo fetch` and `uv pip install` after the TTL, before and after.
 
-- (none currently; pick next CI-relevant bottleneck from real measurements)
+## 2. Smaller items
+
+- npm package owners are keyed by token name: a new token with a deleted
+  token's name inherits its packages, and two concurrent first publishes can
+  both claim a package. Key owners by token id; claim in one transaction.
+- PyPI yank takes no reason (`yanked_reason` is always empty).
+- The full npm access/org model is out of scope.
 
 ## 3. Production and scale (later)
 

@@ -451,8 +451,11 @@ and `config.cache` settings as npm apply.
   the document is cached as is and revalidated with `ETag` / `Last-Modified`.
 - Clients get PEP 691 JSON when their `Accept` lists it (pip and uv do) and a
   PEP 503 HTML page otherwise, with `#sha256=` fragments,
-  `data-requires-python` and `data-yanked`. Responses carry `Vary: Accept` and
-  an `ETag`.
+  `data-requires-python` and `data-yanked`. Proxy pages are kept ready to
+  send in memory (the same budget as npm documents) while the cached document
+  is fresh, gzip-compressed for clients that accept it (`pydantic-core`: 955 KB
+  instead of 10 MB), with `Vary: Accept, Accept-Encoding` and a per-encoding
+  `ETag`.
 - Names are normalized per PEP 503; any other spelling, or a missing trailing
   slash, gets `301` to the canonical URL.
 - File URLs point at Vectra. A file is cached only when its SHA-256 matches
