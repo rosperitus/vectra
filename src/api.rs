@@ -88,15 +88,7 @@ fn database_error(error: sqlx::Error, context: &'static str) -> ApiError {
 }
 
 fn is_unique_violation(error: &sqlx::Error) -> bool {
-    match error {
-        sqlx::Error::Database(database) => {
-            if matches!(database.code().as_deref(), Some("1555") | Some("2067")) {
-                return true;
-            }
-            database.message().contains("UNIQUE constraint failed")
-        }
-        _ => false,
-    }
+    matches!(error, sqlx::Error::Database(database) if database.is_unique_violation())
 }
 
 #[derive(Deserialize)]
@@ -160,7 +152,7 @@ impl ListQuery {
 
     /// SQLite treats a negative `LIMIT` as unbounded.
     pub(crate) fn sql_limit(&self) -> i64 {
-        self.limit.map_or(-1, i64::from)
+        self.limit.map_or(i64::MAX, i64::from)
     }
 }
 
@@ -191,7 +183,7 @@ async fn fetch_repository(
     id: &str,
 ) -> Result<Option<RepositoryRow>, ApiError> {
     sqlx::query_as::<_, RepositoryRow>(
-        "SELECT id, name, format, kind, config, created_at FROM repositories WHERE id = ?",
+        "SELECT id, name, format, kind, config, created_at FROM repositories WHERE id = $1",
     )
     .bind(id)
     .fetch_optional(&state.db)
@@ -213,15 +205,15 @@ pub(crate) async fn load_repositories(
     let pattern = query.pattern();
     let rows = sqlx::query_as::<_, RepositoryRow>(
         "SELECT id, name, format, kind, config, created_at FROM repositories \
-         WHERE name LIKE ? ESCAPE '\\' ORDER BY name LIMIT ? OFFSET ?",
+         WHERE lower(name) LIKE lower($1) ESCAPE '\\' ORDER BY name LIMIT $2 OFFSET $3",
     )
     .bind(&pattern)
     .bind(query.sql_limit())
-    .bind(query.offset)
+    .bind(i64::from(query.offset))
     .fetch_all(&state.db)
     .await
     .map_err(|error| database_error(error, "failed to list repositories"))?;
-    let total = sqlx::query_scalar("SELECT count(*) FROM repositories WHERE name LIKE ? ESCAPE '\\'")
+    let total = sqlx::query_scalar("SELECT count(*) FROM repositories WHERE lower(name) LIKE lower($1) ESCAPE '\\'")
         .bind(&pattern)
         .fetch_one(&state.db)
         .await
@@ -260,7 +252,7 @@ pub(crate) async fn insert_repository(
         .map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "config serialization failed"))?;
 
     let result = sqlx::query(
-        "INSERT INTO repositories (id, name, format, kind, config) VALUES (?, ?, ?, ?, ?)",
+        "INSERT INTO repositories (id, name, format, kind, config) VALUES ($1, $2, $3, $4, $5)",
     )
     .bind(&id)
     .bind(name)
@@ -347,7 +339,7 @@ async fn apply_update(
         .map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "config serialization failed"))?;
 
     let result = sqlx::query(
-        "UPDATE repositories SET name = ?, format = ?, kind = ?, config = ? WHERE id = ?",
+        "UPDATE repositories SET name = $1, format = $2, kind = $3, config = $4 WHERE id = $5",
     )
     .bind(name.trim())
     .bind(&format)
@@ -380,7 +372,7 @@ async fn delete_repository(
 }
 
 pub(crate) async fn remove_repository(state: &AppState, id: &str) -> Result<(), ApiError> {
-    let result = sqlx::query("DELETE FROM repositories WHERE id = ?")
+    let result = sqlx::query("DELETE FROM repositories WHERE id = $1")
         .bind(id)
         .execute(&state.db)
         .await
@@ -449,7 +441,7 @@ async fn normalize_expires_at(state: &AppState, value: Option<&str>) -> Result<O
         return Err(invalid());
     }
     let value = if b.len() == 10 { format!("{value}T23:59:59Z") } else { value.to_owned() };
-    let normalized: Option<String> = sqlx::query_scalar("SELECT strftime('%Y-%m-%dT%H:%M:%fZ', ?)")
+    let normalized: Option<String> = sqlx::query_scalar("SELECT strftime('%Y-%m-%dT%H:%M:%fZ', $1)")
         .bind(&value)
         .fetch_one(&state.db)
         .await
@@ -461,15 +453,15 @@ pub(crate) async fn load_tokens(state: &AppState, query: &ListQuery) -> Result<P
     let pattern = query.pattern();
     let items = sqlx::query_as::<_, TokenRow>(
         "SELECT id, name, scope, repository_id, created_at, expires_at, last_used_at FROM auth_tokens \
-         WHERE name LIKE ? ESCAPE '\\' ORDER BY name LIMIT ? OFFSET ?",
+         WHERE lower(name) LIKE lower($1) ESCAPE '\\' ORDER BY name LIMIT $2 OFFSET $3",
     )
     .bind(&pattern)
     .bind(query.sql_limit())
-    .bind(query.offset)
+    .bind(i64::from(query.offset))
     .fetch_all(&state.db)
     .await
     .map_err(|error| database_error(error, "failed to list tokens"))?;
-    let total = sqlx::query_scalar("SELECT count(*) FROM auth_tokens WHERE name LIKE ? ESCAPE '\\'")
+    let total = sqlx::query_scalar("SELECT count(*) FROM auth_tokens WHERE lower(name) LIKE lower($1) ESCAPE '\\'")
         .bind(&pattern)
         .fetch_one(&state.db)
         .await
@@ -508,7 +500,7 @@ pub(crate) async fn insert_token(state: &AppState, input: CreateToken) -> Result
                 .repository_id
                 .ok_or_else(|| unprocessable(format!("{scope} scope requires repository_id")))?;
             let exists: i64 =
-                sqlx::query_scalar("SELECT count(*) FROM repositories WHERE id = ?")
+                sqlx::query_scalar("SELECT count(*) FROM repositories WHERE id = $1")
                     .bind(&repository_id)
                     .fetch_one(&state.db)
                     .await
@@ -533,7 +525,7 @@ pub(crate) async fn insert_token(state: &AppState, input: CreateToken) -> Result
     let id = uuid::Uuid::new_v4().to_string();
     let secret = generate_token();
     let result = sqlx::query(
-        "INSERT INTO auth_tokens (id, name, token_hash, scope, repository_id, expires_at) VALUES (?, ?, ?, ?, ?, ?)",
+        "INSERT INTO auth_tokens (id, name, token_hash, scope, repository_id, expires_at) VALUES ($1, $2, $3, $4, $5, $6)",
     )
     .bind(&id)
     .bind(name)
@@ -554,7 +546,7 @@ pub(crate) async fn insert_token(state: &AppState, input: CreateToken) -> Result
     crate::auth::mark_enabled(state);
 
     let row = sqlx::query_as::<_, TokenRow>(
-        "SELECT id, name, scope, repository_id, created_at, expires_at, last_used_at FROM auth_tokens WHERE id = ?",
+        "SELECT id, name, scope, repository_id, created_at, expires_at, last_used_at FROM auth_tokens WHERE id = $1",
     )
     .bind(&id)
     .fetch_one(&state.db)
@@ -572,7 +564,7 @@ async fn delete_token(
 }
 
 pub(crate) async fn remove_token(state: &AppState, id: &str) -> Result<(), ApiError> {
-    let result = sqlx::query("DELETE FROM auth_tokens WHERE id = ?")
+    let result = sqlx::query("DELETE FROM auth_tokens WHERE id = $1")
         .bind(id)
         .execute(&state.db)
         .await
@@ -591,7 +583,7 @@ async fn rotate_token(
 }
 
 pub(crate) async fn rotate_token_inner(state: &AppState, id: &str) -> Result<CreatedToken, ApiError> {
-    let exists: Option<String> = sqlx::query_scalar("SELECT id FROM auth_tokens WHERE id = ?")
+    let exists: Option<String> = sqlx::query_scalar("SELECT id FROM auth_tokens WHERE id = $1")
         .bind(id)
         .fetch_optional(&state.db)
         .await
@@ -600,14 +592,14 @@ pub(crate) async fn rotate_token_inner(state: &AppState, id: &str) -> Result<Cre
         return Err(api_error(StatusCode::NOT_FOUND, "token not found"));
     }
     let secret = generate_token();
-    sqlx::query("UPDATE auth_tokens SET token_hash = ?, last_used_at = NULL WHERE id = ?")
+    sqlx::query("UPDATE auth_tokens SET token_hash = $1, last_used_at = NULL WHERE id = $2")
         .bind(crate::auth::token_hash(&secret))
         .bind(id)
         .execute(&state.db)
         .await
         .map_err(|error| database_error(error, "failed to rotate token"))?;
     let row = sqlx::query_as::<_, TokenRow>(
-        "SELECT id, name, scope, repository_id, created_at, expires_at, last_used_at FROM auth_tokens WHERE id = ?",
+        "SELECT id, name, scope, repository_id, created_at, expires_at, last_used_at FROM auth_tokens WHERE id = $1",
     )
     .bind(id)
     .fetch_one(&state.db)
@@ -663,9 +655,12 @@ async fn run_backup(
     crate::backup::snapshot(&state, None, params.hold_seconds)
         .await
         .map(Json)
-        .map_err(|error| {
-            tracing::error!(%error, "database backup failed");
-            api_error(StatusCode::INTERNAL_SERVER_ERROR, "database backup failed")
+        .map_err(|error| match error {
+            crate::backup::BackupError::Unsupported => api_error(StatusCode::NOT_IMPLEMENTED, error.to_string()),
+            error => {
+                tracing::error!(%error, "database backup failed");
+                api_error(StatusCode::INTERNAL_SERVER_ERROR, "database backup failed")
+            }
         })
 }
 
@@ -859,7 +854,7 @@ async fn validate_group(
         ids.push(member);
     }
     for member in ids {
-        let row = sqlx::query_as::<_, (String, String)>("SELECT format, kind FROM repositories WHERE id = ?")
+        let row = sqlx::query_as::<_, (String, String)>("SELECT format, kind FROM repositories WHERE id = $1")
             .bind(member)
             .fetch_optional(&state.db)
             .await
@@ -1379,6 +1374,9 @@ mod tests {
 
     #[tokio::test]
     async fn backup_snapshot_is_consistent_during_writes_and_holds_collection() {
+        if std::env::var_os("VECTRA_TEST_POSTGRES_URL").is_some() {
+            return; // snapshots are SQLite-only
+        }
         use std::sync::{
             atomic::{AtomicBool, Ordering},
             Arc,
@@ -1398,7 +1396,7 @@ mod tests {
             let mut id = 0_u64;
             while writer_running.load(Ordering::Relaxed) {
                 id += 1;
-                if sqlx::query("INSERT INTO backup_probe (note) VALUES (?)")
+                if sqlx::query("INSERT INTO backup_probe (note) VALUES ($1)")
                     .bind(format!("row {id}"))
                     .execute(&writer_db)
                     .await

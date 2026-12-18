@@ -206,7 +206,10 @@ async fn npm_install_through_proxy() {
     }
 
     let db_path: PathBuf = work.path().join("vectra.db");
-    let pool = sqlx::SqlitePool::connect(&format!("sqlite://{}", db_path.display()))
+    // The server's database: SQLite in the work directory unless VECTRA_DATABASE_URL points elsewhere.
+    sqlx::any::install_default_drivers();
+    let database = std::env::var("VECTRA_DATABASE_URL").unwrap_or_else(|_| format!("sqlite://{}", db_path.display()));
+    let pool = sqlx::AnyPool::connect(&database)
         .await
         .expect("open database");
     let tarballs: i64 = sqlx::query_scalar("SELECT count(*) FROM npm_tarball_cache")

@@ -260,7 +260,7 @@ async fn update_group_members_form(
     Path(id): Path<String>,
     Form(form): Form<MembersForm>,
 ) -> Response {
-    let repository = sqlx::query_as::<_, (String, String)>("SELECT format, kind FROM repositories WHERE id = ?")
+    let repository = sqlx::query_as::<_, (String, String)>("SELECT format, kind FROM repositories WHERE id = $1")
         .bind(&id)
         .fetch_optional(&state.db)
         .await;
@@ -319,7 +319,7 @@ async fn resolve_members(
     let mut ids = Vec::new();
     for token in input.split(|c: char| c == ',' || c.is_whitespace()).filter(|token| !token.is_empty()) {
         let resolved = sqlx::query_scalar::<_, String>(
-            "SELECT id FROM repositories WHERE (id = ? OR name = ?) AND format = ?",
+            "SELECT id FROM repositories WHERE (id = $1 OR name = $2) AND format = $3",
         )
         .bind(token)
         .bind(token)
@@ -538,7 +538,7 @@ async fn repository_content(
         match (repository.format.as_str(), repository.kind.as_str()) {
             ("pypi", "hosted") => {
                 let total: i64 = sqlx::query_scalar(
-                    "SELECT count(*) FROM pypi_hosted_files WHERE repository_id = ? AND (project LIKE ? ESCAPE '\\' OR filename LIKE ? ESCAPE '\\' OR version LIKE ? ESCAPE '\\')",
+                    "SELECT count(*) FROM pypi_hosted_files WHERE repository_id = $1 AND (lower(project) LIKE lower($2) ESCAPE '\\' OR lower(filename) LIKE lower($3) ESCAPE '\\' OR lower(version) LIKE lower($4) ESCAPE '\\')",
                 )
                 .bind(&repository.id)
                 .bind(&pattern)
@@ -548,15 +548,15 @@ async fn repository_content(
                 .await?;
                 let rows = sqlx::query_as::<_, (String, String, String, String, String)>(
                     "SELECT project, version, filename, substr(digest, 1, 16), uploaded_at FROM pypi_hosted_files \
-                     WHERE repository_id = ? AND (project LIKE ? ESCAPE '\\' OR filename LIKE ? ESCAPE '\\' OR version LIKE ? ESCAPE '\\') \
-                     ORDER BY uploaded_at DESC, filename LIMIT ? OFFSET ?",
+                     WHERE repository_id = $1 AND (lower(project) LIKE lower($2) ESCAPE '\\' OR lower(filename) LIKE lower($3) ESCAPE '\\' OR lower(version) LIKE lower($4) ESCAPE '\\') \
+                     ORDER BY uploaded_at DESC, filename LIMIT $5 OFFSET $6",
                 )
                 .bind(&repository.id)
                 .bind(&pattern)
                 .bind(&pattern)
                 .bind(&pattern)
                 .bind(page.sql_limit())
-                .bind(page.offset)
+                .bind(i64::from(page.offset))
                 .fetch_all(&state.db)
                 .await?;
                 (
@@ -570,7 +570,7 @@ async fn repository_content(
             }
             ("cargo", "hosted") => {
                 let total: i64 = sqlx::query_scalar(
-                    "SELECT count(*) FROM cargo_hosted_versions WHERE repository_id = ? AND (name LIKE ? ESCAPE '\\' OR version LIKE ? ESCAPE '\\')",
+                    "SELECT count(*) FROM cargo_hosted_versions WHERE repository_id = $1 AND (lower(name) LIKE lower($2) ESCAPE '\\' OR lower(version) LIKE lower($3) ESCAPE '\\')",
                 )
                 .bind(&repository.id)
                 .bind(&pattern)
@@ -579,14 +579,14 @@ async fn repository_content(
                 .await?;
                 let rows = sqlx::query_as::<_, (String, String, i64, String, String)>(
                     "SELECT name, version, yanked, substr(digest, 1, 16), published_at FROM cargo_hosted_versions \
-                     WHERE repository_id = ? AND (name LIKE ? ESCAPE '\\' OR version LIKE ? ESCAPE '\\') \
-                     ORDER BY published_at DESC, name, version LIMIT ? OFFSET ?",
+                     WHERE repository_id = $1 AND (lower(name) LIKE lower($2) ESCAPE '\\' OR lower(version) LIKE lower($3) ESCAPE '\\') \
+                     ORDER BY published_at DESC, name, version LIMIT $4 OFFSET $5",
                 )
                 .bind(&repository.id)
                 .bind(&pattern)
                 .bind(&pattern)
                 .bind(page.sql_limit())
-                .bind(page.offset)
+                .bind(i64::from(page.offset))
                 .fetch_all(&state.db)
                 .await?;
                 (
@@ -602,7 +602,7 @@ async fn repository_content(
             }
             ("npm", "hosted") => {
                 let total: i64 = sqlx::query_scalar(
-                    "SELECT count(*) FROM npm_hosted_versions WHERE repository_id = ? AND (package_name LIKE ? ESCAPE '\\' OR version LIKE ? ESCAPE '\\')",
+                    "SELECT count(*) FROM npm_hosted_versions WHERE repository_id = $1 AND (lower(package_name) LIKE lower($2) ESCAPE '\\' OR lower(version) LIKE lower($3) ESCAPE '\\')",
                 )
                 .bind(&repository.id)
                 .bind(&pattern)
@@ -611,14 +611,14 @@ async fn repository_content(
                 .await?;
                 let rows = sqlx::query_as::<_, (String, String, String, String)>(
                     "SELECT package_name, version, substr(digest, 1, 16), published_at FROM npm_hosted_versions \
-                     WHERE repository_id = ? AND (package_name LIKE ? ESCAPE '\\' OR version LIKE ? ESCAPE '\\') \
-                     ORDER BY published_at DESC, package_name, version LIMIT ? OFFSET ?",
+                     WHERE repository_id = $1 AND (lower(package_name) LIKE lower($2) ESCAPE '\\' OR lower(version) LIKE lower($3) ESCAPE '\\') \
+                     ORDER BY published_at DESC, package_name, version LIMIT $4 OFFSET $5",
                 )
                 .bind(&repository.id)
                 .bind(&pattern)
                 .bind(&pattern)
                 .bind(page.sql_limit())
-                .bind(page.offset)
+                .bind(i64::from(page.offset))
                 .fetch_all(&state.db)
                 .await?;
                 (
@@ -630,7 +630,7 @@ async fn repository_content(
             }
             ("pypi", "proxy") => {
                 let total: i64 = sqlx::query_scalar(
-                    "SELECT count(*) FROM pypi_file_cache WHERE repository_id = ? AND (project LIKE ? ESCAPE '\\' OR filename LIKE ? ESCAPE '\\')",
+                    "SELECT count(*) FROM pypi_file_cache WHERE repository_id = $1 AND (lower(project) LIKE lower($2) ESCAPE '\\' OR lower(filename) LIKE lower($3) ESCAPE '\\')",
                 )
                 .bind(&repository.id)
                 .bind(&pattern)
@@ -639,14 +639,14 @@ async fn repository_content(
                 .await?;
                 let rows = sqlx::query_as::<_, (String, String, String)>(
                     "SELECT project, filename, substr(digest, 1, 16) FROM pypi_file_cache \
-                     WHERE repository_id = ? AND (project LIKE ? ESCAPE '\\' OR filename LIKE ? ESCAPE '\\') \
-                     ORDER BY project, filename LIMIT ? OFFSET ?",
+                     WHERE repository_id = $1 AND (lower(project) LIKE lower($2) ESCAPE '\\' OR lower(filename) LIKE lower($3) ESCAPE '\\') \
+                     ORDER BY project, filename LIMIT $4 OFFSET $5",
                 )
                 .bind(&repository.id)
                 .bind(&pattern)
                 .bind(&pattern)
                 .bind(page.sql_limit())
-                .bind(page.offset)
+                .bind(i64::from(page.offset))
                 .fetch_all(&state.db)
                 .await?;
                 (
@@ -658,7 +658,7 @@ async fn repository_content(
             }
             ("cargo", "proxy") => {
                 let total: i64 = sqlx::query_scalar(
-                    "SELECT count(*) FROM cargo_crate_cache WHERE repository_id = ? AND (name LIKE ? ESCAPE '\\' OR version LIKE ? ESCAPE '\\')",
+                    "SELECT count(*) FROM cargo_crate_cache WHERE repository_id = $1 AND (lower(name) LIKE lower($2) ESCAPE '\\' OR lower(version) LIKE lower($3) ESCAPE '\\')",
                 )
                 .bind(&repository.id)
                 .bind(&pattern)
@@ -667,14 +667,14 @@ async fn repository_content(
                 .await?;
                 let rows = sqlx::query_as::<_, (String, String, String)>(
                     "SELECT name, version, substr(digest, 1, 16) FROM cargo_crate_cache \
-                     WHERE repository_id = ? AND (name LIKE ? ESCAPE '\\' OR version LIKE ? ESCAPE '\\') \
-                     ORDER BY name, version LIMIT ? OFFSET ?",
+                     WHERE repository_id = $1 AND (lower(name) LIKE lower($2) ESCAPE '\\' OR lower(version) LIKE lower($3) ESCAPE '\\') \
+                     ORDER BY name, version LIMIT $4 OFFSET $5",
                 )
                 .bind(&repository.id)
                 .bind(&pattern)
                 .bind(&pattern)
                 .bind(page.sql_limit())
-                .bind(page.offset)
+                .bind(i64::from(page.offset))
                 .fetch_all(&state.db)
                 .await?;
                 (
@@ -686,7 +686,7 @@ async fn repository_content(
             }
             ("npm", "proxy") => {
                 let total: i64 = sqlx::query_scalar(
-                    "SELECT count(*) FROM npm_tarball_cache WHERE repository_id = ? AND (package_name LIKE ? ESCAPE '\\' OR filename LIKE ? ESCAPE '\\')",
+                    "SELECT count(*) FROM npm_tarball_cache WHERE repository_id = $1 AND (lower(package_name) LIKE lower($2) ESCAPE '\\' OR lower(filename) LIKE lower($3) ESCAPE '\\')",
                 )
                 .bind(&repository.id)
                 .bind(&pattern)
@@ -695,14 +695,14 @@ async fn repository_content(
                 .await?;
                 let rows = sqlx::query_as::<_, (String, String, String)>(
                     "SELECT package_name, filename, substr(digest, 1, 16) FROM npm_tarball_cache \
-                     WHERE repository_id = ? AND (package_name LIKE ? ESCAPE '\\' OR filename LIKE ? ESCAPE '\\') \
-                     ORDER BY package_name, filename LIMIT ? OFFSET ?",
+                     WHERE repository_id = $1 AND (lower(package_name) LIKE lower($2) ESCAPE '\\' OR lower(filename) LIKE lower($3) ESCAPE '\\') \
+                     ORDER BY package_name, filename LIMIT $4 OFFSET $5",
                 )
                 .bind(&repository.id)
                 .bind(&pattern)
                 .bind(&pattern)
                 .bind(page.sql_limit())
-                .bind(page.offset)
+                .bind(i64::from(page.offset))
                 .fetch_all(&state.db)
                 .await?;
                 (
@@ -714,7 +714,7 @@ async fn repository_content(
             }
             ("go", "proxy") => {
                 let total: i64 = sqlx::query_scalar(
-                    "SELECT count(*) FROM go_file_cache WHERE repository_id = ? AND path LIKE ? ESCAPE '\\'",
+                    "SELECT count(*) FROM go_file_cache WHERE repository_id = $1 AND lower(path) LIKE lower($2) ESCAPE '\\'",
                 )
                 .bind(&repository.id)
                 .bind(&pattern)
@@ -722,12 +722,12 @@ async fn repository_content(
                 .await?;
                 let rows = sqlx::query_as::<_, (String, String)>(
                     "SELECT path, substr(digest, 1, 16) FROM go_file_cache \
-                     WHERE repository_id = ? AND path LIKE ? ESCAPE '\\' ORDER BY path LIMIT ? OFFSET ?",
+                     WHERE repository_id = $1 AND lower(path) LIKE lower($2) ESCAPE '\\' ORDER BY path LIMIT $3 OFFSET $4",
                 )
                 .bind(&repository.id)
                 .bind(&pattern)
                 .bind(page.sql_limit())
-                .bind(page.offset)
+                .bind(i64::from(page.offset))
                 .fetch_all(&state.db)
                 .await?;
                 (
@@ -1490,7 +1490,7 @@ mod tests {
     async fn repository_list_is_paged_and_searchable() {
         let (_dir, state, app) = test_app(None).await;
         for index in 0..51 {
-            sqlx::query("INSERT INTO repositories (id, name, format, kind) VALUES (?, ?, 'npm', 'hosted')")
+            sqlx::query("INSERT INTO repositories (id, name, format, kind) VALUES ($1, $2, 'npm', 'hosted')")
                 .bind(format!("id-{index}"))
                 .bind(format!("repo-{index:02}"))
                 .execute(&state.db)
@@ -1550,7 +1550,7 @@ mod tests {
         let (_dir, state, app) = test_app(Some("admin-secret")).await;
         let repository_id = "repo-1";
         sqlx::query(
-            "INSERT INTO repositories (id, name, format, kind) VALUES (?, 'npm', 'npm', 'proxy')",
+            "INSERT INTO repositories (id, name, format, kind) VALUES ($1, 'npm', 'npm', 'proxy')",
         )
         .bind(repository_id)
         .execute(&state.db)
@@ -1558,7 +1558,7 @@ mod tests {
         .expect("repository");
         let secret = "vct_repository_scoped";
         sqlx::query(
-            "INSERT INTO auth_tokens (id, name, token_hash, scope, repository_id) VALUES ('t1', 'repo', ?, 'repository', ?)",
+            "INSERT INTO auth_tokens (id, name, token_hash, scope, repository_id) VALUES ('t1', 'repo', $1, 'repository', $2)",
         )
         .bind(crate::auth::token_hash(secret))
         .bind(repository_id)
@@ -1579,10 +1579,10 @@ mod tests {
     async fn repository_detail_shows_hosted_contents() {
         let (_dir, state, app) = test_app(None).await;
         let repo_id = "pypi-1";
-        sqlx::query("INSERT INTO repositories (id, name, format, kind) VALUES (?, 'local-pypi', 'pypi', 'hosted')")
+        sqlx::query("INSERT INTO repositories (id, name, format, kind) VALUES ($1, 'local-pypi', 'pypi', 'hosted')")
             .bind(repo_id).execute(&state.db).await.expect("insert repo");
         let blob = state.storage.put(&b"pkg-data"[..], None).await.expect("blob");
-        sqlx::query("INSERT INTO pypi_hosted_files (repository_id, project, filename, version, digest, requires_python, uploaded_at) VALUES (?, 'demo-pkg', 'demo_pkg-1.0.0-py3-none-any.whl', '1.0.0', ?, NULL, '2026-01-01T00:00:00Z')")
+        sqlx::query("INSERT INTO pypi_hosted_files (repository_id, project, filename, version, digest, requires_python, uploaded_at) VALUES ($1, 'demo-pkg', 'demo_pkg-1.0.0-py3-none-any.whl', '1.0.0', $2, NULL, '2026-01-01T00:00:00Z')")
             .bind(repo_id).bind(&blob.digest).execute(&state.db).await.expect("insert file");
 
         let response = send(&app, get(&format!("/admin/repositories/{repo_id}"), None)).await;

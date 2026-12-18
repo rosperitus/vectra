@@ -4,6 +4,7 @@ pub struct Config {
     pub port: u16,
     pub log_level: String,
     pub storage_path: String,
+    /// A SQLite file path, or a `postgres://` URL (from `VECTRA_DATABASE_URL`).
     pub database_path: String,
     pub allow_private_upstreams: bool,
     pub admin_token: Option<String>,
@@ -62,7 +63,8 @@ impl Config {
                 .unwrap_or(8080),
             log_level: env_or("RUST_LOG", "info"),
             storage_path: env_or("VECTRA_STORAGE_PATH", "./data/blobs"),
-            database_path: env_or("VECTRA_DATABASE_PATH", "./data/vectra.db"),
+            database_path: env_optional("VECTRA_DATABASE_URL")
+                .unwrap_or_else(|| env_or("VECTRA_DATABASE_PATH", "./data/vectra.db")),
             allow_private_upstreams: env_flag("VECTRA_ALLOW_PRIVATE_UPSTREAMS"),
             admin_token: env_optional("VECTRA_ADMIN_TOKEN"),
             gc_enabled: env_flag_or("VECTRA_GC_ENABLED", true),

@@ -16,6 +16,11 @@ serve that goal come first.
 - Unit tests: `NO_PROXY=127.0.0.1,localhost no_proxy=127.0.0.1,localhost cargo test`
   (the sandbox `HTTP_PROXY` otherwise intercepts the local mock upstreams).
   npm end to end: `VECTRA_NPM_E2E=1 cargo test --test npm_cli`.
+- The same tests on PostgreSQL: add `VECTRA_TEST_POSTGRES_URL=postgres://...`
+  (a scratch database; each test makes its own schema). Any SQL change runs on
+  both: write `$N` placeholders, and check that a new SQLite function exists in
+  `migrations/postgres` or has a portable form. A schema change needs a
+  migration in both `migrations/sqlite` and `migrations/postgres`.
 - Every protocol change is also checked live with the real client (npm, pip/uv,
   twine, cargo, go) against `target/release/vectra` on a scratch port and
   scratch data directory, and the result is written to `docs/status.md`.
@@ -29,41 +34,9 @@ serve that goal come first.
   parallel there. An `errno -122` (EDQUOT) or an empty npm error log means the
   quota, not Vectra.
 
-## 1. PostgreSQL backend
+## 1. S3-compatible blob storage
 
-Why: one SQLite file ties Vectra to one host; PostgreSQL is the first half of
-running several nodes behind a load balancer (the blob half is stage 2).
-SQLite stays the default and the single-node choice.
-
-Where the SQLite dialect lives today (counted 2026-12-18): about 175
-`sqlx::query*` calls over `api`, `ui`, `storage`, `npm_hosted`, `data_plane`
-and the format modules; 45 `strftime(...)` (timestamps are ISO text), 12
-`ON CONFLICT`, 4 `julianday`, 3 `rowid`, `PRAGMA` and `VACUUM INTO` in
-`backup.rs`; the pool type `SqlitePool` in `state.rs`, `storage.rs`,
-`backup.rs` and test helpers.
-
-Approach:
-- First decide, and verify against the sqlx 0.8 docs, how one set of queries
-  runs on both: `sqlx::Any` (placeholders, type mapping for bool/timestamps)
-  or a pool enum with the few dialect-specific statements split out. Prefer
-  the variant that keeps one query text per statement.
-- Timestamps: keep ISO-8601 text in both, produced by one SQL expression or
-  by the application, so `strftime` defaults and comparisons do not fork;
-  replace `julianday` arithmetic and `rowid` ordering with portable forms.
-- Migrations in `migrations/sqlite` and `migrations/postgres`, chosen at start.
-- `VECTRA_DATABASE_URL` (`sqlite:` or `postgres:`); `VECTRA_DATABASE_PATH` keeps
-  working. Backup via `VACUUM INTO` stays SQLite-only; on PostgreSQL the
-  endpoint answers that `pg_dump` is the operator's tool.
-- Integrity: unique keys, not in-process locks, must decide races that matter
-  (version already published, owner claim); check each `cache_lock` user.
-
-Done when: unit tests run against both backends (PostgreSQL from a container,
-skipped without `VECTRA_TEST_POSTGRES_URL`), the npm e2e and live npm/pip/cargo/go
-checks pass on PostgreSQL, load test before/after shows SQLite not slower.
-
-## 2. S3-compatible blob storage
-
-Why: the second half of several nodes; also lets the blob store outgrow a disk.
+Why: the second half of several nodes (PostgreSQL, the first half, is done); also lets the blob store outgrow a disk.
 
 Today: `FilesystemBlobStorage` writes a temp file with incremental SHA-256,
 `fsync`, hard-link publish, serves blobs from a memory map, tees cold
@@ -88,7 +61,7 @@ Done when: unit tests run against MinIO from a container (skipped without
 `VECTRA_TEST_S3_URL`), live npm/pip/cargo/go installs work with S3, load test
 recorded for both backends.
 
-## 3. Go improvements
+## 2. Go improvements
 
 Why: Go is the least complete format: one unnamed proxy, no groups, no
 checksum database, no hosted modules.
@@ -108,12 +81,17 @@ Done when: `go mod download` and `go build` work through named, group and
 hosted repositories with `GOSUMDB` verification through Vectra, recorded in
 `docs/status.md`.
 
-## 4. Several nodes
+## 3. Several nodes
 
-Why: stages 1 and 2 make shared state possible; this stage makes it correct.
+Why: PostgreSQL and stage 1 make shared state possible; this stage makes it correct.
 
 - `cache_lock` per-key locks become PostgreSQL advisory locks when the database
-  is PostgreSQL (in-process locks stay for SQLite).
+  is PostgreSQL (in-process locks stay for SQLite). Today they are what keeps
+  races correct on PostgreSQL: its transactions run at READ COMMITTED, so the
+  npm first-publish owner claim (`INSERT ... WHERE NOT EXISTS`) and the
+  "version exists" checks rely on the per-package lock, not on isolation.
+- Each node holds up to 32 PostgreSQL connections; size `max_connections`
+  for the node count.
 - One node runs GC, eviction and repair at a time (advisory lock as a lease).
 - Failed-credential limiter, upstream circuit breakers and the backup GC hold
   move to the database, or are documented as per-node where that is harmless.
@@ -124,7 +102,7 @@ parallel `npm ci`/`uv pip install` run with no duplicate upstream fetches per
 key beyond one per node, and GC on one node never deletes a blob the other is
 writing.
 
-## 5. Later
+## 4. Later
 
 - RBAC, user accounts, OIDC; audit log of admin actions.
 - OpenTelemetry tracing.

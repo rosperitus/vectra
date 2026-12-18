@@ -3,7 +3,7 @@
 Living document: what is implemented, what is verified, and what comes next.
 Update it whenever a milestone lands.
 
-- Last updated: 2026-12-18
+- Last updated: 2026-12-18 (PostgreSQL backend)
 - Branch: `main`
 - Recent commits: group repositories, repository detail page in the admin UI,
   and hosted npm publishing (`npm publish`)
@@ -25,7 +25,12 @@ PyPI and Cargo behind one URL per format.
   after `VECTRA_SHUTDOWN_TIMEOUT_SECONDS` (default 5, `0` = no limit)
 - [x] Route tree: `/`, `/health`, `/ready`, `/metrics`, `/api/v1/*`, protocol prefixes
 - [x] SQLite via SQLx with WAL, foreign keys, busy timeout, automatic migrations
-- [x] Migrations `0001_initial`, `0002_blob_references`, `0003_npm_proxy_cache`,
+- [x] PostgreSQL as an alternative (`VECTRA_DATABASE_URL`): one set of queries
+  over the SQLx `Any` driver (`$N` placeholders), schema in
+  `migrations/postgres/0001_initial.sql` with `strftime`, `julianday` and
+  `json_each` defined for it; pool of 32; password masked in logs; backups
+  answer `501` (use `pg_dump`)
+- [x] SQLite migrations (`migrations/sqlite`) `0001_initial`, `0002_blob_references`, `0003_npm_proxy_cache`,
   `0004_npm_metadata_variants`, `0005_auth_tokens`, `0006_pypi_proxy_cache`,
   `0007_cargo_proxy_cache`, `0008_go_proxy_cache`, `0009_publishing`,
   `0010_pypi_hosted`, `0011_blob_access`, `0012_npm_hosted`, `0013_npm_owners`,
@@ -214,8 +219,9 @@ PyPI and Cargo behind one URL per format.
   `VECTRA_STALE_ON_ERROR`; `VECTRA_PREPARED_CACHE_BYTES` for prepared npm metadata
 
 ### Verification performed
-- `cargo build`, `cargo check`, `cargo test` pass; 116 unit tests green
-  (12 storage, GC, eviction and repair, 3 backup, 2 configuration, 7 upstream
+- `cargo build`, `cargo check`, `cargo test` pass; 117 unit tests green,
+  on SQLite and on PostgreSQL (`VECTRA_TEST_POSTGRES_URL`)
+  (1 database connection settings, 12 storage, GC, eviction and repair, 3 backup, 2 configuration, 7 upstream
   resilience, 17 npm adapter and group resolution, 4 hosted npm publishing/group,
   9 PyPI adapter, 3 hosted PyPI, 6 Cargo adapter, 3 hosted Cargo, 3 Go adapter,
   3 cache policy, 4 upstream network policy, 10 authentication, 12 repository,
@@ -413,6 +419,24 @@ PyPI and Cargo behind one URL per format.
   JSON simple index; `.../unyank` cleared it; `DELETE .../admin/.../demo_lib-1.0.0.tar.gz`
   returned `204`, file download became `404`, index listed only wheel.
   `uv pip install --index-url ... demo-lib==1.0.0` installed the remaining wheel.
+- PostgreSQL backend (2026-12-18, PostgreSQL 14.11, release build): all 117
+  unit tests and the npm CLI end-to-end test pass on PostgreSQL (and on
+  SQLite). Live clients on PostgreSQL: `npm install express@4` (67 packages),
+  `uv pip install requests` (5 packages), `cargo fetch` of `serde_json`,
+  `go mod download github.com/google/uuid` through the proxies; hosted npm
+  publish with owners (`403` for a non-owner, `npm owner add`, then publish),
+  `uv publish` + yank with reason (uv warned with it), `cargo publish` +
+  `cargo yank`; GC and audit clean; backup `501`. An existing SQLite database
+  from the previous build opened unchanged (same migration checksums), and a
+  SQLite path with spaces, `%`, `?` and `#` works.
+  Load (`examples/load.rs`, 500-entry lock file, 50 clients, warm cache,
+  three rounds each): SQLite before -> after, tarballs 17.5-18.3k req/s ->
+  17.4-18.3k, abbreviated metadata 4.1-4.3k -> 4.3-4.8k; PostgreSQL (in a
+  local container behind docker-proxy) tarballs 7.3k req/s with 5 connections,
+  11k with 32, metadata 4.7k. Occasional rounds with one ~1.06 s request on
+  both builds are TCP SYN retransmits after listen-queue overflows of the
+  800 connections the load generator opens at once (`TcpExtListenOverflows`),
+  not the server.
 - Real npm owner-by-token-id and PyPI yank-reason check on a scratch Vectra
   (2026-12-18, release, npm 11.8.0, uv): `alice` published `livedemo`, `bob`
   got `403`; `npm owner add bob` worked, `npm owner add nobody` got `404`;
@@ -531,7 +555,8 @@ PyPI and Cargo behind one URL per format.
 | npm | The unnamed `/npm/...` route needs exactly one npm proxy (zero or several yield 503); use `/npm/<repository>/...` for several proxies or a group. npm has no hosted kind |
 | Deletion | Repository deletion cascades metadata; blob bytes become collectable only after the grace period, and generic owner types other than `npm_tarball`, `pypi_file`, `cargo_crate` and `go_file` are never reference-pruned |
 | Integrity | Audit/repair cannot restore missing or corrupt bytes: referenced breakage is reported as unrepaired and left in place, and repair has to re-hash every catalogued object |
-| Backup | The collection hold lives in the running process, so a restart clears it; snapshots are never pruned automatically, and blob bytes are copied by the operator |
+| Backup | The collection hold lives in the running process, so a restart clears it; snapshots are never pruned automatically, and blob bytes are copied by the operator; snapshots are SQLite-only (PostgreSQL: `pg_dump`) |
+| PostgreSQL | One node per database: per-key locks, the collection hold, limiters and background workers are per process; no SQLite-to-PostgreSQL data migration; list ordering follows the database collation |
 | Protocols | Go is proxy-only, does not proxy the checksum database and needs HTTPS for authenticated clients; Cargo hosted has publish and yank but no owners or search API and does not inspect `.crate` contents; the Cargo proxy does not read the upstream `config.json`; groups exist for npm, PyPI and Cargo but not Go; PyPI hosted supports upload, yank/unyank (with an optional reason), and admin delete but does not inspect uploaded metadata; the PyPI proxy has no PEP 658 metadata files or root project list, and the upstream must support PEP 691 JSON |
 | Groups | A cold group read queries every proxy member that is not shadowed by a hosted member, and the merged npm/PyPI/Cargo answer is not cached as one row; a package name in a hosted member hides the same name from proxies for every version; deleting a member leaves its id in the config, skipped at read time |
 | UI | No user accounts or CSRF tokens; the session cookie carries the admin token and HTMX is not used yet |
@@ -542,9 +567,8 @@ PyPI and Cargo behind one URL per format.
 ## Next steps
 
 The ordered plan, with approach, touch points and done criteria for each
-stage, is in [docs/next-steps.md](next-steps.md): PostgreSQL, S3-compatible
-blob storage, Go improvements, several nodes, then the rest of production and
-scale.
+stage, is in [docs/next-steps.md](next-steps.md): S3-compatible blob storage,
+Go improvements, several nodes, then the rest of production and scale.
 
 ## Phase map (from `docs/vectra-technical-specification.md`)
 
@@ -562,6 +586,7 @@ scale.
 ```bash
 cargo check --all-targets
 cargo test
+VECTRA_TEST_POSTGRES_URL=postgres://user:pass@127.0.0.1:5432/scratch cargo test   # the same on PostgreSQL
 cargo clippy --all-targets   # style warnings only, not a gate
 ```
 

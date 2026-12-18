@@ -117,7 +117,7 @@ async fn publish(state: &AppState, repository_id: &str, repository_config: &str,
     // it was first published with.
     let existing = sqlx::query_as::<_, (String, String)>(
         "SELECT version, index_entry FROM cargo_hosted_versions \
-         WHERE repository_id = ? AND replace(name, '_', '-') = replace(?, '_', '-')",
+         WHERE repository_id = $1 AND replace(name, '_', '-') = replace($2, '_', '-')",
     )
     .bind(repository_id)
     .bind(&key)
@@ -152,7 +152,7 @@ async fn publish(state: &AppState, repository_id: &str, repository_config: &str,
     };
     let entry = index_entry(&metadata, &blob.digest).to_string();
     let inserted = sqlx::query(
-        "INSERT INTO cargo_hosted_versions (repository_id, name, version, index_entry, digest) VALUES (?, ?, ?, ?, ?)",
+        "INSERT INTO cargo_hosted_versions (repository_id, name, version, index_entry, digest) VALUES ($1, $2, $3, $4, $5)",
     )
     .bind(repository_id)
     .bind(&key)
@@ -171,9 +171,9 @@ async fn publish(state: &AppState, repository_id: &str, repository_config: &str,
 
 async fn set_yanked(state: &AppState, repository_id: &str, name: &str, version: &str, yanked: bool) -> Response<Body> {
     let updated = sqlx::query(
-        "UPDATE cargo_hosted_versions SET yanked = ? WHERE repository_id = ? AND name = ? AND version = ?",
+        "UPDATE cargo_hosted_versions SET yanked = $1 WHERE repository_id = $2 AND name = $3 AND version = $4",
     )
-    .bind(yanked)
+    .bind(i64::from(yanked))
     .bind(repository_id)
     .bind(name)
     .bind(version)
@@ -192,7 +192,7 @@ pub(crate) async fn crate_digest(
     state: &AppState, repository_id: &str, name: &str, version: &str,
 ) -> Result<Option<String>, sqlx::Error> {
     sqlx::query_scalar::<_, String>(
-        "SELECT digest FROM cargo_hosted_versions WHERE repository_id = ? AND name = ? AND version = ?",
+        "SELECT digest FROM cargo_hosted_versions WHERE repository_id = $1 AND name = $2 AND version = $3",
     )
     .bind(repository_id)
     .bind(name)
@@ -205,7 +205,7 @@ pub(crate) async fn crate_digest(
 /// to let hosted members shadow proxy members for a crate name.
 pub(crate) async fn has_crate(state: &AppState, repository_id: &str, name: &str) -> Result<bool, sqlx::Error> {
     let found = sqlx::query_scalar::<_, i64>(
-        "SELECT EXISTS(SELECT 1 FROM cargo_hosted_versions WHERE repository_id = ? AND name = ?)",
+        "SELECT CASE WHEN EXISTS (SELECT 1 FROM cargo_hosted_versions WHERE repository_id = $1 AND name = $2) THEN 1 ELSE 0 END",
     )
     .bind(repository_id)
     .bind(name)
@@ -232,8 +232,8 @@ async fn download(state: &AppState, repository_id: &str, name: &str, version: &s
 /// The index file for `name`: one line per version in publication order,
 /// with the current yank state. `None` when nothing was published.
 pub(crate) async fn render_index(state: &AppState, repository_id: &str, name: &str) -> Result<Option<String>, sqlx::Error> {
-    let rows = sqlx::query_as::<_, (String, bool)>(
-        "SELECT index_entry, yanked FROM cargo_hosted_versions WHERE repository_id = ? AND name = ? \
+    let rows = sqlx::query_as::<_, (String, i64)>(
+        "SELECT index_entry, yanked FROM cargo_hosted_versions WHERE repository_id = $1 AND name = $2 \
          ORDER BY published_at, rowid",
     )
     .bind(repository_id)
@@ -246,7 +246,7 @@ pub(crate) async fn render_index(state: &AppState, repository_id: &str, name: &s
     let mut index = String::new();
     for (entry, yanked) in rows {
         let mut entry: Value = serde_json::from_str(&entry).unwrap_or(Value::Null);
-        entry["yanked"] = Value::Bool(yanked);
+        entry["yanked"] = Value::Bool(yanked != 0);
         index.push_str(&entry.to_string());
         index.push('\n');
     }
@@ -465,7 +465,7 @@ mod tests {
             .await
             .unwrap();
         for (id, scope, secret) in [("t1", "publish", "vct_publish"), ("t2", "repository", "vct_read")] {
-            sqlx::query("INSERT INTO auth_tokens (id, name, token_hash, scope, repository_id) VALUES (?, ?, ?, ?, 'r1')")
+            sqlx::query("INSERT INTO auth_tokens (id, name, token_hash, scope, repository_id) VALUES ($1, $2, $3, $4, 'r1')")
                 .bind(id).bind(id).bind(crate::auth::token_hash(secret)).bind(scope)
                 .execute(&state.db).await.unwrap();
         }

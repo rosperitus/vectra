@@ -1,12 +1,12 @@
 use crate::{auth::FailureLimiter, config::Config, storage::FilesystemBlobStorage, upstream::{Policy, UpstreamResilience}};
-use sqlx::{sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous}, SqlitePool};
+use sqlx::{any::AnyPoolOptions, AnyPool, Executor};
 use std::{collections::HashMap, path::Path, sync::{atomic::AtomicBool, Arc, Mutex as StdMutex, Weak}, time::Duration};
 use tokio::sync::Mutex as AsyncMutex;
 
 #[derive(Clone)]
 pub struct AppState {
     pub config: Arc<Config>,
-    pub db: SqlitePool,
+    pub db: AnyPool,
     pub storage: FilesystemBlobStorage,
     pub http: reqwest::Client,
     pub auth_enabled: Arc<AtomicBool>,
@@ -69,7 +69,7 @@ impl AppState {
             return Ok(0);
         }
         let result = sqlx::query(
-            "UPDATE auth_tokens SET last_used_at = strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE id IN (SELECT value FROM json_each(?))",
+            "UPDATE auth_tokens SET last_used_at = strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE id IN (SELECT value FROM json_each($1))",
         )
         .bind(serde_json::Value::from(ids.clone()).to_string())
         .execute(&self.db)
@@ -80,28 +80,16 @@ impl AppState {
 
 impl AppState {
     pub async fn new(config: Config) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
-        let database_path = Path::new(&config.database_path);
-        if let Some(parent) = database_path.parent()
-            && !parent.as_os_str().is_empty()
-        {
-            tokio::fs::create_dir_all(parent).await?;
-        }
-
-        let options = SqliteConnectOptions::new()
-            .filename(&config.database_path)
-            .create_if_missing(true)
-            .foreign_keys(true)
-            .journal_mode(SqliteJournalMode::Wal)
-            .synchronous(SqliteSynchronous::Normal)
-            .busy_timeout(Duration::from_secs(5));
-
-        let db = SqlitePoolOptions::new()
-            .max_connections(5)
-            .connect_with(options)
-            .await?;
-
-        sqlx::migrate!().run(&db).await?;
-        tracing::info!(database = %config.database_path, "SQLite database connected and migrated");
+        #[cfg(test)]
+        let config = Config { database_path: crate::testing::database(&config.database_path).await, ..config };
+        // SQLite queries take microseconds and writes are serialized anyway;
+        // PostgreSQL answers over the network, so more requests wait on it at once
+        // (tarballs under load: 7.3k req/s with 5 connections, 11k with 32).
+        // Tests build a pool per test, where opening 32 cold connections
+        // (SCRAM in a debug build) would outlast their timing checks.
+        let connections = if is_postgres(&config.database_path) && !cfg!(test) { 32 } else { 5 };
+        let db = open_database(&config.database_path, connections).await?;
+        tracing::info!(database = %redact(&config.database_path), "database connected and migrated");
 
         let storage = FilesystemBlobStorage::new(&config.storage_path, db.clone()).await?;
         let resolver = Arc::new(crate::net::PublicOnlyResolver::new(config.allow_private_upstreams));
@@ -140,5 +128,68 @@ impl AppState {
             npm_prepare: Arc::new(tokio::sync::Semaphore::new(2)),
             refreshing: Arc::default(),
         })
+    }
+}
+
+/// True when `database` is a PostgreSQL URL rather than a SQLite path or URL.
+pub fn is_postgres(database: &str) -> bool {
+    database.starts_with("postgres://") || database.starts_with("postgresql://")
+}
+
+/// The database location without a password, for logs.
+pub fn redact(database: &str) -> String {
+    match reqwest::Url::parse(database) {
+        Ok(mut url) if is_postgres(database) && url.password().is_some() => {
+            let _ = url.set_password(Some("***"));
+            url.to_string()
+        }
+        _ => database.to_owned(),
+    }
+}
+
+/// Opens and migrates the database: a PostgreSQL URL, or a SQLite file path
+/// (created with its directory when missing).
+pub async fn open_database(database: &str, max_connections: u32) -> Result<AnyPool, Box<dyn std::error::Error + Send + Sync>> {
+    sqlx::any::install_default_drivers();
+    if is_postgres(database) {
+        let db = AnyPoolOptions::new().max_connections(max_connections).connect(database).await?;
+        sqlx::migrate!("migrations/postgres").run(&db).await?;
+        return Ok(db);
+    }
+    let path = database.strip_prefix("sqlite://").unwrap_or(database);
+    if let Some(parent) = Path::new(path).parent()
+        && !parent.as_os_str().is_empty()
+    {
+        tokio::fs::create_dir_all(parent).await?;
+    }
+    let db = AnyPoolOptions::new()
+        .max_connections(max_connections)
+        .after_connect(|connection, _| {
+            Box::pin(async move {
+                connection
+                    .execute("PRAGMA busy_timeout = 5000; PRAGMA foreign_keys = ON; PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;")
+                    .await?;
+                Ok(())
+            })
+        })
+        // sqlx percent-decodes the file name and cuts the URL at `?`.
+        .connect(&format!("sqlite://{}?mode=rwc", path.replace('%', "%25").replace('?', "%3F").replace('#', "%23")))
+        .await?;
+    sqlx::migrate!("migrations/sqlite").run(&db).await?;
+    Ok(db)
+}
+
+#[cfg(test)]
+mod tests {
+    #[tokio::test]
+    async fn sqlite_connections_get_their_pragmas() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = super::open_database(&dir.path().join("v.db").to_string_lossy(), 1).await.unwrap();
+        for (pragma, expected) in [("busy_timeout", 5000), ("foreign_keys", 1), ("synchronous", 1)] {
+            let value: i64 = sqlx::query_scalar(&format!("PRAGMA {pragma}")).fetch_one(&db).await.unwrap();
+            assert_eq!(value, expected, "{pragma}");
+        }
+        let mode: String = sqlx::query_scalar("PRAGMA journal_mode").fetch_one(&db).await.unwrap();
+        assert_eq!(mode, "wal");
     }
 }

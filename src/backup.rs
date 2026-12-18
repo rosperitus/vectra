@@ -106,6 +106,8 @@ pub enum BackupError {
     Database(#[from] sqlx::Error),
     #[error("snapshot failed the integrity check: {0}")]
     Integrity(String),
+    #[error("snapshots are for SQLite; back up PostgreSQL with pg_dump")]
+    Unsupported,
 }
 
 /// Writes a consistent copy of the database into `directory` (the configured
@@ -118,6 +120,9 @@ pub async fn snapshot(
 ) -> Result<BackupReport, BackupError> {
     // Serializes with garbage collection and repair: a blob is never removed
     // between the snapshot and the moment the hold is registered below.
+    if crate::state::is_postgres(&state.config.database_path) {
+        return Err(BackupError::Unsupported);
+    }
     let _guard = state.backup.lock().await;
 
     let directory = directory
@@ -135,7 +140,7 @@ pub async fn snapshot(
 
     // `VACUUM INTO` is an expression, so the path travels as a parameter and is
     // never spliced into SQL. It fails instead of overwriting an existing file.
-    sqlx::query("VACUUM INTO ?")
+    sqlx::query("VACUUM INTO $1")
         .bind(path.to_string_lossy().into_owned())
         .execute(&state.db)
         .await?;
@@ -152,7 +157,7 @@ pub async fn snapshot(
     if state.backup.pause_for(Duration::from_secs(hold)) {
         collection_paused_until = Some(
             sqlx::query_scalar::<_, String>(
-                "SELECT strftime('%Y-%m-%dT%H:%M:%SZ','now', ?)",
+                "SELECT strftime('%Y-%m-%dT%H:%M:%SZ','now', $1)",
             )
             .bind(format!("+{hold} seconds"))
             .fetch_one(&state.db)

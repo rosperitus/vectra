@@ -139,7 +139,7 @@ async fn serve_file(
 ) -> Response<Body> {
     let lock = state.cache_lock(&format!("go:file:{}:{path}", repo.id));
     let _guard = lock.lock().await;
-    let cached = sqlx::query_as::<_, CachedFile>("SELECT digest FROM go_file_cache WHERE repository_id = ? AND path = ?")
+    let cached = sqlx::query_as::<_, CachedFile>("SELECT digest FROM go_file_cache WHERE repository_id = $1 AND path = $2")
         .bind(&repo.id).bind(path)
         .fetch_optional(&state.db).await;
     if let Ok(Some(cached)) = cached
@@ -157,7 +157,7 @@ async fn serve_file(
         Err(response) => return response,
     };
     if let Err(error) = sqlx::query(
-        "INSERT INTO go_file_cache (repository_id, path, digest, upstream_url) VALUES (?, ?, ?, ?) \
+        "INSERT INTO go_file_cache (repository_id, path, digest, upstream_url) VALUES ($1, $2, $3, $4) \
          ON CONFLICT(repository_id, path) DO UPDATE SET digest = excluded.digest, upstream_url = excluded.upstream_url",
     )
     .bind(&repo.id).bind(path).bind(&blob.digest).bind(target.as_str())

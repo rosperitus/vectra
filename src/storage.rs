@@ -1,5 +1,5 @@
 use sha2::{Digest as _, Sha256};
-use sqlx::SqlitePool;
+use sqlx::AnyPool;
 use std::{collections::HashSet, io, path::{Path, PathBuf}, sync::{Arc, Mutex as StdMutex}, time::Duration};
 use thiserror::Error;
 use tokio::{fs, io::{AsyncRead, AsyncReadExt, AsyncWriteExt}, sync::{oneshot, watch}};
@@ -143,7 +143,7 @@ pub enum StorageError {
 #[derive(Clone)]
 pub struct FilesystemBlobStorage {
     root: PathBuf,
-    db: SqlitePool,
+    db: AnyPool,
     /// Digests served since the last [`FilesystemBlobStorage::flush_access`].
     accessed: Arc<StdMutex<HashSet<String>>>,
 }
@@ -167,7 +167,7 @@ pub struct EvictionReport {
 }
 
 impl FilesystemBlobStorage {
-    pub async fn new(root: impl Into<PathBuf>, db: SqlitePool) -> Result<Self, StorageError> {
+    pub async fn new(root: impl Into<PathBuf>, db: AnyPool) -> Result<Self, StorageError> {
         let root = root.into();
         fs::create_dir_all(root.join(".tmp")).await?;
         fs::create_dir_all(root.join("sha256")).await?;
@@ -268,7 +268,7 @@ impl FilesystemBlobStorage {
         let size_i64 = i64::try_from(size)
             .map_err(|_| StorageError::Inconsistent("object exceeds SQLite integer range".into()))?;
         sqlx::query(
-            "INSERT INTO blobs (digest, size, storage_key, content_type) VALUES (?, ?, ?, ?) ON CONFLICT(digest) DO NOTHING"
+            "INSERT INTO blobs (digest, size, storage_key, content_type) VALUES ($1, $2, $3, $4) ON CONFLICT(digest) DO NOTHING"
         )
             .bind(&digest).bind(size_i64).bind(&storage_key).bind(content_type)
             .execute(&self.db).await?;
@@ -283,7 +283,7 @@ impl FilesystemBlobStorage {
     pub async fn metadata(&self, digest: &str) -> Result<Option<BlobMetadata>, StorageError> {
         let digest = Digest::parse(digest)?;
         Ok(sqlx::query_as::<_, BlobMetadata>(
-            "SELECT digest, size, storage_key, content_type, created_at FROM blobs WHERE digest = ?"
+            "SELECT digest, size, storage_key, content_type, created_at FROM blobs WHERE digest = $1"
         ).bind(digest.as_str()).fetch_optional(&self.db).await?)
     }
 
@@ -314,7 +314,7 @@ impl FilesystemBlobStorage {
         }
         sqlx::query(
             "UPDATE blobs SET last_accessed_at = strftime('%Y-%m-%dT%H:%M:%fZ','now') \
-             WHERE digest IN (SELECT value FROM json_each(?))",
+             WHERE digest IN (SELECT value FROM json_each($1))",
         )
         .bind(serde_json::Value::from(digests).to_string())
         .execute(&self.db)
@@ -337,7 +337,7 @@ impl FilesystemBlobStorage {
             let modifier = format!("-{} seconds", idle.as_secs());
             let idle_files: Vec<(String, i64)> = sqlx::query_as(&format!(
                 "SELECT b.digest, b.size FROM blobs b \
-                 WHERE {last_used} < strftime('%Y-%m-%dT%H:%M:%fZ','now', ?) AND {evictable}"
+                 WHERE {last_used} < strftime('%Y-%m-%dT%H:%M:%fZ','now', $1) AND {evictable}"
             ))
             .bind(&modifier)
             .fetch_all(&self.db)
@@ -347,7 +347,7 @@ impl FilesystemBlobStorage {
             // refreshes `updated_at`, so an old one has not been used either.
             for table in INDEX_CACHE_TABLES {
                 let expired = sqlx::query(&format!(
-                    "DELETE FROM {table} WHERE updated_at < strftime('%Y-%m-%dT%H:%M:%fZ','now', ?)"
+                    "DELETE FROM {table} WHERE updated_at < strftime('%Y-%m-%dT%H:%M:%fZ','now', $1)"
                 ))
                 .bind(&modifier)
                 .execute(&self.db)
@@ -356,7 +356,7 @@ impl FilesystemBlobStorage {
             }
         }
 
-        let total: i64 = sqlx::query_scalar(&format!("SELECT COALESCE(SUM(b.size), 0) FROM blobs b WHERE {evictable}"))
+        let total: i64 = sqlx::query_scalar(&format!("SELECT CAST(COALESCE(SUM(b.size), 0) AS BIGINT) FROM blobs b WHERE {evictable}"))
             .fetch_one(&self.db)
             .await?;
         let mut total = total.max(0) as u64;
@@ -388,7 +388,7 @@ impl FilesystemBlobStorage {
         let digests = serde_json::Value::from(files.iter().map(|(digest, _)| digest.as_str()).collect::<Vec<_>>()).to_string();
         let mut transaction = self.db.begin().await?;
         for table in CACHE_TABLES {
-            sqlx::query(&format!("DELETE FROM {table} WHERE digest IN (SELECT value FROM json_each(?))"))
+            sqlx::query(&format!("DELETE FROM {table} WHERE digest IN (SELECT value FROM json_each($1))"))
                 .bind(&digests)
                 .execute(&mut *transaction)
                 .await?;
@@ -429,10 +429,10 @@ impl FilesystemBlobStorage {
     pub async fn add_reference(&self, digest: &str, owner_type: &str, owner_id: &str) -> Result<(), StorageError> {
         let digest = Digest::parse(digest)?;
         let result = sqlx::query(
-            "INSERT INTO blob_references (digest, owner_type, owner_id) VALUES (?, ?, ?) ON CONFLICT DO NOTHING"
+            "INSERT INTO blob_references (digest, owner_type, owner_id) VALUES ($1, $2, $3) ON CONFLICT DO NOTHING"
         ).bind(digest.as_str()).bind(owner_type).bind(owner_id).execute(&self.db).await?;
         if result.rows_affected() == 0 {
-            let exists: Option<i64> = sqlx::query_scalar("SELECT 1 FROM blobs WHERE digest = ?")
+            let exists: Option<i64> = sqlx::query_scalar("SELECT 1 FROM blobs WHERE digest = $1")
                 .bind(digest.as_str()).fetch_optional(&self.db).await?;
             if exists.is_none() { return Err(StorageError::NotFound); }
         }
@@ -442,7 +442,7 @@ impl FilesystemBlobStorage {
     #[allow(dead_code)]
     pub async fn remove_reference(&self, digest: &str, owner_type: &str, owner_id: &str) -> Result<(), StorageError> {
         let digest = Digest::parse(digest)?;
-        sqlx::query("DELETE FROM blob_references WHERE digest = ? AND owner_type = ? AND owner_id = ?")
+        sqlx::query("DELETE FROM blob_references WHERE digest = $1 AND owner_type = $2 AND owner_id = $3")
             .bind(digest.as_str()).bind(owner_type).bind(owner_id).execute(&self.db).await?;
         Ok(())
     }
@@ -476,7 +476,7 @@ impl FilesystemBlobStorage {
         let unreferenced = unowned("b");
 
         let young_sql = format!(
-            "SELECT count(*) FROM blobs b WHERE b.created_at > strftime('%Y-%m-%dT%H:%M:%fZ','now', ?) AND {unreferenced}"
+            "SELECT count(*) FROM blobs b WHERE b.created_at > strftime('%Y-%m-%dT%H:%M:%fZ','now', $1) AND {unreferenced}"
         );
         report.skipped_young_objects = sqlx::query_scalar::<_, i64>(&young_sql)
             .bind(&modifier)
@@ -484,7 +484,7 @@ impl FilesystemBlobStorage {
             .await? as u64;
 
         let candidates_sql = format!(
-            "SELECT b.digest, b.storage_key FROM blobs b WHERE b.created_at <= strftime('%Y-%m-%dT%H:%M:%fZ','now', ?) AND {unreferenced}"
+            "SELECT b.digest, b.storage_key FROM blobs b WHERE b.created_at <= strftime('%Y-%m-%dT%H:%M:%fZ','now', $1) AND {unreferenced}"
         );
         let candidates = sqlx::query_as::<_, (String, String)>(&candidates_sql)
             .bind(&modifier)
@@ -492,7 +492,7 @@ impl FilesystemBlobStorage {
             .await?;
 
         let delete_sql = format!(
-            "DELETE FROM blobs WHERE digest = ? AND created_at <= strftime('%Y-%m-%dT%H:%M:%fZ','now', ?) AND {}",
+            "DELETE FROM blobs WHERE digest = $1 AND created_at <= strftime('%Y-%m-%dT%H:%M:%fZ','now', $2) AND {}",
             unowned("blobs")
         );
         for (digest, storage_key) in candidates {
@@ -718,7 +718,7 @@ impl FilesystemBlobStorage {
 
     async fn repair_blob(&self, digest: &str, report: &mut StorageRepairReport) {
         let row = match sqlx::query_as::<_, BlobMetadata>(
-            "SELECT digest, size, storage_key, content_type, created_at FROM blobs WHERE digest = ?",
+            "SELECT digest, size, storage_key, content_type, created_at FROM blobs WHERE digest = $1",
         )
         .bind(digest)
         .fetch_optional(&self.db)
@@ -749,7 +749,7 @@ impl FilesystemBlobStorage {
                 && row.size >= 0
                 && size == row.size as u64
             {
-                match sqlx::query("UPDATE blobs SET storage_key = ? WHERE digest = ?")
+                match sqlx::query("UPDATE blobs SET storage_key = $1 WHERE digest = $2")
                     .bind(&expected_key)
                     .bind(&row.digest)
                     .execute(&self.db)
@@ -781,7 +781,7 @@ impl FilesystemBlobStorage {
         }
 
         // Ownership is re-checked inside DELETE, so a concurrent reference wins.
-        match sqlx::query(&format!("DELETE FROM blobs WHERE digest = ? AND {}", unowned("blobs")))
+        match sqlx::query(&format!("DELETE FROM blobs WHERE digest = $1 AND {}", unowned("blobs")))
             .bind(&row.digest)
             .execute(&self.db)
             .await
@@ -872,9 +872,9 @@ fn unowned(blob: &str) -> String {
         .join(" AND ")
 }
 
-async fn blob_referenced(db: &SqlitePool, digest: &str) -> Result<bool, sqlx::Error> {
+async fn blob_referenced(db: &AnyPool, digest: &str) -> Result<bool, sqlx::Error> {
     let unowned: i64 = sqlx::query_scalar(&format!(
-        "SELECT EXISTS (SELECT 1 FROM blobs WHERE digest = ? AND {})",
+        "SELECT CASE WHEN EXISTS (SELECT 1 FROM blobs WHERE digest = $1 AND {}) THEN 1 ELSE 0 END",
         unowned("blobs")
     ))
     .bind(digest)
@@ -945,14 +945,11 @@ async fn hash_file(path: &Path) -> Result<(String, u64), StorageError> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
 
     async fn test_storage() -> (tempfile::TempDir, FilesystemBlobStorage) {
         let dir = tempfile::tempdir().unwrap();
-        let db_path = dir.path().join("test.db");
-        let options = SqliteConnectOptions::new().filename(db_path).create_if_missing(true).foreign_keys(true);
-        let db = SqlitePoolOptions::new().max_connections(1).connect_with(options).await.unwrap();
-        sqlx::migrate!().run(&db).await.unwrap();
+        let database = crate::testing::database(&dir.path().join("test.db").to_string_lossy()).await;
+        let db = crate::state::open_database(&database, 1).await.unwrap();
         let storage = FilesystemBlobStorage::new(dir.path().join("objects"), db).await.unwrap();
         (dir, storage)
     }
@@ -1000,7 +997,7 @@ mod tests {
     }
 
     async fn add_repository(storage: &FilesystemBlobStorage, id: &str, name: &str) {
-        sqlx::query("INSERT INTO repositories (id, name, format, kind) VALUES (?, ?, 'npm', 'proxy')")
+        sqlx::query("INSERT INTO repositories (id, name, format, kind) VALUES ($1, $2, 'npm', 'proxy')")
             .bind(id).bind(name)
             .execute(&storage.db).await.unwrap();
     }
@@ -1014,11 +1011,11 @@ mod tests {
         storage.add_reference(&referenced.digest, "test", "owner").await.unwrap();
 
         let artifact = storage.put(&b"artifact object"[..], None).await.unwrap();
-        sqlx::query("INSERT INTO artifacts (id, repository_id, package_name, filename, digest) VALUES ('a1', 'repo', 'pkg', 'pkg.tgz', ?)")
+        sqlx::query("INSERT INTO artifacts (id, repository_id, package_name, filename, digest) VALUES ('a1', 'repo', 'pkg', 'pkg.tgz', $1)")
             .bind(&artifact.digest).execute(&storage.db).await.unwrap();
 
         let cached = storage.put(&b"npm cached object"[..], None).await.unwrap();
-        sqlx::query("INSERT INTO npm_tarball_cache (repository_id, package_name, filename, digest, upstream_url) VALUES ('repo', 'pkg', 'pkg.tgz', ?, 'https://registry.npmjs.org/pkg/-/pkg.tgz')")
+        sqlx::query("INSERT INTO npm_tarball_cache (repository_id, package_name, filename, digest, upstream_url) VALUES ('repo', 'pkg', 'pkg.tgz', $1, 'https://registry.npmjs.org/pkg/-/pkg.tgz')")
             .bind(&cached.digest).execute(&storage.db).await.unwrap();
         storage.add_reference(&cached.digest, "npm_tarball", "repo:pkg:pkg.tgz").await.unwrap();
 
@@ -1078,7 +1075,7 @@ mod tests {
         storage.add_reference(&orphaned.digest, "npm_tarball", "repo:gone:gone.tgz").await.unwrap();
 
         let missing_digest = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
-        sqlx::query("INSERT INTO blobs (digest, size, storage_key) VALUES (?, 1, ?)")
+        sqlx::query("INSERT INTO blobs (digest, size, storage_key) VALUES ($1, 1, $2)")
             .bind(missing_digest)
             .bind(storage_key_for(missing_digest))
             .execute(&storage.db).await.unwrap();
@@ -1099,11 +1096,11 @@ mod tests {
         let (_dir, storage) = test_storage().await;
         add_repository(&storage, "repo", "repo").await;
         let wheel = storage.put(&b"wheel bytes"[..], None).await.unwrap();
-        sqlx::query("INSERT INTO pypi_file_cache (repository_id, project, filename, digest, upstream_url) VALUES ('repo', 'demo', 'demo.whl', ?, 'https://files.pythonhosted.org/demo.whl')")
+        sqlx::query("INSERT INTO pypi_file_cache (repository_id, project, filename, digest, upstream_url) VALUES ('repo', 'demo', 'demo.whl', $1, 'https://files.pythonhosted.org/demo.whl')")
             .bind(&wheel.digest).execute(&storage.db).await.unwrap();
         storage.add_reference(&wheel.digest, "pypi_file", "repo:demo:demo.whl").await.unwrap();
         let krate = storage.put(&b"crate bytes"[..], None).await.unwrap();
-        sqlx::query("INSERT INTO cargo_crate_cache (repository_id, name, version, digest, upstream_url) VALUES ('repo', 'demo', '1.0.0', ?, 'https://static.crates.io/crates/demo/1.0.0/download')")
+        sqlx::query("INSERT INTO cargo_crate_cache (repository_id, name, version, digest, upstream_url) VALUES ('repo', 'demo', '1.0.0', $1, 'https://static.crates.io/crates/demo/1.0.0/download')")
             .bind(&krate.digest).execute(&storage.db).await.unwrap();
         storage.add_reference(&krate.digest, "cargo_crate", "repo:demo:1.0.0").await.unwrap();
 
@@ -1127,14 +1124,14 @@ mod tests {
         let cache = |name: &'static str, digest: String| {
             let db = storage.db.clone();
             async move {
-                sqlx::query("INSERT INTO npm_tarball_cache (repository_id, package_name, filename, digest, upstream_url) VALUES ('repo', ?, ?, ?, 'https://registry.npmjs.org/x.tgz')")
+                sqlx::query("INSERT INTO npm_tarball_cache (repository_id, package_name, filename, digest, upstream_url) VALUES ('repo', $1, $2, $3, 'https://registry.npmjs.org/x.tgz')")
                     .bind(name).bind(format!("{name}.tgz")).bind(digest).execute(&db).await.unwrap();
             }
         };
         let used_days_ago = |digest: String, days: i64| {
             let db = storage.db.clone();
             async move {
-                sqlx::query("UPDATE blobs SET last_accessed_at = strftime('%Y-%m-%dT%H:%M:%fZ','now', ?) WHERE digest = ?")
+                sqlx::query("UPDATE blobs SET last_accessed_at = strftime('%Y-%m-%dT%H:%M:%fZ','now', $1) WHERE digest = $2")
                     .bind(format!("-{days} days")).bind(digest).execute(&db).await.unwrap();
             }
         };
@@ -1149,7 +1146,7 @@ mod tests {
         let shared = storage.put(&b"published and cached"[..], None).await.unwrap();
         cache("shared", shared.digest.clone()).await;
         used_days_ago(shared.digest.clone(), 40).await;
-        sqlx::query("INSERT INTO cargo_hosted_versions (repository_id, name, version, index_entry, digest) VALUES ('repo', 'demo', '1.0.0', '{}', ?)")
+        sqlx::query("INSERT INTO cargo_hosted_versions (repository_id, name, version, index_entry, digest) VALUES ('repo', 'demo', '1.0.0', '{}', $1)")
             .bind(&shared.digest).execute(&storage.db).await.unwrap();
 
         // Serving `a` makes it the most recently used once access is flushed.
@@ -1163,7 +1160,7 @@ mod tests {
             assert!(!storage.exists(&evicted.digest).await.unwrap(), "least recently used files go first");
         }
         assert!(storage.exists(&shared.digest).await.unwrap(), "hosted bytes are never evicted");
-        let shared_cached: i64 = sqlx::query_scalar("SELECT count(*) FROM npm_tarball_cache WHERE digest = ?")
+        let shared_cached: i64 = sqlx::query_scalar("SELECT count(*) FROM npm_tarball_cache WHERE digest = $1")
             .bind(&shared.digest).fetch_one(&storage.db).await.unwrap();
         assert_eq!(shared_cached, 1, "nor are their cache rows");
 
@@ -1172,7 +1169,7 @@ mod tests {
         storage.flush_access().await.unwrap();
         used_days_ago(files[0].digest.clone(), 3).await;
         for (package, days) in [("old", 5), ("fresh", 0)] {
-            sqlx::query("INSERT INTO npm_package_cache (repository_id, package_name, variant, metadata_json, expires_at, updated_at) VALUES ('repo', ?, 'default', '{}', strftime('%Y-%m-%dT%H:%M:%fZ','now'), strftime('%Y-%m-%dT%H:%M:%fZ','now', ?))")
+            sqlx::query("INSERT INTO npm_package_cache (repository_id, package_name, variant, metadata_json, expires_at, updated_at) VALUES ('repo', $1, 'default', '{}', strftime('%Y-%m-%dT%H:%M:%fZ','now'), strftime('%Y-%m-%dT%H:%M:%fZ','now', $2))")
                 .bind(package).bind(format!("-{days} days")).execute(&storage.db).await.unwrap();
         }
         let idle = EvictionPolicy { max_bytes: None, max_idle: Some(Duration::from_secs(2 * 86_400)) };
@@ -1190,7 +1187,7 @@ mod tests {
         let path = storage.root.join(storage_key_for(&blob.digest));
         // Simulate a crash after the blob row was committed but before the file
         // was unlinked: the next pass must remove the catalogueless file.
-        sqlx::query("DELETE FROM blobs WHERE digest = ?").bind(&blob.digest)
+        sqlx::query("DELETE FROM blobs WHERE digest = $1").bind(&blob.digest)
             .execute(&storage.db).await.unwrap();
         assert!(path.exists());
 
@@ -1230,14 +1227,14 @@ mod tests {
         assert_eq!(report.unrepaired, vec![referenced.digest.clone()]);
         assert!(report.failures.is_empty(), "report: {report:?}");
         for digest in [&missing.digest, &corrupt.digest] {
-            let rows: i64 = sqlx::query_scalar("SELECT count(*) FROM blobs WHERE digest = ?")
+            let rows: i64 = sqlx::query_scalar("SELECT count(*) FROM blobs WHERE digest = $1")
                 .bind(digest)
                 .fetch_one(&storage.db)
                 .await
                 .unwrap();
             assert_eq!(rows, 0, "pruned row for {digest}");
         }
-        let kept: i64 = sqlx::query_scalar("SELECT count(*) FROM blobs WHERE digest = ?")
+        let kept: i64 = sqlx::query_scalar("SELECT count(*) FROM blobs WHERE digest = $1")
             .bind(&referenced.digest)
             .fetch_one(&storage.db)
             .await
@@ -1251,7 +1248,7 @@ mod tests {
         let blob = storage.put(&b"moved object"[..], None).await.unwrap();
         let expected = storage_key_for(&blob.digest);
         let wrong = format!("sha256/ff/ff/{}", blob.digest);
-        sqlx::query("UPDATE blobs SET storage_key = ? WHERE digest = ?")
+        sqlx::query("UPDATE blobs SET storage_key = $1 WHERE digest = $2")
             .bind(&wrong)
             .bind(&blob.digest)
             .execute(&storage.db)
@@ -1263,7 +1260,7 @@ mod tests {
         assert_eq!(report.audit.corrupt_objects, vec![blob.digest.clone()]);
         assert_eq!(report.pruned_catalog_rows, 0);
         assert!(report.failures.is_empty(), "report: {report:?}");
-        let key: String = sqlx::query_scalar("SELECT storage_key FROM blobs WHERE digest = ?")
+        let key: String = sqlx::query_scalar("SELECT storage_key FROM blobs WHERE digest = $1")
             .bind(&blob.digest)
             .fetch_one(&storage.db)
             .await

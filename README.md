@@ -46,7 +46,21 @@ VECTRA_DATABASE_PATH=./data/vectra.db cargo run
 
 The database directory is created automatically. SQLx migrations run at startup. SQLite is configured with WAL journaling, foreign-key enforcement, NORMAL synchronous mode and a five-second busy timeout. The connection pool is intentionally small because SQLite serializes writers.
 
-Do not put the SQLite database on a shared network filesystem or use one database file from multiple Vectra nodes. A future clustered deployment should use PostgreSQL with shared object storage.
+Do not put the SQLite database on a shared network filesystem or use one database file from multiple Vectra nodes.
+
+### PostgreSQL
+
+Set `VECTRA_DATABASE_URL` to a PostgreSQL URL (version 14 or later) and Vectra uses it instead of SQLite; the migrations in `migrations/postgres` run at startup against an empty database. Schema options go in the URL, for example `?options=-c%20search_path%3Dvectra`. The pool holds up to 32 connections. The password is masked in logs.
+
+```bash
+VECTRA_DATABASE_URL=postgres://vectra:secret@db:5432/vectra cargo run
+```
+
+Behaviour is the same on both databases; one set of queries serves both, and the PostgreSQL schema defines the three SQLite functions they use (`strftime`, `julianday`, `json_each`). Differences:
+
+- `POST /api/v1/maintenance/backup` and `vectra backup` take SQLite snapshots only and answer `501` on PostgreSQL: back it up with `pg_dump`.
+- There is no migration of an existing SQLite database into PostgreSQL; a proxy cache refills itself, hosted packages must be published again.
+- Several Vectra nodes on one PostgreSQL database are not supported yet: per-key locks, the collection hold and the background workers are still per process (see `docs/next-steps.md`).
 
 ## Repository management API
 
@@ -369,6 +383,7 @@ the workflow keeps the archive as a workflow artifact instead. `vectra
 | `VECTRA_PORT` | `8080` | HTTP port |
 | `VECTRA_STORAGE_PATH` | `./data/blobs` | Blob storage directory |
 | `VECTRA_DATABASE_PATH` | `./data/vectra.db` | SQLite database file |
+| `VECTRA_DATABASE_URL` | unset | `postgres://user:password@host:5432/db` to use PostgreSQL instead of SQLite |
 | `VECTRA_ALLOW_PRIVATE_UPSTREAMS` | unset | Allow upstreams on private/loopback addresses (internal registries only) |
 | `VECTRA_ADMIN_TOKEN` | unset | Bootstrap admin bearer token; enables authentication when set |
 | `VECTRA_GC_ENABLED` | `true` | Run the background garbage-collection worker |

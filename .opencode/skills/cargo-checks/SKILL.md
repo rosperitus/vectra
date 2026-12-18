@@ -31,7 +31,8 @@ SQLx. All commands run from the repository root.
 
 - `cargo fmt --check` is **not** a gate: the existing codebase is intentionally
   compact and not rustfmt-normalized.
-- `cargo test` should report 116 unit tests on the current tree: fourteen storage,
+- `cargo test` should report 117 unit tests on the current tree: one SQLite
+  connection-settings test, fourteen storage,
   garbage-collection, eviction and repair tests, three backup snapshot and hold
   tests, two configuration tests, seven upstream-resilience tests, nine PyPI
   adapter tests (two of them group merge and hosted shadowing), four hosted PyPI
@@ -48,6 +49,11 @@ SQLx. All commands run from the repository root.
   token and maintenance API tests (including group validation), one
   observability metrics test and nine admin UI tests (one covering group member
   forms).
+- With `VECTRA_TEST_POSTGRES_URL=postgres://user:pass@host:5432/db` the same
+  tests run on PostgreSQL, each in a fresh schema of that database (schemas are
+  left behind; drop the scratch database to clean up). The SQLite snapshot test
+  returns early there. `VECTRA_DATABASE_URL` points the npm end-to-end server
+  (and its checks) at PostgreSQL too.
 - `tests/npm_cli.rs` is an opt-in end-to-end test. Without `VECTRA_NPM_E2E=1`
   it prints a skip notice and returns; with the variable set it needs `npm` and
   network access: `VECTRA_NPM_E2E=1 cargo test --test npm_cli -- --nocapture`.

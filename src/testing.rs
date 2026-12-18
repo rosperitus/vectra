@@ -52,7 +52,7 @@ pub(crate) async fn insert_repository(
     kind: &str,
     config: &Value,
 ) {
-    sqlx::query("INSERT INTO repositories (id, name, format, kind, config) VALUES (?, ?, ?, ?, ?)")
+    sqlx::query("INSERT INTO repositories (id, name, format, kind, config) VALUES ($1, $2, $3, $4, $5)")
         .bind(id)
         .bind(name)
         .bind(format)
@@ -79,4 +79,21 @@ pub(crate) fn counting_upstream(hold: std::time::Duration) -> (u16, std::sync::A
         }
     });
     (port, connections)
+}
+
+/// The database a test should use: `fallback` (a SQLite path), or, when
+/// `VECTRA_TEST_POSTGRES_URL` is set, a fresh schema in that PostgreSQL
+/// database so tests stay isolated and can run in parallel. Schemas are left
+/// behind; drop the scratch database to clean up.
+pub(crate) async fn database(fallback: &str) -> String {
+    let Ok(url) = std::env::var("VECTRA_TEST_POSTGRES_URL") else { return fallback.to_owned() };
+    if crate::state::is_postgres(fallback) {
+        return fallback.to_owned();
+    }
+    use sqlx::Connection;
+    let schema = format!("t_{}", uuid::Uuid::new_v4().simple());
+    let mut connection = sqlx::PgConnection::connect(&url).await.expect("test PostgreSQL");
+    sqlx::query(&format!("CREATE SCHEMA {schema}")).execute(&mut connection).await.expect("create schema");
+    let separator = if url.contains('?') { '&' } else { '?' };
+    format!("{url}{separator}options=-c%20search_path%3D{schema}")
 }

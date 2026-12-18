@@ -124,7 +124,7 @@ fn is_owner(owners: &[Owner], token_id: &str) -> bool {
 
 async fn list_owners(state: &AppState, repository_id: &str, package: &str) -> Result<Vec<Owner>, sqlx::Error> {
     sqlx::query_as::<_, Owner>(
-        "SELECT username, email, token_id FROM npm_package_owners WHERE repository_id = ? AND package_name = ? ORDER BY username",
+        "SELECT username, email, token_id FROM npm_package_owners WHERE repository_id = $1 AND package_name = $2 ORDER BY username",
     )
     .bind(repository_id)
     .bind(package)
@@ -171,7 +171,7 @@ async fn owner_mutation(state: &AppState, repository_id: &str, package: &str, ac
     if owners.is_empty() {
         // Package must exist before owner mutation makes sense.
         let exists = sqlx::query_scalar::<_, i64>(
-            "SELECT EXISTS(SELECT 1 FROM npm_hosted_versions WHERE repository_id = ? AND package_name = ?)",
+            "SELECT CASE WHEN EXISTS (SELECT 1 FROM npm_hosted_versions WHERE repository_id = $1 AND package_name = $2) THEN 1 ELSE 0 END",
         )
         .bind(repository_id)
         .bind(package)
@@ -199,7 +199,7 @@ async fn owner_mutation(state: &AppState, repository_id: &str, package: &str, ac
     for (name, email) in desired {
         let token_id = match owners.iter().find(|(n, _, _)| *n == name) {
             Some((_, _, id)) => id.clone(),
-            None => match sqlx::query_scalar::<_, String>("SELECT id FROM auth_tokens WHERE name = ?")
+            None => match sqlx::query_scalar::<_, String>("SELECT id FROM auth_tokens WHERE name = $1")
                 .bind(&name).fetch_optional(&state.db).await {
                 Ok(Some(id)) => Some(id),
                 Ok(None) => return response(StatusCode::NOT_FOUND, format!("no token named '{name}'")),
@@ -213,13 +213,13 @@ async fn owner_mutation(state: &AppState, repository_id: &str, package: &str, ac
         Ok(tx) => tx,
         Err(error) => return database_failure(error),
     };
-    if let Err(error) = sqlx::query("DELETE FROM npm_package_owners WHERE repository_id = ? AND package_name = ?")
+    if let Err(error) = sqlx::query("DELETE FROM npm_package_owners WHERE repository_id = $1 AND package_name = $2")
         .bind(repository_id).bind(package).execute(&mut *tx).await {
         return database_failure(error);
     }
     for (name, email, token_id) in &resolved {
         if let Err(error) = sqlx::query(
-            "INSERT INTO npm_package_owners (repository_id, package_name, username, email, token_id) VALUES (?, ?, ?, ?, ?)",
+            "INSERT INTO npm_package_owners (repository_id, package_name, username, email, token_id) VALUES ($1, $2, $3, $4, $5)",
         )
         .bind(repository_id).bind(package).bind(name).bind(email).bind(token_id)
         .execute(&mut *tx).await {
@@ -348,7 +348,7 @@ pub(crate) async fn dist_tags_dispatch(
 
 async fn list_dist_tags(state: &AppState, repository_id: &str, package: &str, headers: &HeaderMap, method: &Method) -> Response<Body> {
     let tags = match sqlx::query_as::<_, (String, String)>(
-        "SELECT tag, version FROM npm_hosted_tags WHERE repository_id = ? AND package_name = ? ORDER BY tag",
+        "SELECT tag, version FROM npm_hosted_tags WHERE repository_id = $1 AND package_name = $2 ORDER BY tag",
     )
     .bind(repository_id)
     .bind(package)
@@ -360,7 +360,7 @@ async fn list_dist_tags(state: &AppState, repository_id: &str, package: &str, he
     };
     if tags.is_empty() {
         let exists = sqlx::query_scalar::<_, i64>(
-            "SELECT EXISTS(SELECT 1 FROM npm_hosted_versions WHERE repository_id = ? AND package_name = ?)",
+            "SELECT CASE WHEN EXISTS (SELECT 1 FROM npm_hosted_versions WHERE repository_id = $1 AND package_name = $2) THEN 1 ELSE 0 END",
         )
         .bind(repository_id)
         .bind(package)
@@ -398,7 +398,7 @@ async fn set_dist_tag(state: &AppState, repository_id: &str, package: &str, tag:
         return bad_request("dist-tag body must be a JSON string version");
     }
     let exists = sqlx::query_scalar::<_, i64>(
-        "SELECT EXISTS(SELECT 1 FROM npm_hosted_versions WHERE repository_id = ? AND package_name = ? AND version = ?)",
+        "SELECT CASE WHEN EXISTS (SELECT 1 FROM npm_hosted_versions WHERE repository_id = $1 AND package_name = $2 AND version = $3) THEN 1 ELSE 0 END",
     )
     .bind(repository_id)
     .bind(package)
@@ -411,7 +411,7 @@ async fn set_dist_tag(state: &AppState, repository_id: &str, package: &str, tag:
         Err(error) => return database_failure(error),
     }
     if let Err(error) = sqlx::query(
-        "INSERT INTO npm_hosted_tags (repository_id, package_name, tag, version) VALUES (?, ?, ?, ?) \
+        "INSERT INTO npm_hosted_tags (repository_id, package_name, tag, version) VALUES ($1, $2, $3, $4) \
          ON CONFLICT(repository_id, package_name, tag) DO UPDATE SET version = excluded.version",
     )
     .bind(repository_id)
@@ -432,7 +432,7 @@ async fn set_dist_tag(state: &AppState, repository_id: &str, package: &str, tag:
 
 async fn remove_dist_tag(state: &AppState, repository_id: &str, package: &str, tag: &str) -> Response<Body> {
     let result = sqlx::query(
-        "DELETE FROM npm_hosted_tags WHERE repository_id = ? AND package_name = ? AND tag = ?",
+        "DELETE FROM npm_hosted_tags WHERE repository_id = $1 AND package_name = $2 AND tag = $3",
     )
     .bind(repository_id)
     .bind(package)
@@ -487,7 +487,7 @@ pub(crate) async fn render_packument(
 ) -> Result<Option<Value>, sqlx::Error> {
     let rows = sqlx::query_as::<_, (String, String, String)>(
         "SELECT version, manifest_json, published_at FROM npm_hosted_versions \
-         WHERE repository_id = ? AND package_name = ? ORDER BY published_at, rowid",
+         WHERE repository_id = $1 AND package_name = $2 ORDER BY published_at, rowid",
     )
     .bind(repository_id)
     .bind(package)
@@ -509,7 +509,7 @@ pub(crate) async fn render_packument(
     }
 
     let tags = sqlx::query_as::<_, (String, String)>(
-        "SELECT tag, version FROM npm_hosted_tags WHERE repository_id = ? AND package_name = ? ORDER BY tag",
+        "SELECT tag, version FROM npm_hosted_tags WHERE repository_id = $1 AND package_name = $2 ORDER BY tag",
     )
     .bind(repository_id)
     .bind(package)
@@ -576,7 +576,7 @@ async fn download(
         return response(StatusCode::BAD_REQUEST, "invalid tarball filename");
     }
     let digest = match sqlx::query_scalar::<_, String>(
-        "SELECT digest FROM npm_hosted_versions WHERE repository_id = ? AND package_name = ? AND filename = ?",
+        "SELECT digest FROM npm_hosted_versions WHERE repository_id = $1 AND package_name = $2 AND filename = $3",
     )
     .bind(repository_id)
     .bind(package)
@@ -636,7 +636,7 @@ async fn publish(
     let _guard = lock.lock().await;
 
     let exists = sqlx::query_scalar::<_, i64>(
-        "SELECT EXISTS(SELECT 1 FROM npm_hosted_versions WHERE repository_id = ? AND package_name = ? AND version = ?)",
+        "SELECT CASE WHEN EXISTS (SELECT 1 FROM npm_hosted_versions WHERE repository_id = $1 AND package_name = $2 AND version = $3) THEN 1 ELSE 0 END",
     )
     .bind(repository_id)
     .bind(package)
@@ -683,7 +683,7 @@ async fn publish(
     };
     let inserted = sqlx::query(
         "INSERT INTO npm_hosted_versions (repository_id, package_name, version, manifest_json, digest, filename) \
-         VALUES (?, ?, ?, ?, ?, ?)",
+         VALUES ($1, $2, $3, $4, $5, $6)",
     )
     .bind(repository_id)
     .bind(package)
@@ -702,7 +702,7 @@ async fn publish(
     }
     for tag in tags {
         if let Err(error) = sqlx::query(
-            "INSERT INTO npm_hosted_tags (repository_id, package_name, tag, version) VALUES (?, ?, ?, ?) \
+            "INSERT INTO npm_hosted_tags (repository_id, package_name, tag, version) VALUES ($1, $2, $3, $4) \
              ON CONFLICT(repository_id, package_name, tag) DO UPDATE SET version = excluded.version",
         )
         .bind(repository_id)
@@ -719,8 +719,8 @@ async fn publish(
     // this transaction, so two first publishes cannot both own it.
     if let Some((actor_id, actor_name)) = actor {
         let claimed = sqlx::query(
-            "INSERT INTO npm_package_owners (repository_id, package_name, username, email, token_id) SELECT ?, ?, ?, '', ? \
-             WHERE NOT EXISTS (SELECT 1 FROM npm_package_owners WHERE repository_id = ? AND package_name = ?)",
+            "INSERT INTO npm_package_owners (repository_id, package_name, username, email, token_id) SELECT $1, $2, $3, '', $4 \
+             WHERE NOT EXISTS (SELECT 1 FROM npm_package_owners WHERE repository_id = $5 AND package_name = $6)",
         )
         .bind(repository_id).bind(package).bind(actor_name).bind(actor_id).bind(repository_id).bind(package)
         .execute(&mut *tx)
@@ -729,7 +729,7 @@ async fn publish(
             return database_failure(error);
         }
         let owns = sqlx::query_scalar::<_, i64>(
-            "SELECT EXISTS(SELECT 1 FROM npm_package_owners WHERE repository_id = ? AND package_name = ? AND token_id = ?)",
+            "SELECT CASE WHEN EXISTS (SELECT 1 FROM npm_package_owners WHERE repository_id = $1 AND package_name = $2 AND token_id = $3) THEN 1 ELSE 0 END",
         )
         .bind(repository_id).bind(package).bind(actor_id)
         .fetch_one(&mut *tx)
@@ -777,7 +777,7 @@ async fn apply_deprecations(state: &AppState, repository_id: &str, package: &str
         }
         let deprecated = manifest.get("deprecated");
         let row = sqlx::query_scalar::<_, String>(
-            "SELECT manifest_json FROM npm_hosted_versions WHERE repository_id = ? AND package_name = ? AND version = ?",
+            "SELECT manifest_json FROM npm_hosted_versions WHERE repository_id = $1 AND package_name = $2 AND version = $3",
         )
         .bind(repository_id)
         .bind(package)
@@ -807,7 +807,7 @@ async fn apply_deprecations(state: &AppState, repository_id: &str, package: &str
             Err(_) => return response(StatusCode::INTERNAL_SERVER_ERROR, "manifest serialization failed"),
         };
         if let Err(error) = sqlx::query(
-            "UPDATE npm_hosted_versions SET manifest_json = ? WHERE repository_id = ? AND package_name = ? AND version = ?",
+            "UPDATE npm_hosted_versions SET manifest_json = $1 WHERE repository_id = $2 AND package_name = $3 AND version = $4",
         )
         .bind(&manifest_json)
         .bind(repository_id)
@@ -1085,7 +1085,7 @@ mod tests {
         let token = "vct_test_ci_token";
         let token2 = "vct_test_other_token";
         for (id,name,tok) in [("t1","ci",token),("t2","other",token2)] {
-            sqlx::query("INSERT INTO auth_tokens (id,name,token_hash,scope,repository_id) VALUES (?,?,?,?,?)")
+            sqlx::query("INSERT INTO auth_tokens (id,name,token_hash,scope,repository_id) VALUES ($1,$2,$3,$4,$5)")
                 .bind(id).bind(name).bind(crate::auth::token_hash(tok)).bind("publish").bind("r1")
                 .execute(&state.db).await.unwrap();
         }
@@ -1138,7 +1138,7 @@ mod tests {
         // a new token that reuses the deleted owner's name inherits nothing
         let token3 = "vct_test_ci_reborn";
         sqlx::query("DELETE FROM auth_tokens WHERE id = 't1'").execute(&state.db).await.unwrap();
-        sqlx::query("INSERT INTO auth_tokens (id,name,token_hash,scope,repository_id) VALUES ('t3','ci',?,'publish','r1')")
+        sqlx::query("INSERT INTO auth_tokens (id,name,token_hash,scope,repository_id) VALUES ('t3','ci',$1,'publish','r1')")
             .bind(crate::auth::token_hash(token3)).execute(&state.db).await.unwrap();
         let body4 = json!({
             "name": "demo-pkg",

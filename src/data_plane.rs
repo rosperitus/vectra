@@ -642,7 +642,7 @@ pub(crate) fn document_response(
 /// so exactly one proxy per format is supported; zero or several yield `None`.
 pub(crate) async fn find_single_proxy(state: &AppState, format: &str) -> Result<Option<RepositoryRecord>, sqlx::Error> {
     let rows = sqlx::query_as::<_, RepositoryRecord>(
-        "SELECT id, kind, config FROM repositories WHERE format = ? AND kind = 'proxy' ORDER BY name LIMIT 2"
+        "SELECT id, kind, config FROM repositories WHERE format = $1 AND kind = 'proxy' ORDER BY name LIMIT 2"
     ).bind(format).fetch_all(&state.db).await?;
     if rows.len() != 1 { return Ok(None); }
     Ok(rows.into_iter().next())
@@ -650,7 +650,7 @@ pub(crate) async fn find_single_proxy(state: &AppState, format: &str) -> Result<
 
 /// The `format` repository called `name`, whatever its kind.
 pub(crate) async fn find_named(state: &AppState, format: &str, name: &str) -> Result<Option<RepositoryRecord>, sqlx::Error> {
-    sqlx::query_as::<_, RepositoryRecord>("SELECT id, kind, config FROM repositories WHERE format = ? AND name = ?")
+    sqlx::query_as::<_, RepositoryRecord>("SELECT id, kind, config FROM repositories WHERE format = $1 AND name = $2")
         .bind(format).bind(name).fetch_optional(&state.db).await
 }
 
@@ -683,7 +683,7 @@ pub(crate) async fn read_sources(
     let mut sources = Vec::with_capacity(ids.len());
     for id in ids {
         match sqlx::query_as::<_, RepositoryRecord>(
-            "SELECT id, kind, config FROM repositories WHERE id = ? AND format = ? AND kind != 'group'",
+            "SELECT id, kind, config FROM repositories WHERE id = $1 AND format = $2 AND kind != 'group'",
         )
         .bind(&id)
         .bind(format)
@@ -752,14 +752,14 @@ async fn read_metadata_row(
     state: &AppState, repo: &RepositoryRecord, package: &str, variant: MetadataVariant, search_all_variants: bool,
 ) -> Result<Option<CachedMetadata>, StatusCode> {
     let cached = sqlx::query_as::<_, CachedMetadata>(&format!(
-        "SELECT variant, metadata_json, etag, last_modified, {FRESHNESS_COLUMNS} FROM npm_package_cache WHERE repository_id = ? AND package_name = ? AND variant = ?"
+        "SELECT variant, metadata_json, etag, last_modified, {FRESHNESS_COLUMNS} FROM npm_package_cache WHERE repository_id = $1 AND package_name = $2 AND variant = $3"
     )).bind(&repo.id).bind(package).bind(variant.as_str()).fetch_optional(&state.db).await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     if cached.is_some() || !search_all_variants {
         return Ok(cached);
     }
     sqlx::query_as::<_, CachedMetadata>(&format!(
-        "SELECT variant, metadata_json, etag, last_modified, {FRESHNESS_COLUMNS} FROM npm_package_cache WHERE repository_id = ? AND package_name = ? ORDER BY expires_at DESC LIMIT 1"
+        "SELECT variant, metadata_json, etag, last_modified, {FRESHNESS_COLUMNS} FROM npm_package_cache WHERE repository_id = $1 AND package_name = $2 ORDER BY expires_at DESC LIMIT 1"
     )).bind(&repo.id).bind(package).fetch_optional(&state.db).await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
 }
@@ -821,7 +821,7 @@ async fn revalidate_metadata(
     };
     if response.status() == StatusCode::NOT_MODIFIED {
         if let Some(value) = cached {
-            sqlx::query("UPDATE npm_package_cache SET expires_at = strftime('%Y-%m-%dT%H:%M:%fZ','now', ?), updated_at = strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE repository_id = ? AND package_name = ? AND variant = ?")
+            sqlx::query("UPDATE npm_package_cache SET expires_at = strftime('%Y-%m-%dT%H:%M:%fZ','now', $1), updated_at = strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE repository_id = $2 AND package_name = $3 AND variant = $4")
                 .bind(&expires).bind(&repo.id).bind(package).bind(&value.variant).execute(&state.db).await.map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
             record_cache("npm", "metadata", CacheResult::Revalidated);
             return Ok((value.metadata_json, fresh_for));
@@ -844,7 +844,7 @@ async fn revalidate_metadata(
     // Validate without a DOM (a Value tree is several times the document) and keep the upstream bytes.
     serde_json::from_slice::<serde::de::IgnoredAny>(&body).map_err(|_| StatusCode::BAD_GATEWAY)?;
     let raw = String::from_utf8(body).map_err(|_| StatusCode::BAD_GATEWAY)?;
-    sqlx::query("INSERT INTO npm_package_cache(repository_id, package_name, variant, metadata_json, etag, last_modified, expires_at) VALUES (?, ?, ?, ?, ?, ?, strftime('%Y-%m-%dT%H:%M:%fZ','now', ?)) ON CONFLICT(repository_id, package_name, variant) DO UPDATE SET metadata_json=excluded.metadata_json, etag=excluded.etag, last_modified=excluded.last_modified, expires_at=excluded.expires_at, updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')")
+    sqlx::query("INSERT INTO npm_package_cache(repository_id, package_name, variant, metadata_json, etag, last_modified, expires_at) VALUES ($1, $2, $3, $4, $5, $6, strftime('%Y-%m-%dT%H:%M:%fZ','now', $7)) ON CONFLICT(repository_id, package_name, variant) DO UPDATE SET metadata_json=excluded.metadata_json, etag=excluded.etag, last_modified=excluded.last_modified, expires_at=excluded.expires_at, updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')")
         .bind(&repo.id).bind(package).bind(variant.as_str()).bind(&raw).bind(etag).bind(last_modified).bind(&expires).execute(&state.db).await.map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     record_cache("npm", "metadata", CacheResult::Miss);
     Ok((raw, fresh_for))
@@ -904,8 +904,8 @@ fn within_revalidate_window(stale_seconds: f64, policy: &CachePolicy) -> bool {
 /// SQL columns that say whether a cache row is fresh, for how much longer, or
 /// how long ago it expired.
 const FRESHNESS_COLUMNS: &str = "CASE WHEN expires_at > strftime('%Y-%m-%dT%H:%M:%fZ','now') THEN 1 ELSE 0 END AS fresh, \
-     MAX(0.0, (julianday(expires_at) - julianday('now')) * 86400.0) AS fresh_seconds, \
-     MAX(0.0, (julianday('now') - julianday(expires_at)) * 86400.0) AS stale_seconds";
+     CASE WHEN julianday(expires_at) > julianday('now') THEN (julianday(expires_at) - julianday('now')) * 86400.0 ELSE 0.0 END AS fresh_seconds, \
+     CASE WHEN julianday('now') > julianday(expires_at) THEN (julianday('now') - julianday(expires_at)) * 86400.0 ELSE 0.0 END AS stale_seconds";
 
 /// Returns the cached document when fresh; otherwise revalidates it with the
 /// stored `ETag` / `Last-Modified`, serving the stale copy on upstream failure
@@ -953,7 +953,7 @@ pub(crate) async fn load_index_fresh(
 
 async fn read_index_row(state: &AppState, cache: &IndexCache) -> Result<Option<CachedIndex>, StatusCode> {
     sqlx::query_as::<_, CachedIndex>(&format!(
-        "SELECT document_json, etag, last_modified, {FRESHNESS_COLUMNS} FROM {} WHERE repository_id = ? AND {} = ?",
+        "SELECT document_json, etag, last_modified, {FRESHNESS_COLUMNS} FROM {} WHERE repository_id = $1 AND {} = $2",
         cache.table, cache.key_column
     ))
     .bind(&cache.repository_id).bind(&cache.key)
@@ -1016,8 +1016,8 @@ async fn revalidate_index(
         StatusCode::NOT_MODIFIED => {
             let Some(cached) = cached else { return Err(StatusCode::BAD_GATEWAY) };
             sqlx::query(&format!(
-                "UPDATE {table} SET expires_at = strftime('%Y-%m-%dT%H:%M:%fZ','now', ?), \
-                 updated_at = strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE repository_id = ? AND {key_column} = ?"
+                "UPDATE {table} SET expires_at = strftime('%Y-%m-%dT%H:%M:%fZ','now', $1), \
+                 updated_at = strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE repository_id = $2 AND {key_column} = $3"
             ))
             .bind(&expires).bind(repository_id).bind(key)
             .execute(&state.db).await
@@ -1040,7 +1040,7 @@ async fn revalidate_index(
     })?;
     sqlx::query(&format!(
         "INSERT INTO {table} (repository_id, {key_column}, document_json, etag, last_modified, expires_at) \
-         VALUES (?, ?, ?, ?, ?, strftime('%Y-%m-%dT%H:%M:%fZ','now', ?)) \
+         VALUES ($1, $2, $3, $4, $5, strftime('%Y-%m-%dT%H:%M:%fZ','now', $6)) \
          ON CONFLICT(repository_id, {key_column}) DO UPDATE SET document_json = excluded.document_json, \
          etag = excluded.etag, last_modified = excluded.last_modified, expires_at = excluded.expires_at, \
          updated_at = strftime('%Y-%m-%dT%H:%M:%fZ','now')"
@@ -1134,7 +1134,7 @@ async fn serve_tarball(
     let lock = state.cache_lock(&key);
     let guard = lock.lock_owned().await;
     let cached = sqlx::query_as::<_, CachedTarball>(
-        "SELECT digest, content_type FROM npm_tarball_cache WHERE repository_id = ? AND package_name = ? AND filename = ?"
+        "SELECT digest, content_type FROM npm_tarball_cache WHERE repository_id = $1 AND package_name = $2 AND filename = $3"
     ).bind(&repo.id).bind(package).bind(filename).fetch_optional(&state.db).await;
     if let Ok(Some(cached)) = cached
         && let Ok((metadata, file)) = state.storage.open(&cached.digest).await
@@ -1181,7 +1181,7 @@ async fn serve_tarball(
             Err(StorageError::Io(_)) => return response(StatusCode::BAD_GATEWAY, "tarball stream failed"),
             Err(error) => { tracing::error!(%error, "failed to store npm tarball"); return response(StatusCode::INTERNAL_SERVER_ERROR, "tarball storage failed"); }
         };
-        if let Err(error) = sqlx::query("INSERT INTO npm_tarball_cache(repository_id, package_name, filename, digest, upstream_url, content_type) VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(repository_id, package_name, filename) DO UPDATE SET digest=excluded.digest, upstream_url=excluded.upstream_url, content_type=excluded.content_type")
+        if let Err(error) = sqlx::query("INSERT INTO npm_tarball_cache(repository_id, package_name, filename, digest, upstream_url, content_type) VALUES ($1, $2, $3, $4, $5, $6) ON CONFLICT(repository_id, package_name, filename) DO UPDATE SET digest=excluded.digest, upstream_url=excluded.upstream_url, content_type=excluded.content_type")
             .bind(&repo.id).bind(package).bind(filename).bind(&blob.digest).bind(target.as_str()).bind(&content_type).execute(&state.db).await {
             tracing::error!(%error, "failed to persist npm tarball cache entry");
             return response(StatusCode::INTERNAL_SERVER_ERROR, "tarball cache metadata failed");
@@ -1214,7 +1214,7 @@ async fn serve_tarball(
                 // Bytes were already forwarded to the client. If metadata
                 // persistence fails, log it but do not inject an error after a
                 // complete stream; the cache will just miss next time.
-                if let Err(error) = sqlx::query("INSERT INTO npm_tarball_cache(repository_id, package_name, filename, digest, upstream_url, content_type) VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(repository_id, package_name, filename) DO UPDATE SET digest=excluded.digest, upstream_url=excluded.upstream_url, content_type=excluded.content_type")
+                if let Err(error) = sqlx::query("INSERT INTO npm_tarball_cache(repository_id, package_name, filename, digest, upstream_url, content_type) VALUES ($1, $2, $3, $4, $5, $6) ON CONFLICT(repository_id, package_name, filename) DO UPDATE SET digest=excluded.digest, upstream_url=excluded.upstream_url, content_type=excluded.content_type")
                     .bind(&repo_id).bind(&package_name).bind(&filename_owned).bind(&blob.digest).bind(&target_url).bind(&content_type_owned).execute(&state_for_store.db).await {
                     tracing::error!(%error, "failed to persist npm tarball cache entry");
                     return;
@@ -1605,7 +1605,7 @@ mod tests {
         let (_dir, state) = crate::testing::app_state(true).await;
         let upstream = format!("https://127.0.0.1:{port}");
         crate::testing::insert_repository(&state, "p", "npmjs", "npm", "proxy", &serde_json::json!({"upstream_url": upstream})).await;
-        sqlx::query("INSERT INTO npm_package_cache(repository_id, package_name, variant, metadata_json, expires_at) VALUES ('p', 'pkg', 'default', ?, strftime('%Y-%m-%dT%H:%M:%fZ','now','+1 hour'))")
+        sqlx::query("INSERT INTO npm_package_cache(repository_id, package_name, variant, metadata_json, expires_at) VALUES ('p', 'pkg', 'default', $1, strftime('%Y-%m-%dT%H:%M:%fZ','now','+1 hour'))")
             .bind(format!(r#"{{"name":"pkg","versions":{{"1.0.0":{{"dist":{{"tarball":"{upstream}/pkg/-/pkg-1.0.0.tgz"}}}}}}}}"#))
             .execute(&state.db).await.unwrap();
         let app = router().with_state(state.clone());
@@ -1629,7 +1629,7 @@ mod tests {
             crate::testing::insert_repository(&state, id, name, "npm", "proxy", &serde_json::json!({
                 "upstream_url": upstream, "cache": {"stale_on_error": false, "stale_while_revalidate_seconds": window}
             })).await;
-            sqlx::query("INSERT INTO npm_package_cache(repository_id, package_name, variant, metadata_json, expires_at) VALUES (?, 'pkg', 'default', ?, strftime('%Y-%m-%dT%H:%M:%fZ','now','-60 seconds'))")
+            sqlx::query("INSERT INTO npm_package_cache(repository_id, package_name, variant, metadata_json, expires_at) VALUES ($1, 'pkg', 'default', $2, strftime('%Y-%m-%dT%H:%M:%fZ','now','-60 seconds'))")
                 .bind(id).bind(format!(r#"{{"name":"pkg","versions":{{"1.0.0":{{"dist":{{"tarball":"{upstream}/pkg/-/pkg-1.0.0.tgz"}}}}}}}}"#))
                 .execute(&state.db).await.unwrap();
         }

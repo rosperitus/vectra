@@ -181,7 +181,7 @@ pub async fn authorize_token(
     }
 
     let record = sqlx::query_as::<_, TokenRecord>(
-        "SELECT id, name, scope, repository_id FROM auth_tokens WHERE token_hash = ? AND (expires_at IS NULL OR expires_at > strftime('%Y-%m-%dT%H:%M:%fZ','now'))",
+        "SELECT id, name, scope, repository_id FROM auth_tokens WHERE token_hash = $1 AND (expires_at IS NULL OR expires_at > strftime('%Y-%m-%dT%H:%M:%fZ','now'))",
     )
     .bind(token_hash(token))
     .fetch_optional(&state.db)
@@ -604,7 +604,7 @@ mod tests {
             ("admin", admin, "admin", None::<&str>),
             ("repo", repo, "repository", Some("repo-a")),
         ] {
-            sqlx::query("INSERT INTO auth_tokens (id, name, token_hash, scope, repository_id) VALUES (?, ?, ?, ?, ?)")
+            sqlx::query("INSERT INTO auth_tokens (id, name, token_hash, scope, repository_id) VALUES ($1, $2, $3, $4, $5)")
                 .bind(format!("id-{name}"))
                 .bind(name)
                 .bind(token_hash(token))

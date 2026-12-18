@@ -391,7 +391,7 @@ async fn serve_crate(
     let lock = state.cache_lock(&format!("cargo:crate:{}:{name}:{version}", repo.id));
     let _guard = lock.lock().await;
     let cached = sqlx::query_as::<_, CachedCrate>(
-        "SELECT digest FROM cargo_crate_cache WHERE repository_id = ? AND name = ? AND version = ?",
+        "SELECT digest FROM cargo_crate_cache WHERE repository_id = $1 AND name = $2 AND version = $3",
     )
     .bind(&repo.id).bind(name).bind(version)
     .fetch_optional(&state.db).await;
@@ -421,7 +421,7 @@ async fn serve_crate(
         Err(response) => return response,
     };
     if let Err(error) = sqlx::query(
-        "INSERT INTO cargo_crate_cache (repository_id, name, version, digest, upstream_url) VALUES (?, ?, ?, ?, ?) \
+        "INSERT INTO cargo_crate_cache (repository_id, name, version, digest, upstream_url) VALUES ($1, $2, $3, $4, $5) \
          ON CONFLICT(repository_id, name, version) DO UPDATE SET digest = excluded.digest, upstream_url = excluded.upstream_url",
     )
     .bind(&repo.id).bind(name).bind(version).bind(&blob.digest).bind(target.as_str())
@@ -663,7 +663,7 @@ mod tests {
             .to_string();
             sqlx::query(
                 "INSERT INTO cargo_hosted_versions (repository_id, name, version, index_entry, digest) \
-                 VALUES (?, 'demo', ?, ?, ?)",
+                 VALUES ($1, 'demo', $2, $3, $4)",
             )
             .bind(id).bind(version).bind(entry).bind(&blob.digest)
             .execute(&state.db).await.unwrap();

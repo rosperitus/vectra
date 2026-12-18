@@ -68,7 +68,7 @@ pub(crate) async fn handle_admin_action(
 
 async fn yank(state: &AppState, repository_id: &str, project: &str, filename: &str, yanked: bool, reason: Option<String>) -> Response<Body> {
     let result = sqlx::query(
-        "UPDATE pypi_hosted_files SET yanked = ?, yanked_reason = ? WHERE repository_id = ? AND project = ? AND filename = ?",
+        "UPDATE pypi_hosted_files SET yanked = $1, yanked_reason = $2 WHERE repository_id = $3 AND project = $4 AND filename = $5",
     )
     .bind(if yanked { 1i64 } else { 0i64 })
     .bind(reason)
@@ -87,7 +87,7 @@ async fn yank(state: &AppState, repository_id: &str, project: &str, filename: &s
 async fn delete_file(state: &AppState, repository_id: &str, project: &str, filename: &str) -> Response<Body> {
     // Rows like this one keep a blob alive; once none points at it, the collector reclaims it.
     let result = sqlx::query(
-        "DELETE FROM pypi_hosted_files WHERE repository_id = ? AND project = ? AND filename = ?",
+        "DELETE FROM pypi_hosted_files WHERE repository_id = $1 AND project = $2 AND filename = $3",
     )
     .bind(repository_id)
     .bind(project)
@@ -120,7 +120,7 @@ pub(crate) async fn project_files(
     state: &AppState, repository_id: &str, project: &str,
 ) -> Result<Vec<Value>, sqlx::Error> {
     let rows = sqlx::query_as::<_, (String, String, Option<String>, i64, Option<String>)>(
-        "SELECT filename, digest, requires_python, yanked, yanked_reason FROM pypi_hosted_files WHERE repository_id = ? AND project = ? ORDER BY uploaded_at, rowid",
+        "SELECT filename, digest, requires_python, yanked, yanked_reason FROM pypi_hosted_files WHERE repository_id = $1 AND project = $2 ORDER BY uploaded_at, rowid",
     )
     .bind(repository_id)
     .bind(project)
@@ -149,7 +149,7 @@ pub(crate) async fn file_digest(
     state: &AppState, repository_id: &str, project: &str, filename: &str,
 ) -> Result<Option<String>, sqlx::Error> {
     sqlx::query_scalar::<_, String>(
-        "SELECT digest FROM pypi_hosted_files WHERE repository_id = ? AND project = ? AND filename = ?",
+        "SELECT digest FROM pypi_hosted_files WHERE repository_id = $1 AND project = $2 AND filename = $3",
     )
     .bind(repository_id)
     .bind(project)
@@ -164,7 +164,7 @@ pub(crate) async fn project_exists(
     state: &AppState, repository_id: &str, project: &str,
 ) -> Result<bool, sqlx::Error> {
     let found = sqlx::query_scalar::<_, i64>(
-        "SELECT EXISTS(SELECT 1 FROM pypi_hosted_files WHERE repository_id = ? AND project = ?)",
+        "SELECT CASE WHEN EXISTS (SELECT 1 FROM pypi_hosted_files WHERE repository_id = $1 AND project = $2) THEN 1 ELSE 0 END",
     )
     .bind(repository_id)
     .bind(project)
@@ -270,7 +270,7 @@ async fn upload(state: &AppState, repository_id: &str, repository_config: &str, 
     }
     let inserted = sqlx::query(
         "INSERT INTO pypi_hosted_files (repository_id, project, filename, version, digest, requires_python) \
-         VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT (repository_id, filename) DO NOTHING",
+         VALUES ($1, $2, $3, $4, $5, $6) ON CONFLICT (repository_id, filename) DO NOTHING",
     )
     .bind(repository_id)
     .bind(normalize(name))
@@ -381,7 +381,7 @@ mod tests {
             .await
             .unwrap();
         for (id, scope, secret) in [("t1", "publish", "vct_publish"), ("t2", "repository", "vct_read")] {
-            sqlx::query("INSERT INTO auth_tokens (id, name, token_hash, scope, repository_id) VALUES (?, ?, ?, ?, 'r1')")
+            sqlx::query("INSERT INTO auth_tokens (id, name, token_hash, scope, repository_id) VALUES ($1, $2, $3, $4, 'r1')")
                 .bind(id).bind(id).bind(crate::auth::token_hash(secret)).bind(scope)
                 .execute(&state.db).await.unwrap();
         }

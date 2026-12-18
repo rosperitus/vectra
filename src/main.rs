@@ -86,7 +86,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let addr: SocketAddr = format!("{}:{}", config.host, config.port).parse()?;
     let listener = TcpListener::bind(addr).await?;
     let shutdown_timeout = Duration::from_secs(config.shutdown_timeout_seconds);
-    info!(%addr, database = %config.database_path, shutdown_timeout_seconds = config.shutdown_timeout_seconds, "Vectra is listening");
+    info!(%addr, database = %state::redact(&config.database_path), shutdown_timeout_seconds = config.shutdown_timeout_seconds, "Vectra is listening");
 
     let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
     let server = axum::serve(listener, app.into_make_service_with_connect_info::<SocketAddr>())

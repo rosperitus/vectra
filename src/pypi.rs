@@ -259,7 +259,7 @@ async fn serve_file(
     let lock = state.cache_lock(&format!("pypi:file:{}:{project}:{filename}", repo.id));
     let _guard = lock.lock().await;
     let cached = sqlx::query_as::<_, CachedFile>(
-        "SELECT digest, content_type FROM pypi_file_cache WHERE repository_id = ? AND project = ? AND filename = ?",
+        "SELECT digest, content_type FROM pypi_file_cache WHERE repository_id = $1 AND project = $2 AND filename = $3",
     )
     .bind(&repo.id).bind(project).bind(filename)
     .fetch_optional(&state.db).await;
@@ -293,7 +293,7 @@ async fn serve_file(
     };
     if let Err(error) = sqlx::query(
         "INSERT INTO pypi_file_cache (repository_id, project, filename, digest, upstream_url, content_type) \
-         VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(repository_id, project, filename) DO UPDATE SET \
+         VALUES ($1, $2, $3, $4, $5, $6) ON CONFLICT(repository_id, project, filename) DO UPDATE SET \
          digest = excluded.digest, upstream_url = excluded.upstream_url, content_type = excluded.content_type",
     )
     .bind(&repo.id).bind(project).bind(filename).bind(&blob.digest).bind(target.as_str()).bind(&content_type)
@@ -747,7 +747,7 @@ mod tests {
         let document = json!({"meta": {"api-version": "1.0"}, "name": "demo", "files": [
             {"filename": "demo-1.0.tar.gz", "url": format!("{index}demo/demo-1.0.tar.gz"), "hashes": {"sha256": "ab12"}}
         ]});
-        sqlx::query("INSERT INTO pypi_project_cache (repository_id, project, document_json, expires_at) VALUES ('p', 'demo', ?, strftime('%Y-%m-%dT%H:%M:%fZ','now','+1 hour'))")
+        sqlx::query("INSERT INTO pypi_project_cache (repository_id, project, document_json, expires_at) VALUES ('p', 'demo', $1, strftime('%Y-%m-%dT%H:%M:%fZ','now','+1 hour'))")
             .bind(document.to_string()).execute(&state.db).await.unwrap();
         let app = crate::data_plane::router().with_state(state.clone());
         let get = |accept: &str| Request::builder().uri("/pypi/simple/demo/").header("accept", accept).body(Body::empty()).unwrap();
@@ -780,7 +780,7 @@ mod tests {
             let document = json!({"meta": {"api-version": "1.0"}, "name": "demo", "files": [
                 {"filename": "demo-1.0.tar.gz", "url": format!("{index}demo/demo-1.0.tar.gz"), "hashes": {"sha256": "ab12"}}
             ]});
-            sqlx::query("INSERT INTO pypi_project_cache (repository_id, project, document_json, expires_at) VALUES (?, 'demo', ?, strftime('%Y-%m-%dT%H:%M:%fZ','now','-60 seconds'))")
+            sqlx::query("INSERT INTO pypi_project_cache (repository_id, project, document_json, expires_at) VALUES ($1, 'demo', $2, strftime('%Y-%m-%dT%H:%M:%fZ','now','-60 seconds'))")
                 .bind(id).bind(document.to_string()).execute(&state.db).await.unwrap();
         }
         let app = crate::data_plane::router().with_state(state.clone());
@@ -817,7 +817,7 @@ mod tests {
             let blob = state.storage.put(bytes, None).await.unwrap();
             sqlx::query(
                 "INSERT INTO pypi_hosted_files (repository_id, project, filename, version, digest) \
-                 VALUES (?, ?, ?, ?, ?)",
+                 VALUES ($1, $2, $3, $4, $5)",
             )
             .bind(id).bind("demo").bind(filename).bind(version).bind(&blob.digest)
             .execute(&state.db).await.unwrap();
@@ -874,7 +874,7 @@ mod tests {
         let blob = state.storage.put(b"private".as_slice(), None).await.unwrap();
         sqlx::query(
             "INSERT INTO pypi_hosted_files (repository_id, project, filename, version, digest) \
-             VALUES ('h', 'demo', 'demo-1.0-py3-none-any.whl', '1.0', ?)",
+             VALUES ('h', 'demo', 'demo-1.0-py3-none-any.whl', '1.0', $1)",
         )
         .bind(&blob.digest)
         .execute(&state.db)

@@ -27,6 +27,29 @@ jobs:
         run: cargo clippy --all-targets --locked
         continue-on-error: true
 
+  postgres:
+    name: Tests on PostgreSQL
+    runs-on: ubuntu-latest
+    needs: test
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: vectra
+          POSTGRES_PASSWORD: vectra
+          POSTGRES_DB: vectra_test
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U vectra" --health-interval 2s --health-timeout 5s --health-retries 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Unit tests, each in its own schema
+        env:
+          VECTRA_TEST_POSTGRES_URL: postgres://vectra:vectra@127.0.0.1:5432/vectra_test
+        run: cargo test --locked
+
   npm-e2e:
     name: npm CLI end-to-end
     runs-on: ubuntu-latest
