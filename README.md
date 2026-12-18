@@ -272,6 +272,20 @@ location / {
 
 The filesystem backend stores immutable objects under `VECTRA_STORAGE_PATH/sha256/<2>/<2>/<digest>` and incomplete uploads under `.tmp`. Uploads are streamed in 256 KiB chunks, hashed with SHA-256, fsynced, atomically published with a same-filesystem hard link, and verified before catalog registration. SQLite stores blob metadata and logical references, not artifact bytes. See [docs/storage-engine.md](docs/storage-engine.md).
 
+### S3-compatible storage
+
+Set `VECTRA_S3_BUCKET` and blob objects go to that bucket instead, under the same keys (`sha256/<2>/<2>/<digest>`, after `VECTRA_S3_PREFIX/` when set); `VECTRA_STORAGE_PATH` then only holds temporary files. Endpoint, region and credentials come from the standard variables: `AWS_ENDPOINT_URL` (for MinIO, SeaweedFS, Ceph and other non-AWS servers; an `http://` endpoint is allowed), `AWS_REGION`, `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY` (or the usual AWS credential sources). Requests use path-style URLs unless `AWS_VIRTUAL_HOSTED_STYLE_REQUEST=true`. The bucket must exist; Vectra checks that it can reach it at startup and exits otherwise.
+
+```bash
+AWS_ENDPOINT_URL=http://minio:9000 AWS_ACCESS_KEY_ID=vectra AWS_SECRET_ACCESS_KEY=... \
+VECTRA_S3_BUCKET=vectra VECTRA_S3_PREFIX=prod cargo run
+```
+
+- Writes still go to a local temporary file first (hashing, and cold npm tarballs streamed to the waiting client), then up to the bucket: one `PUT` up to 8 MiB, a multipart upload above. The catalog row is written only after the object's size in the bucket matches; an object of that digest already there is not uploaded again.
+- Downloads stream from the bucket through Vectra. With `VECTRA_S3_REDIRECT_SECONDS=<n>` Vectra answers `302` to a URL signed for `n` seconds instead, so the bytes go from the bucket to the client directly; the clients must be able to reach the endpoint. npm keeps sending its `Authorization` header after a redirect to the same host name (it ignores the port), which S3 rejects next to a signed URL: give the bucket endpoint a different host name than Vectra. cargo and pip/uv drop the header; go was checked only without authentication.
+- Garbage collection, audit and repair list the bucket (`sha256/` under the prefix) instead of the directory; audit downloads every object to hash it.
+- Existing local blobs are not moved into a bucket.
+
 Blobs stay alive while any `blob_references`, `artifacts`, `npm_tarball_cache`, `pypi_file_cache`, `cargo_crate_cache`, `go_file_cache`, `cargo_hosted_versions` or `pypi_hosted_files` row owns them. The background collector runs at startup and then every `VECTRA_GC_INTERVAL_SECONDS`; it removes a blob only when it is unreferenced and older than `VECTRA_GC_GRACE_SECONDS`. The grace window protects a freshly written object whose owner row has not landed yet.
 
 Garbage collection is crash-safe: the blob row is deleted first, then the file, so a crash never leaves a catalogued object that cannot be downloaded. Files that lost their row, leftover `.tmp` uploads and `npm_tarball`, `pypi_file`, `cargo_crate` and `go_file` references whose cache row vanished are reconciled on the next pass. Admins can trigger a pass synchronously with `POST /api/v1/maintenance/gc`, which returns the counters (pruned references, deleted blobs and objects, swept orphans, removed temporary files, failures).
@@ -381,7 +395,10 @@ the workflow keeps the archive as a workflow artifact instead. `vectra
 |---|---|---|
 | `VECTRA_HOST` | `0.0.0.0` | HTTP bind address |
 | `VECTRA_PORT` | `8080` | HTTP port |
-| `VECTRA_STORAGE_PATH` | `./data/blobs` | Blob storage directory |
+| `VECTRA_STORAGE_PATH` | `./data/blobs` | Blob storage directory (temporary files only with S3) |
+| `VECTRA_S3_BUCKET` | unset | Store blob objects in this S3-compatible bucket; see [S3-compatible storage](#s3-compatible-storage) |
+| `VECTRA_S3_PREFIX` | empty | Key prefix inside the bucket |
+| `VECTRA_S3_REDIRECT_SECONDS` | `0` | Answer downloads with a redirect to a URL signed for this long; `0` streams through Vectra |
 | `VECTRA_DATABASE_PATH` | `./data/vectra.db` | SQLite database file |
 | `VECTRA_DATABASE_URL` | unset | `postgres://user:password@host:5432/db` to use PostgreSQL instead of SQLite |
 | `VECTRA_ALLOW_PRIVATE_UPSTREAMS` | unset | Allow upstreams on private/loopback addresses (internal registries only) |

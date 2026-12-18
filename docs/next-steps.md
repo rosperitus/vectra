@@ -16,6 +16,9 @@ serve that goal come first.
 - Unit tests: `NO_PROXY=127.0.0.1,localhost no_proxy=127.0.0.1,localhost cargo test`
   (the sandbox `HTTP_PROXY` otherwise intercepts the local mock upstreams).
   npm end to end: `VECTRA_NPM_E2E=1 cargo test --test npm_cli`.
+- The same tests with blobs in S3: `VECTRA_TEST_S3_BUCKET=<bucket>` plus
+  `AWS_ENDPOINT_URL`, `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY` (MinIO images
+  are no longer published; SeaweedFS `server -s3` works, see the CI job).
 - The same tests on PostgreSQL: add `VECTRA_TEST_POSTGRES_URL=postgres://...`
   (a scratch database; each test makes its own schema). Any SQL change runs on
   both: write `$N` placeholders, and check that a new SQLite function exists in
@@ -34,34 +37,7 @@ serve that goal come first.
   parallel there. An `errno -122` (EDQUOT) or an empty npm error log means the
   quota, not Vectra.
 
-## 1. S3-compatible blob storage
-
-Why: the second half of several nodes (PostgreSQL, the first half, is done); also lets the blob store outgrow a disk.
-
-Today: `FilesystemBlobStorage` writes a temp file with incremental SHA-256,
-`fsync`, hard-link publish, serves blobs from a memory map, tees cold
-tarballs to the client through the growing temp file, and walks the
-directory for audit, repair and GC.
-
-Approach:
-- A blob backend with two implementations, filesystem and S3; keep the
-  digest key layout `sha256/<2>/<2>/<digest>` as the object key.
-- Writes still land in a local temp file (hash, size, tee to the client), then
-  upload (multipart for large blobs); the object is published only after the
-  upload completes, so a reader never sees a partial object.
-- Reads: stream from S3, or redirect to a presigned URL where the client
-  allows it (configurable; npm, pip, cargo and go follow redirects).
-- GC, audit, repair list and delete objects; eviction keeps using the access
-  times in the database.
-- Pick the client crate at stage start (verify features: multipart, custom
-  endpoint, path-style addressing for MinIO); config: endpoint, region,
-  bucket, prefix, credentials from env.
-
-Done when: unit tests run against MinIO from a container (skipped without
-`VECTRA_TEST_S3_URL`), live npm/pip/cargo/go installs work with S3, load test
-recorded for both backends.
-
-## 2. Go improvements
+## 1. Go improvements
 
 Why: Go is the least complete format: one unnamed proxy, no groups, no
 checksum database, no hosted modules.
@@ -81,9 +57,10 @@ Done when: `go mod download` and `go build` work through named, group and
 hosted repositories with `GOSUMDB` verification through Vectra, recorded in
 `docs/status.md`.
 
-## 3. Several nodes
+## 2. Several nodes
 
-Why: PostgreSQL and stage 1 make shared state possible; this stage makes it correct.
+Why: PostgreSQL and S3-compatible storage make shared state possible; this
+stage makes it correct.
 
 - `cache_lock` per-key locks become PostgreSQL advisory locks when the database
   is PostgreSQL (in-process locks stay for SQLite). Today they are what keeps
@@ -102,7 +79,7 @@ parallel `npm ci`/`uv pip install` run with no duplicate upstream fetches per
 key beyond one per node, and GC on one node never deletes a blob the other is
 writing.
 
-## 4. Later
+## 3. Later
 
 - RBAC, user accounts, OIDC; audit log of admin actions.
 - OpenTelemetry tracing.
@@ -118,6 +95,7 @@ happens.
 |---|---|---|
 | `src/storage.rs` (`flush_access`) | Access times rounded to the maintenance interval, lost on a crash | LRU order needs to be exact |
 | `src/storage.rs` (`evict`) | All eviction candidates loaded at once | The cache holds millions of files |
+| `src/storage.rs` (`list_objects`) | GC and audit hold the whole object listing (directory or bucket) in memory | The store holds millions of objects |
 | `src/data_plane.rs` (`blob_response`) | Blobs served from a memory map; a blob file truncated in place would crash the server (SIGBUS) | Anything other than Vectra can write to the storage directory |
 | `src/data_plane.rs` (`PreparedCache`) | Oldest-first eviction of prepared npm documents | Many hot packages and a low hit rate |
 | `src/pypi.rs` | No PEP 658 metadata files; `Accept` q-values ignored | Resolver speed on large graphs matters |

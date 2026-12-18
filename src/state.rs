@@ -1,4 +1,4 @@
-use crate::{auth::FailureLimiter, config::Config, storage::FilesystemBlobStorage, upstream::{Policy, UpstreamResilience}};
+use crate::{auth::FailureLimiter, config::Config, storage::BlobStorage, upstream::{Policy, UpstreamResilience}};
 use sqlx::{any::AnyPoolOptions, AnyPool, Executor};
 use std::{collections::HashMap, path::Path, sync::{atomic::AtomicBool, Arc, Mutex as StdMutex, Weak}, time::Duration};
 use tokio::sync::Mutex as AsyncMutex;
@@ -7,7 +7,7 @@ use tokio::sync::Mutex as AsyncMutex;
 pub struct AppState {
     pub config: Arc<Config>,
     pub db: AnyPool,
-    pub storage: FilesystemBlobStorage,
+    pub storage: BlobStorage,
     pub http: reqwest::Client,
     pub auth_enabled: Arc<AtomicBool>,
     pub upstream: Arc<UpstreamResilience>,
@@ -81,7 +81,11 @@ impl AppState {
 impl AppState {
     pub async fn new(config: Config) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
         #[cfg(test)]
-        let config = Config { database_path: crate::testing::database(&config.database_path).await, ..config };
+        let config = Config {
+            database_path: crate::testing::database(&config.database_path).await,
+            s3: crate::testing::s3(config.s3),
+            ..config
+        };
         // SQLite queries take microseconds and writes are serialized anyway;
         // PostgreSQL answers over the network, so more requests wait on it at once
         // (tarballs under load: 7.3k req/s with 5 connections, 11k with 32).
@@ -91,7 +95,7 @@ impl AppState {
         let db = open_database(&config.database_path, connections).await?;
         tracing::info!(database = %redact(&config.database_path), "database connected and migrated");
 
-        let storage = FilesystemBlobStorage::new(&config.storage_path, db.clone()).await?;
+        let storage = BlobStorage::new(&config.storage_path, db.clone(), config.s3.as_ref()).await?;
         let resolver = Arc::new(crate::net::PublicOnlyResolver::new(config.allow_private_upstreams));
         let http = reqwest::Client::builder()
             .connect_timeout(Duration::from_secs(5))

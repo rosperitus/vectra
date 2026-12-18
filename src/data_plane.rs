@@ -385,7 +385,8 @@ async fn serve_tarball_from_sources(
         };
         match served.status() {
             StatusCode::NOT_FOUND => {}
-            StatusCode::OK | StatusCode::NOT_MODIFIED => return served,
+            // A redirect is a stored object signed for the client (`VECTRA_S3_REDIRECT_SECONDS`).
+            status if status.is_success() || status.is_redirection() => return served,
             status => {
                 first_error.get_or_insert(status);
             }
@@ -1268,7 +1269,24 @@ fn find_tarball_url(raw: &str, filename: &str) -> Result<Option<String>, serde_j
     }))
 }
 
-pub(crate) fn blob_response(file: tokio::fs::File, size: i64, content_type: Option<&str>, method: &Method) -> Response<Body> {
+pub(crate) fn blob_response(blob: crate::storage::BlobBody, size: i64, content_type: Option<&str>, method: &Method) -> Response<Body> {
+    use crate::storage::BlobBody;
+    let file = match blob {
+        BlobBody::File(file) => file,
+        // A signed URL expires, so the redirect itself must not be cached.
+        BlobBody::Redirect(url) => {
+            return Response::builder()
+                .status(StatusCode::FOUND)
+                .header(header::LOCATION, url)
+                .header(header::CACHE_CONTROL, "no-store")
+                .body(Body::empty())
+                .unwrap_or_else(|_| response(StatusCode::INTERNAL_SERVER_ERROR, "response build failed"));
+        }
+        BlobBody::Stream(stream) => {
+            let body = if *method == Method::HEAD || size == 0 { Body::empty() } else { Body::from_stream(stream) };
+            return blob_response_body(body, size, content_type);
+        }
+    };
     let mut builder = Response::builder().status(StatusCode::OK)
         .header(header::CONTENT_LENGTH, size.to_string())
         .header(header::CACHE_CONTROL, "public, max-age=31536000, immutable");
@@ -1588,7 +1606,7 @@ mod tests {
             let path = dir.path().join(name);
             std::fs::write(&path, bytes).unwrap();
             let file = tokio::fs::File::open(&path).await.unwrap();
-            let response = blob_response(file, bytes.len() as i64, None, &method);
+            let response = blob_response(crate::storage::BlobBody::File(file), bytes.len() as i64, None, &method);
             assert_eq!(response.headers()[header::CONTENT_LENGTH], bytes.len().to_string(), "{name}");
             let body = response.into_body().collect().await.unwrap().to_bytes();
             assert_eq!(&body[..], expected, "{name}");

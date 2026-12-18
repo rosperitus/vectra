@@ -426,7 +426,8 @@ async fn group_file(
         let served = serve_file(state, source, &settings, project, filename, method).await;
         match served.status() {
             StatusCode::NOT_FOUND => {}
-            StatusCode::OK => return served,
+            // A redirect is a stored object signed for the client (`VECTRA_S3_REDIRECT_SECONDS`).
+            status if status.is_success() || status.is_redirection() => return served,
             status => {
                 first_error.get_or_insert(status);
             }

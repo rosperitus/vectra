@@ -1,9 +1,24 @@
+/// Where blob objects live when they are not on the local filesystem.
+/// Endpoint, region and credentials come from the standard `AWS_*` variables.
+#[derive(Clone, Debug)]
+pub struct S3Config {
+    pub bucket: String,
+    /// Key prefix inside the bucket, without a trailing slash; empty for none.
+    pub prefix: String,
+    /// Answer downloads with a redirect to a URL signed for this long; `0`
+    /// streams the object through Vectra.
+    pub redirect_seconds: u64,
+}
+
 #[derive(Clone, Debug)]
 pub struct Config {
     pub host: String,
     pub port: u16,
     pub log_level: String,
     pub storage_path: String,
+    /// Blob objects in an S3-compatible bucket instead of `storage_path`
+    /// (which then only holds temporary files).
+    pub s3: Option<S3Config>,
     /// A SQLite file path, or a `postgres://` URL (from `VECTRA_DATABASE_URL`).
     pub database_path: String,
     pub allow_private_upstreams: bool,
@@ -63,6 +78,11 @@ impl Config {
                 .unwrap_or(8080),
             log_level: env_or("RUST_LOG", "info"),
             storage_path: env_or("VECTRA_STORAGE_PATH", "./data/blobs"),
+            s3: env_optional("VECTRA_S3_BUCKET").map(|bucket| S3Config {
+                bucket,
+                prefix: env_optional("VECTRA_S3_PREFIX").unwrap_or_default(),
+                redirect_seconds: env_u64("VECTRA_S3_REDIRECT_SECONDS", 0),
+            }),
             database_path: env_optional("VECTRA_DATABASE_URL")
                 .unwrap_or_else(|| env_or("VECTRA_DATABASE_PATH", "./data/vectra.db")),
             allow_private_upstreams: env_flag("VECTRA_ALLOW_PRIVATE_UPSTREAMS"),

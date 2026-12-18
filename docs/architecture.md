@@ -21,4 +21,4 @@ The database stores metadata only. Artifact bytes belong in the content-addresse
 
 ## Storage Engine
 
-The MVP uses a filesystem-backed content-addressed blob store. SHA-256 determines the immutable object key. Uploads stream through a bounded buffer into a private temporary file, then publish atomically and register metadata in SQLite. The database contains metadata and logical references only; package bytes remain on the filesystem. See `storage-engine.md` for write/read protocols and crash semantics.
+The blob store is content-addressed: SHA-256 determines the immutable object key. Objects live on the filesystem or, with `VECTRA_S3_BUCKET`, in an S3-compatible bucket under the same keys. Uploads stream through a bounded buffer into a private local temporary file, then publish (hard link, or upload with a size check) and register metadata in the database. The database contains metadata and logical references only; package bytes live in the object store. See `storage-engine.md` for write/read protocols and crash semantics.

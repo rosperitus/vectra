@@ -391,6 +391,7 @@ mod tests {
             port: 0,
             log_level: "error".to_owned(),
             storage_path: dir.path().join("blobs").to_string_lossy().into_owned(),
+            s3: None,
             database_path: dir.path().join("vectra.db").to_string_lossy().into_owned(),
             allow_private_upstreams: false,
             admin_token: admin_token.map(str::to_owned),

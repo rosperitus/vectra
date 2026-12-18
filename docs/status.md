@@ -3,7 +3,7 @@
 Living document: what is implemented, what is verified, and what comes next.
 Update it whenever a milestone lands.
 
-- Last updated: 2026-12-18 (PostgreSQL backend)
+- Last updated: 2026-12-18 (PostgreSQL backend, S3-compatible storage)
 - Branch: `main`
 - Recent commits: group repositories, repository detail page in the admin UI,
   and hosted npm publishing (`npm publish`)
@@ -55,6 +55,11 @@ PyPI and Cargo behind one URL per format.
 
 ### Storage Engine
 - [x] Filesystem content-addressed store (`sha256/<2>/<2>/<digest>`)
+- [x] S3-compatible object storage (`VECTRA_S3_BUCKET`, `VECTRA_S3_PREFIX`,
+  endpoint and keys from `AWS_*`, through `object_store`): local temporary
+  file, then `PUT` or multipart upload with a size check before the catalog
+  row; downloads streamed or redirected to a signed URL
+  (`VECTRA_S3_REDIRECT_SECONDS`); GC, audit and repair over the bucket listing
 - [x] Streaming writes in 256 KiB chunks with incremental SHA-256
 - [x] `fsync` + atomic hard-link publish + read-back verification
 - [x] Deduplication of identical bytes and idempotent blob references
@@ -219,9 +224,10 @@ PyPI and Cargo behind one URL per format.
   `VECTRA_STALE_ON_ERROR`; `VECTRA_PREPARED_CACHE_BYTES` for prepared npm metadata
 
 ### Verification performed
-- `cargo build`, `cargo check`, `cargo test` pass; 117 unit tests green,
-  on SQLite and on PostgreSQL (`VECTRA_TEST_POSTGRES_URL`)
-  (1 database connection settings, 12 storage, GC, eviction and repair, 3 backup, 2 configuration, 7 upstream
+- `cargo build`, `cargo check`, `cargo test` pass; 118 unit tests green,
+  on SQLite and on PostgreSQL (`VECTRA_TEST_POSTGRES_URL`), with blobs on the
+  filesystem and in S3 (`VECTRA_TEST_S3_BUCKET`)
+  (1 database connection settings, 1 S3 storage, 12 storage, GC, eviction and repair, 3 backup, 2 configuration, 7 upstream
   resilience, 17 npm adapter and group resolution, 4 hosted npm publishing/group,
   9 PyPI adapter, 3 hosted PyPI, 6 Cargo adapter, 3 hosted Cargo, 3 Go adapter,
   3 cache policy, 4 upstream network policy, 10 authentication, 12 repository,
@@ -419,6 +425,22 @@ PyPI and Cargo behind one URL per format.
   JSON simple index; `.../unyank` cleared it; `DELETE .../admin/.../demo_lib-1.0.0.tar.gz`
   returned `204`, file download became `404`, index listed only wheel.
   `uv pip install --index-url ... demo-lib==1.0.0` installed the remaining wheel.
+- S3-compatible storage (2026-12-18, release build, SeaweedFS 4.58 S3 gateway in a
+  local container, SQLite catalog): 118 unit tests pass with
+  `VECTRA_TEST_S3_BUCKET` (also together with PostgreSQL), including an S3
+  storage test of dedup, a 9 MiB multipart upload, streamed and signed-URL
+  reads, audit, repair of a lost object and orphan sweep. Live, each client
+  cold and warm: `npm install express@4` (67 packages), `uv pip install
+  requests`, `cargo fetch` (serde_json, 11 crates) and `go mod download
+  github.com/google/uuid` with objects streamed through Vectra and with
+  redirects to signed URLs; with authentication on and redirects, npm, uv and
+  cargo too. 84-87 objects in the bucket, none on local disk, no temporary
+  leftovers, audit clean. A logging proxy in front of the bucket showed cargo
+  and uv never send `Authorization` to the signed URL; npm does when the
+  bucket has the same host name as Vectra (port ignored) and does not with a
+  different host name. Tarball load (50 clients, warm): 16k req/s from disk,
+  6.4k req/s streamed from the bucket. Fixed on the way: npm, PyPI and Cargo
+  member loops treated a redirect as a failed member.
 - PostgreSQL backend (2026-12-18, PostgreSQL 14.11, release build): all 117
   unit tests and the npm CLI end-to-end test pass on PostgreSQL (and on
   SQLite). Live clients on PostgreSQL: `npm install express@4` (67 packages),
@@ -556,6 +578,7 @@ PyPI and Cargo behind one URL per format.
 | Deletion | Repository deletion cascades metadata; blob bytes become collectable only after the grace period, and generic owner types other than `npm_tarball`, `pypi_file`, `cargo_crate` and `go_file` are never reference-pruned |
 | Integrity | Audit/repair cannot restore missing or corrupt bytes: referenced breakage is reported as unrepaired and left in place, and repair has to re-hash every catalogued object |
 | Backup | The collection hold lives in the running process, so a restart clears it; snapshots are never pruned automatically, and blob bytes are copied by the operator; snapshots are SQLite-only (PostgreSQL: `pg_dump`) |
+| S3 storage | Audit downloads every object; GC and audit keep the bucket listing in memory; no move of existing local blobs into a bucket; redirect mode needs clients that can reach the bucket (and, for npm with auth, a bucket host name other than Vectra's); go not checked with authentication |
 | PostgreSQL | One node per database: per-key locks, the collection hold, limiters and background workers are per process; no SQLite-to-PostgreSQL data migration; list ordering follows the database collation |
 | Protocols | Go is proxy-only, does not proxy the checksum database and needs HTTPS for authenticated clients; Cargo hosted has publish and yank but no owners or search API and does not inspect `.crate` contents; the Cargo proxy does not read the upstream `config.json`; groups exist for npm, PyPI and Cargo but not Go; PyPI hosted supports upload, yank/unyank (with an optional reason), and admin delete but does not inspect uploaded metadata; the PyPI proxy has no PEP 658 metadata files or root project list, and the upstream must support PEP 691 JSON |
 | Groups | A cold group read queries every proxy member that is not shadowed by a hosted member, and the merged npm/PyPI/Cargo answer is not cached as one row; a package name in a hosted member hides the same name from proxies for every version; deleting a member leaves its id in the config, skipped at read time |
@@ -567,8 +590,8 @@ PyPI and Cargo behind one URL per format.
 ## Next steps
 
 The ordered plan, with approach, touch points and done criteria for each
-stage, is in [docs/next-steps.md](next-steps.md): S3-compatible blob storage,
-Go improvements, several nodes, then the rest of production and scale.
+stage, is in [docs/next-steps.md](next-steps.md): Go improvements, several
+nodes, then the rest of production and scale.
 
 ## Phase map (from `docs/vectra-technical-specification.md`)
 
@@ -579,7 +602,7 @@ Go improvements, several nodes, then the rest of production and scale.
 | 3 | Performance and reliability | Mostly done: coalescing, prepared gzip npm metadata, cache eviction, load generator and a measured run; no cross-node coordination |
 | 4 | Management and production hardening | Not started |
 | 5 | Maven, OCI, NuGet | Not started |
-| 6 | Enterprise (cluster, S3, OIDC, OTel, k8s) | Not started |
+| 6 | Enterprise (cluster, S3, OIDC, OTel, k8s) | PostgreSQL and S3-compatible storage done; several nodes, OIDC, OTel, k8s not started |
 
 ## How to verify
 
@@ -587,6 +610,8 @@ Go improvements, several nodes, then the rest of production and scale.
 cargo check --all-targets
 cargo test
 VECTRA_TEST_POSTGRES_URL=postgres://user:pass@127.0.0.1:5432/scratch cargo test   # the same on PostgreSQL
+AWS_ENDPOINT_URL=http://127.0.0.1:9000 AWS_ACCESS_KEY_ID=... AWS_SECRET_ACCESS_KEY=... \
+  VECTRA_TEST_S3_BUCKET=scratch cargo test                                        # blobs in an S3 bucket
 cargo clippy --all-targets   # style warnings only, not a gate
 ```
 

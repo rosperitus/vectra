@@ -50,6 +50,34 @@ jobs:
           VECTRA_TEST_POSTGRES_URL: postgres://vectra:vectra@127.0.0.1:5432/vectra_test
         run: cargo test --locked
 
+  s3:
+    name: Tests with blobs in S3
+    runs-on: ubuntu-latest
+    needs: test
+    env:
+      AWS_ENDPOINT_URL: http://127.0.0.1:19000
+      AWS_ACCESS_KEY_ID: vectra
+      AWS_SECRET_ACCESS_KEY: vectra-s3-secret
+      AWS_REGION: us-east-1
+      VECTRA_TEST_S3_BUCKET: vectra-test
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Start an S3-compatible server (SeaweedFS)
+        run: |
+          docker run -d --name s3 -p 127.0.0.1:19000:8333 \
+            -e AWS_ACCESS_KEY_ID -e AWS_SECRET_ACCESS_KEY \
+            chrislusf/seaweedfs:latest server -dir=/data -s3 -s3.port=8333 -ip.bind=0.0.0.0
+          for i in $(seq 60); do
+            curl -sf -o /dev/null --aws-sigv4 aws:amz:us-east-1:s3 --user "$AWS_ACCESS_KEY_ID:$AWS_SECRET_ACCESS_KEY" \
+              -X PUT "$AWS_ENDPOINT_URL/$VECTRA_TEST_S3_BUCKET" && exit 0
+            sleep 2
+          done
+          docker logs s3; exit 1
+      - name: Unit tests, each under its own key prefix
+        run: cargo test --locked
+
   npm-e2e:
     name: npm CLI end-to-end
     runs-on: ubuntu-latest

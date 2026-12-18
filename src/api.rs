@@ -906,6 +906,7 @@ mod tests {
             port: 0,
             log_level: "error".to_owned(),
             storage_path: dir.path().join("blobs").to_string_lossy().into_owned(),
+            s3: None,
             database_path: dir.path().join("vectra.db").to_string_lossy().into_owned(),
             allow_private_upstreams,
             admin_token: admin_token.map(str::to_owned),
@@ -1345,6 +1346,9 @@ mod tests {
     async fn audit_and_repair_endpoints_require_admin_and_reconcile() {
         let admin = "bootstrap-admin";
         let (_dir, state, app) = test_app_with(Some(admin), false).await;
+        if state.config.s3.is_some() {
+            return; // removes a file from disk; storage::tests covers S3
+        }
 
         let (status, _) = send(&app, Method::POST, "/maintenance/audit", None).await;
         assert_eq!(status, StatusCode::UNAUTHORIZED);

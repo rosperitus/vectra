@@ -1,20 +1,24 @@
+use futures_util::{stream::BoxStream, StreamExt, TryStreamExt};
+use object_store::{aws::{AmazonS3, AmazonS3Builder}, path::Path as ObjectPath, signer::Signer, ObjectStore, PutPayload, WriteMultipart};
 use sha2::{Digest as _, Sha256};
 use sqlx::AnyPool;
-use std::{collections::HashSet, io, path::{Path, PathBuf}, sync::{Arc, Mutex as StdMutex}, time::Duration};
+use std::{collections::HashSet, io, path::{Path, PathBuf}, sync::{Arc, Mutex as StdMutex}, time::{Duration, SystemTime}};
 use thiserror::Error;
 use tokio::{fs, io::{AsyncRead, AsyncReadExt, AsyncWriteExt}, sync::{oneshot, watch}};
 use uuid::Uuid;
 
 const CHUNK_SIZE: usize = 256 * 1024;
+/// Objects up to this size go to S3 in one `PUT`; larger ones in parts of it.
+const S3_PART_SIZE: usize = 8 * 1024 * 1024;
 
-/// How far a [`FilesystemBlobStorage::put_with_tee`] write has got.
+/// How far a [`BlobStorage::put_with_tee`] write has got.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct TeeProgress {
     pub written: u64,
     pub done: bool,
 }
 
-/// The follower's side of [`FilesystemBlobStorage::put_with_tee`] is
+/// The follower's side of [`BlobStorage::put_with_tee`] is
 /// [`follow`]; this is the writer's.
 pub struct Tee {
     pub file: oneshot::Sender<fs::File>,
@@ -138,17 +142,46 @@ pub enum StorageError {
     Io(#[from] io::Error),
     #[error(transparent)]
     Database(#[from] sqlx::Error),
+    #[error(transparent)]
+    Object(object_store::Error),
+}
+
+/// An S3 "not found" becomes an I/O `NotFound`, so maintenance treats a
+/// missing object the same on both backends.
+impl From<object_store::Error> for StorageError {
+    fn from(error: object_store::Error) -> Self {
+        match error {
+            object_store::Error::NotFound { .. } => Self::Io(io::Error::new(io::ErrorKind::NotFound, error.to_string())),
+            error => Self::Object(error),
+        }
+    }
+}
+
+/// The bytes of an opened blob, ready for [`crate::data_plane::blob_response`].
+pub enum BlobBody {
+    File(fs::File),
+    Stream(BoxStream<'static, io::Result<axum::body::Bytes>>),
+    /// A URL the client may fetch the object from directly, for a short while.
+    Redirect(String),
+}
+
+/// Where published objects live. Temporary files are always local.
+#[derive(Clone)]
+enum Objects {
+    Local,
+    S3 { store: Arc<AmazonS3>, prefix: String, redirect: Option<Duration> },
 }
 
 #[derive(Clone)]
-pub struct FilesystemBlobStorage {
+pub struct BlobStorage {
     root: PathBuf,
+    objects: Objects,
     db: AnyPool,
-    /// Digests served since the last [`FilesystemBlobStorage::flush_access`].
+    /// Digests served since the last [`BlobStorage::flush_access`].
     accessed: Arc<StdMutex<HashSet<String>>>,
 }
 
-/// What [`FilesystemBlobStorage::evict`] may drop from the proxy caches.
+/// What [`BlobStorage::evict`] may drop from the proxy caches.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct EvictionPolicy {
     /// Keep cached proxy files within this many bytes, least recently used first.
@@ -166,12 +199,160 @@ pub struct EvictionReport {
     pub expired_index_documents: u64,
 }
 
-impl FilesystemBlobStorage {
-    pub async fn new(root: impl Into<PathBuf>, db: AnyPool) -> Result<Self, StorageError> {
+impl BlobStorage {
+    /// Local storage under `root`, or objects in the bucket `s3` names with
+    /// only temporary files under `root`. An S3 bucket is probed once so a
+    /// wrong endpoint or credentials fail at startup.
+    pub async fn new(root: impl Into<PathBuf>, db: AnyPool, s3: Option<&crate::config::S3Config>) -> Result<Self, StorageError> {
         let root = root.into();
         fs::create_dir_all(root.join(".tmp")).await?;
-        fs::create_dir_all(root.join("sha256")).await?;
-        Ok(Self { root, db, accessed: Arc::default() })
+        let objects = match s3 {
+            None => {
+                fs::create_dir_all(root.join("sha256")).await?;
+                Objects::Local
+            }
+            Some(config) => {
+                let mut builder = AmazonS3Builder::from_env().with_bucket_name(&config.bucket);
+                let endpoint = std::env::var("AWS_ENDPOINT_URL").or_else(|_| std::env::var("AWS_ENDPOINT")).unwrap_or_default();
+                if endpoint.starts_with("http://") {
+                    builder = builder.with_allow_http(true);
+                }
+                let store = Arc::new(builder.build()?);
+                let prefix = config.prefix.trim_matches('/').to_owned();
+                let probe = object_path(&prefix, "sha256/.vectra-probe");
+                match store.head(&probe).await {
+                    Ok(_) | Err(object_store::Error::NotFound { .. }) => {}
+                    Err(error) => return Err(error.into()),
+                }
+                let redirect = (config.redirect_seconds > 0).then(|| Duration::from_secs(config.redirect_seconds));
+                Objects::S3 { store, prefix, redirect }
+            }
+        };
+        Ok(Self { root, objects, db, accessed: Arc::default() })
+    }
+
+    /// Moves a finished temporary file to its final place and checks it
+    /// arrived whole. Identical bytes already there are kept.
+    async fn publish(&self, temp_path: &Path, storage_key: &str, digest: &str, size: u64) -> Result<(), StorageError> {
+        match &self.objects {
+            Objects::Local => {
+                let destination = self.root.join(storage_key);
+                if let Some(parent) = destination.parent() { fs::create_dir_all(parent).await?; }
+                match fs::hard_link(temp_path, &destination).await {
+                    Ok(()) => {},
+                    Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {},
+                    Err(error) => return Err(StorageError::Io(error)),
+                }
+                fs::remove_file(temp_path).await?;
+                // Verify the final path even when another concurrent writer won the
+                // hard-link race; never register a pre-existing corrupt object.
+                let actual = hash_file(&destination).await?;
+                if actual.0 != digest || actual.1 != size {
+                    return Err(StorageError::Inconsistent(format!("published object failed verification: {digest}")));
+                }
+                if let Some(parent) = destination.parent() {
+                    // Persist the directory entry where supported by the platform.
+                    if let Ok(directory) = fs::File::open(parent).await { let _ = directory.sync_all().await; }
+                }
+            }
+            Objects::S3 { store, prefix, .. } => {
+                let location = object_path(prefix, storage_key);
+                // The key is the digest, so an object of the right size is these bytes
+                // (a wrong size means a broken copy, replaced here).
+                match store.head(&location).await {
+                    Ok(meta) if meta.size == size => {}
+                    Ok(_) | Err(object_store::Error::NotFound { .. }) => upload(store, &location, temp_path, size).await?,
+                    Err(error) => return Err(error.into()),
+                }
+                let stored = store.head(&location).await?;
+                if stored.size != size {
+                    return Err(StorageError::Inconsistent(format!("uploaded object has {} bytes, expected {size}: {digest}", stored.size)));
+                }
+                fs::remove_file(temp_path).await?;
+            }
+        }
+        Ok(())
+    }
+
+    /// SHA-256 and size of the object at `key`; a missing object is an I/O `NotFound`.
+    async fn hash_object(&self, key: &str) -> Result<(String, u64), StorageError> {
+        match &self.objects {
+            Objects::Local => hash_file(&self.root.join(key)).await,
+            Objects::S3 { store, prefix, .. } => {
+                let mut stream = store.get(&object_path(prefix, key)).await?.into_stream();
+                let mut hasher = Sha256::new();
+                let mut size = 0_u64;
+                while let Some(chunk) = stream.try_next().await? {
+                    hasher.update(&chunk);
+                    size += chunk.len() as u64;
+                }
+                Ok((hex::encode(hasher.finalize()), size))
+            }
+        }
+    }
+
+    /// Deletes the object at `key`; `false` when it was already gone (S3 does not say).
+    async fn remove_object(&self, key: &str) -> Result<bool, StorageError> {
+        match &self.objects {
+            Objects::Local => match fs::remove_file(self.root.join(key)).await {
+                Ok(()) => Ok(true),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+                Err(error) => Err(error.into()),
+            },
+            Objects::S3 { store, prefix, .. } => match store.delete(&object_path(prefix, key)).await {
+                Ok(()) => Ok(true),
+                Err(object_store::Error::NotFound { .. }) => Ok(false),
+                Err(error) => Err(error.into()),
+            },
+        }
+    }
+
+    /// Every stored object as `(key, last modified)`, keys like `sha256/ab/cd/<digest>`.
+    // ponytail: holds the whole listing in memory, like the catalog set it is compared with.
+    async fn list_objects(&self) -> Result<Vec<(String, SystemTime)>, StorageError> {
+        let mut objects = Vec::new();
+        match &self.objects {
+            Objects::Local => {
+                let mut pending = vec![self.root.join("sha256")];
+                while let Some(directory) = pending.pop() {
+                    let mut entries = match fs::read_dir(&directory).await {
+                        Ok(entries) => entries,
+                        Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+                        Err(error) => return Err(StorageError::Io(error)),
+                    };
+                    while let Some(entry) = entries.next_entry().await? {
+                        let file_type = entry.file_type().await?;
+                        if file_type.is_dir() {
+                            pending.push(entry.path());
+                        } else if file_type.is_file() {
+                            let relative = entry.path().strip_prefix(&self.root)
+                                .map_err(|error| StorageError::Inconsistent(error.to_string()))?
+                                .to_string_lossy().replace('\\', "/");
+                            objects.push((relative, entry.metadata().await?.modified()?));
+                        }
+                    }
+                }
+            }
+            Objects::S3 { store, prefix, .. } => {
+                let root = object_path(prefix, "sha256");
+                let mut listing = store.list(Some(&root));
+                while let Some(meta) = listing.try_next().await? {
+                    let location = meta.location.as_ref();
+                    let key = if prefix.is_empty() { location } else { location.strip_prefix(prefix.as_str()).and_then(|rest| rest.strip_prefix('/')).unwrap_or(location) };
+                    objects.push((key.to_owned(), SystemTime::from(meta.last_modified)));
+                }
+            }
+        }
+        Ok(objects)
+    }
+
+    /// True when the object at `key` is at least `grace` old.
+    async fn object_expired(&self, key: &str, grace: Duration) -> Result<bool, StorageError> {
+        let modified = match &self.objects {
+            Objects::Local => fs::metadata(self.root.join(key)).await?.modified()?,
+            Objects::S3 { store, prefix, .. } => SystemTime::from(store.head(&object_path(prefix, key)).await?.last_modified),
+        };
+        Ok(older_than(modified, grace))
     }
 
     /// Streams an object to a private temporary file, hashes it while copying,
@@ -245,25 +426,7 @@ impl FilesystemBlobStorage {
 
         let digest = hex::encode(hasher.finalize());
         let storage_key = storage_key_for(&digest);
-        let destination = self.root.join(&storage_key);
-        if let Some(parent) = destination.parent() { fs::create_dir_all(parent).await?; }
-
-        match fs::hard_link(temp_path, &destination).await {
-            Ok(()) => {},
-            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {},
-            Err(error) => return Err(StorageError::Io(error)),
-        }
-        fs::remove_file(temp_path).await?;
-        // Verify the final path even when another concurrent writer won the
-        // hard-link race; never register a pre-existing corrupt object.
-        let actual_size = hash_file(&destination).await?;
-        if actual_size.0 != digest || actual_size.1 != size {
-            return Err(StorageError::Inconsistent(format!("published object failed verification: {digest}")));
-        }
-        if let Some(parent) = destination.parent() {
-            // Persist the directory entry where supported by the platform.
-            if let Ok(directory) = fs::File::open(parent).await { let _ = directory.sync_all().await; }
-        }
+        self.publish(temp_path, &storage_key, &digest, size).await?;
 
         let size_i64 = i64::try_from(size)
             .map_err(|_| StorageError::Inconsistent("object exceeds SQLite integer range".into()))?;
@@ -287,21 +450,32 @@ impl FilesystemBlobStorage {
         ).bind(digest.as_str()).fetch_optional(&self.db).await?)
     }
 
-    pub async fn open(&self, digest: &str) -> Result<(BlobMetadata, fs::File), StorageError> {
+    pub async fn open(&self, digest: &str) -> Result<(BlobMetadata, BlobBody), StorageError> {
         let metadata = self.metadata(digest).await?.ok_or(StorageError::NotFound)?;
         let canonical_digest = Digest::parse(&metadata.digest)?;
         let expected_key = storage_key_for(canonical_digest.as_str());
         if metadata.storage_key != expected_key {
             return Err(StorageError::Inconsistent(format!("invalid storage key for {}", metadata.digest)));
         }
-        let path = self.root.join(expected_key);
-        let file = fs::File::open(path).await.map_err(|error| {
-            if error.kind() == io::ErrorKind::NotFound {
-                StorageError::Inconsistent(format!("catalog entry {} has no file", metadata.digest))
-            } else { StorageError::Io(error) }
-        })?;
+        let missing = |error: StorageError| match error {
+            StorageError::Io(error) if error.kind() == io::ErrorKind::NotFound => {
+                StorageError::Inconsistent(format!("catalog entry {} has no object", metadata.digest))
+            }
+            error => error,
+        };
+        let body = match &self.objects {
+            Objects::Local => BlobBody::File(fs::File::open(self.root.join(expected_key)).await.map_err(|error| missing(error.into()))?),
+            Objects::S3 { store, prefix, redirect: Some(expires) } => {
+                // The catalog row is trusted here; the client finds a missing object itself.
+                BlobBody::Redirect(store.signed_url(reqwest::Method::GET, &object_path(prefix, &expected_key), *expires).await?.to_string())
+            }
+            Objects::S3 { store, prefix, redirect: None } => {
+                let result = store.get(&object_path(prefix, &expected_key)).await.map_err(|error| missing(error.into()))?;
+                BlobBody::Stream(result.into_stream().map_err(io::Error::other).boxed())
+            }
+        };
         self.accessed.lock().unwrap_or_else(|e| e.into_inner()).insert(metadata.digest.clone());
-        Ok((metadata, file))
+        Ok((metadata, body))
     }
 
     /// Records the blobs served since the last call as used now. Accesses are
@@ -412,18 +586,10 @@ impl FilesystemBlobStorage {
     /// not for the hot path of every download.
     #[allow(dead_code)]
     pub async fn verify(&self, digest: &str) -> Result<bool, StorageError> {
-        let (metadata, mut file) = self.open(digest).await?;
+        let metadata = self.metadata(digest).await?.ok_or(StorageError::NotFound)?;
         let expected = Digest::parse(&metadata.digest)?;
-        let mut hasher = Sha256::new();
-        let mut size: u64 = 0;
-        let mut buffer = vec![0_u8; CHUNK_SIZE];
-        loop {
-            let read = file.read(&mut buffer).await?;
-            if read == 0 { break; }
-            hasher.update(&buffer[..read]);
-            size += read as u64;
-        }
-        Ok(metadata.size >= 0 && size == metadata.size as u64 && hex::encode(hasher.finalize()) == expected.as_str())
+        let (actual, size) = self.hash_object(&storage_key_for(expected.as_str())).await?;
+        Ok(metadata.size >= 0 && size == metadata.size as u64 && actual == expected.as_str())
     }
 
     pub async fn add_reference(&self, digest: &str, owner_type: &str, owner_id: &str) -> Result<(), StorageError> {
@@ -509,11 +675,13 @@ impl FilesystemBlobStorage {
                     continue;
                 }
             }
-            match fs::remove_file(self.root.join(&storage_key)).await {
-                Ok(()) => report.deleted_objects += 1,
-                Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                    report.skipped_missing_objects += 1;
-                }
+            if safe_key(&storage_key).is_none() {
+                report.failures.push(format!("refusing to delete unsafe storage key for {digest}"));
+                continue;
+            }
+            match self.remove_object(&storage_key).await {
+                Ok(true) => report.deleted_objects += 1,
+                Ok(false) => report.skipped_missing_objects += 1,
                 Err(error) => {
                     // The row is gone, so the next orphan sweep retries the file.
                     report.failures.push(format!("failed to remove object {storage_key}: {error}"));
@@ -527,36 +695,14 @@ impl FilesystemBlobStorage {
             .into_iter()
             .collect();
 
-        let mut pending = vec![self.root.join("sha256")];
-        while let Some(directory) = pending.pop() {
-            let mut entries = match fs::read_dir(&directory).await {
-                Ok(entries) => entries,
-                Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
-                Err(error) => return Err(StorageError::Io(error)),
-            };
-            while let Some(entry) = entries.next_entry().await? {
-                let file_type = entry.file_type().await?;
-                if file_type.is_dir() {
-                    pending.push(entry.path());
-                    continue;
-                }
-                if !file_type.is_file() {
-                    continue;
-                }
-                let relative = entry.path().strip_prefix(&self.root)
-                    .map_err(|error| StorageError::Inconsistent(error.to_string()))?
-                    .to_string_lossy().replace('\\', "/");
-                if catalogued.contains(&relative) {
-                    continue;
-                }
-                if !expired(&entry.path(), grace).await? {
-                    continue;
-                }
-                match fs::remove_file(entry.path()).await {
-                    Ok(()) => report.swept_orphan_objects += 1,
-                    Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-                    Err(error) => report.failures.push(format!("failed to remove orphan {relative}: {error}")),
-                }
+        for (key, modified) in self.list_objects().await? {
+            if catalogued.contains(&key) || !older_than(modified, grace) {
+                continue;
+            }
+            match self.remove_object(&key).await {
+                Ok(true) => report.swept_orphan_objects += 1,
+                Ok(false) => {}
+                Err(error) => report.failures.push(format!("failed to remove orphan {key}: {error}")),
             }
         }
 
@@ -606,8 +752,7 @@ impl FilesystemBlobStorage {
                 continue;
             }
             catalogued_keys.insert(expected_key.clone());
-            let path = self.root.join(&expected_key);
-            match hash_file(&path).await {
+            match self.hash_object(&expected_key).await {
                 Ok((actual_digest, actual_size))
                     if metadata.size >= 0 && actual_digest == digest.as_str() && actual_size == metadata.size as u64 => {
                         report.verified_objects += 1;
@@ -620,21 +765,9 @@ impl FilesystemBlobStorage {
             }
         }
 
-        let mut pending = vec![self.root.join("sha256")];
-        while let Some(directory) = pending.pop() {
-            let mut entries = fs::read_dir(&directory).await?;
-            while let Some(entry) = entries.next_entry().await? {
-                let file_type = entry.file_type().await?;
-                if file_type.is_dir() {
-                    pending.push(entry.path());
-                } else if file_type.is_file() {
-                    let relative = entry.path().strip_prefix(&self.root)
-                        .map_err(|error| StorageError::Inconsistent(error.to_string()))?
-                        .to_string_lossy().replace('\\', "/");
-                    if !catalogued_keys.contains(&relative) {
-                        report.orphan_objects.push(relative);
-                    }
-                }
+        for (key, _) in self.list_objects().await? {
+            if !catalogued_keys.contains(&key) {
+                report.orphan_objects.push(key);
             }
         }
         let mut temporary_entries = fs::read_dir(self.root.join(".tmp")).await?;
@@ -686,13 +819,12 @@ impl FilesystemBlobStorage {
             if catalogued.contains(&relative) {
                 continue;
             }
-            let path = self.root.join(&relative);
-            if !old_enough(&path, grace, &mut report).await {
+            let age = self.object_expired(&relative, grace).await;
+            if !old_enough(age, &relative, &mut report) {
                 continue;
             }
-            match fs::remove_file(&path).await {
-                Ok(()) => report.swept_orphan_objects += 1,
-                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            match self.remove_object(&relative).await {
+                Ok(_) => report.swept_orphan_objects += 1,
                 Err(error) => report
                     .failures
                     .push(format!("failed to remove orphan {relative}: {error}")),
@@ -701,7 +833,7 @@ impl FilesystemBlobStorage {
 
         for name in report.audit.temporary_files.clone() {
             let path = self.root.join(".tmp").join(&name);
-            if !old_enough(&path, grace, &mut report).await {
+            if !old_enough(expired(&path, grace).await, &name, &mut report) {
                 continue;
             }
             match fs::remove_file(&path).await {
@@ -742,9 +874,8 @@ impl FilesystemBlobStorage {
             }
         };
         let expected_key = storage_key_for(parsed.as_str());
-        if row.storage_key != expected_key {
-            let expected_path = self.root.join(&expected_key);
-            if let Ok((actual, size)) = hash_file(&expected_path).await
+        if row.storage_key != expected_key
+            && let Ok((actual, size)) = self.hash_object(&expected_key).await
                 && actual == parsed.as_str()
                 && row.size >= 0
                 && size == row.size as u64
@@ -763,7 +894,6 @@ impl FilesystemBlobStorage {
                 }
                 return;
             }
-        }
 
         match blob_referenced(&self.db, &row.digest).await {
             Ok(true) => {
@@ -797,16 +927,16 @@ impl FilesystemBlobStorage {
             }
         }
 
-        let Some(path) = safe_storage_path(&self.root, &row.storage_key) else {
+        if safe_key(&row.storage_key).is_none() {
             report.failures.push(format!(
                 "refusing to delete unsafe storage key for {}",
                 row.digest
             ));
             return;
-        };
-        match fs::remove_file(path).await {
-            Ok(()) => report.removed_objects += 1,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        }
+        match self.remove_object(&row.storage_key).await {
+            Ok(true) => report.removed_objects += 1,
+            Ok(false) => {}
             Err(error) => report
                 .failures
                 .push(format!("failed to remove object {}: {error}", row.storage_key)),
@@ -884,23 +1014,24 @@ async fn blob_referenced(db: &AnyPool, digest: &str) -> Result<bool, sqlx::Error
 }
 
 /// Rejects absolute paths and `..` so a corrupted catalog row can never make
-/// maintenance delete outside the storage root.
-fn safe_storage_path(root: &Path, key: &str) -> Option<PathBuf> {
+/// maintenance delete outside the storage root (or the bucket prefix).
+fn safe_key(key: &str) -> Option<&str> {
     let relative = Path::new(key);
-    if relative.is_absolute()
+    if key.is_empty()
+        || relative.is_absolute()
         || relative
             .components()
             .any(|component| !matches!(component, std::path::Component::Normal(_)))
     {
         return None;
     }
-    Some(root.join(relative))
+    Some(key)
 }
 
 /// Age check used by repair sweeps; counts skipped young files instead of
 /// failing the whole pass.
-async fn old_enough(path: &Path, grace: Duration, report: &mut StorageRepairReport) -> bool {
-    match expired(path, grace).await {
+fn old_enough(age: Result<bool, StorageError>, name: &str, report: &mut StorageRepairReport) -> bool {
+    match age {
         Ok(true) => true,
         Ok(false) => {
             report.skipped_young_objects += 1;
@@ -908,11 +1039,41 @@ async fn old_enough(path: &Path, grace: Duration, report: &mut StorageRepairRepo
         }
         Err(error) if matches!(&error, StorageError::Io(io_error) if io_error.kind() == io::ErrorKind::NotFound) => false,
         Err(error) => {
-            report
-                .failures
-                .push(format!("failed to inspect {}: {error}", path.display()));
+            report.failures.push(format!("failed to inspect {name}: {error}"));
             false
         }
+    }
+}
+
+/// The object's place in the bucket: `<prefix>/<key>`.
+fn object_path(prefix: &str, key: &str) -> ObjectPath {
+    if prefix.is_empty() { ObjectPath::from(key) } else { ObjectPath::from(format!("{prefix}/{key}")) }
+}
+
+/// Sends a finished temporary file to S3: one `PUT` when small, else a
+/// multipart upload with a few parts in flight. A failed multipart upload is
+/// aborted so the bucket keeps no parts.
+async fn upload(store: &AmazonS3, location: &ObjectPath, temp_path: &Path, size: u64) -> Result<(), StorageError> {
+    let mut file = fs::File::open(temp_path).await?;
+    if size <= S3_PART_SIZE as u64 {
+        let mut bytes = Vec::with_capacity(size as usize);
+        file.read_to_end(&mut bytes).await?;
+        store.put(location, PutPayload::from(bytes)).await?;
+        return Ok(());
+    }
+    let mut writer = WriteMultipart::new_with_chunk_size(store.put_multipart(location).await?, S3_PART_SIZE);
+    let mut buffer = vec![0_u8; CHUNK_SIZE];
+    let written: Result<(), StorageError> = async {
+        loop {
+            let read = file.read(&mut buffer).await?;
+            if read == 0 { return Ok(()); }
+            writer.wait_for_capacity(4).await?;
+            writer.write(&buffer[..read]);
+        }
+    }.await;
+    match written {
+        Ok(()) => { writer.finish().await?; Ok(()) }
+        Err(error) => { let _ = writer.abort().await; Err(error) }
     }
 }
 
@@ -923,8 +1084,11 @@ fn storage_key_for(digest: &str) -> String {
 /// True when the file is at least `grace` old, so a just-written object that
 /// has not been catalogued yet is never swept.
 async fn expired(path: &Path, grace: Duration) -> Result<bool, StorageError> {
-    let modified = fs::metadata(path).await?.modified()?;
-    Ok(modified.elapsed().map(|elapsed| elapsed >= grace).unwrap_or(false))
+    Ok(older_than(fs::metadata(path).await?.modified()?, grace))
+}
+
+fn older_than(modified: SystemTime, grace: Duration) -> bool {
+    modified.elapsed().map(|elapsed| elapsed >= grace).unwrap_or(false)
 }
 
 async fn hash_file(path: &Path) -> Result<(String, u64), StorageError> {
@@ -946,11 +1110,58 @@ async fn hash_file(path: &Path) -> Result<(String, u64), StorageError> {
 mod tests {
     use super::*;
 
-    async fn test_storage() -> (tempfile::TempDir, FilesystemBlobStorage) {
+    /// The S3 backend end to end, against `VECTRA_TEST_S3_BUCKET` (skipped without it).
+    #[tokio::test]
+    async fn s3_objects_publish_serve_and_get_collected() {
+        let Some(config) = crate::testing::s3(None) else { return };
+        let dir = tempfile::tempdir().unwrap();
+        let database = crate::testing::database(&dir.path().join("test.db").to_string_lossy()).await;
+        let db = crate::state::open_database(&database, 2).await.unwrap();
+        let storage = BlobStorage::new(dir.path().join("tmp"), db.clone(), Some(&config)).await.unwrap();
+        let read = |body: BlobBody| async move {
+            let BlobBody::Stream(stream) = body else { panic!("expected a stream") };
+            stream.try_fold(Vec::new(), |mut all, chunk| async move { all.extend_from_slice(&chunk); Ok(all) }).await.unwrap()
+        };
+
+        let small = storage.put(&b"hello s3"[..], None).await.unwrap();
+        assert_eq!(storage.put(&b"hello s3"[..], None).await.unwrap().digest, small.digest, "same bytes, same object");
+        assert_eq!(&read(storage.open(&small.digest).await.unwrap().1).await[..], b"hello s3");
+
+        // Larger than one part: a multipart upload.
+        let large_bytes: Vec<u8> = (0..S3_PART_SIZE + 3 * CHUNK_SIZE + 17).map(|i| (i % 251) as u8).collect();
+        let large = storage.put(&large_bytes[..], None).await.unwrap();
+        assert_eq!(large.size as usize, large_bytes.len());
+        assert_eq!(read(storage.open(&large.digest).await.unwrap().1).await, large_bytes);
+        assert!(std::fs::read_dir(dir.path().join("tmp/.tmp")).unwrap().next().is_none(), "temporary files removed");
+
+        let audit = storage.audit().await.unwrap();
+        assert_eq!((audit.verified_objects, audit.orphan_objects.len()), (2, 0), "{audit:?}");
+
+        // A signed URL serves the same bytes without Vectra in the path.
+        let redirecting = BlobStorage::new(dir.path().join("tmp"), db.clone(), Some(&crate::config::S3Config { redirect_seconds: 60, ..config.clone() })).await.unwrap();
+        let BlobBody::Redirect(url) = redirecting.open(&small.digest).await.unwrap().1 else { panic!("expected a redirect") };
+        assert_eq!(&reqwest::get(url).await.unwrap().bytes().await.unwrap()[..], b"hello s3");
+
+        // A lost object: audit reports it, repair drops the unreferenced row.
+        assert!(storage.remove_object(&small.storage_key).await.unwrap());
+        assert_eq!(storage.audit().await.unwrap().missing_objects, vec![small.digest.clone()]);
+        let repair = storage.repair(Duration::ZERO).await.unwrap();
+        assert_eq!(repair.pruned_catalog_rows, 1, "{repair:?}");
+        assert!(storage.metadata(&small.digest).await.unwrap().is_none());
+
+        // An object whose row is gone is an orphan; GC sweeps it after the grace period.
+        sqlx::query("DELETE FROM blobs WHERE digest = $1").bind(&large.digest).execute(&db).await.unwrap();
+        assert_eq!(storage.audit().await.unwrap().orphan_objects, vec![large.storage_key.clone()]);
+        let gc = storage.collect_garbage(Duration::ZERO).await.unwrap();
+        assert_eq!(gc.swept_orphan_objects, 1, "{gc:?}");
+        assert!(storage.list_objects().await.unwrap().is_empty());
+    }
+
+    async fn test_storage() -> (tempfile::TempDir, BlobStorage) {
         let dir = tempfile::tempdir().unwrap();
         let database = crate::testing::database(&dir.path().join("test.db").to_string_lossy()).await;
         let db = crate::state::open_database(&database, 1).await.unwrap();
-        let storage = FilesystemBlobStorage::new(dir.path().join("objects"), db).await.unwrap();
+        let storage = BlobStorage::new(dir.path().join("objects"), db, None).await.unwrap();
         (dir, storage)
     }
 
@@ -996,7 +1207,7 @@ mod tests {
         assert!(orphan_path.exists());
     }
 
-    async fn add_repository(storage: &FilesystemBlobStorage, id: &str, name: &str) {
+    async fn add_repository(storage: &BlobStorage, id: &str, name: &str) {
         sqlx::query("INSERT INTO repositories (id, name, format, kind) VALUES ($1, $2, 'npm', 'proxy')")
             .bind(id).bind(name)
             .execute(&storage.db).await.unwrap();

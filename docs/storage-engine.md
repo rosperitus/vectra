@@ -2,7 +2,7 @@
 
 ## Scope
 
-The MVP backend is a local filesystem content-addressed store. SQLite stores only blob metadata and logical references; artifact bytes never enter SQLite.
+The store is content-addressed, with objects on the local filesystem or in an S3-compatible bucket (`VECTRA_S3_BUCKET`, same keys under an optional prefix). The database stores only blob metadata and logical references; artifact bytes never enter it.
 
 ## Layout
 
@@ -23,11 +23,15 @@ The full lowercase SHA-256 digest is the identity. The first two and next two he
 5. Remove the temporary name and verify the final object by streaming it back through SHA-256.
 6. Insert the blob catalog row with `ON CONFLICT DO NOTHING`, then read the canonical row and validate its size and storage key.
 
+With S3, step 4 becomes: `HEAD` the key; when no object of that size is there, upload the temporary file (one `PUT` up to 8 MiB, else a multipart upload with up to four parts in flight, aborted on failure); then `HEAD` again and require the expected size before removing the temporary file and writing the row. Nothing re-reads the bytes on the write path; audit does.
+
 Concurrent uploads of identical bytes converge on one physical path. A crash after publication but before SQLite commit can leave an unregistered object; it is not addressable through the catalog and is safe to remove during a future reconciliation pass. A database row whose file is missing is reported as an inconsistency rather than silently treated as a cache miss.
 
 ## Read protocol
 
 The caller resolves metadata from SQLite, derives the storage path from the validated digest (never trusts a path from the request), and opens the file. `blob_response` maps the whole file read-only (prefaulted, in one blocking-pool call) and hands the mapping to the HTTP body, so bytes go from the page cache to the socket without a userspace buffer. This relies on objects never changing in place: they are published by hard link and only ever unlinked, which leaves an existing mapping intact. A file truncated in place by something outside Vectra would make the server crash with `SIGBUS`. An object still being written is streamed to its first client by following the temporary file (`storage::follow`).
+
+With S3 the object is fetched with `GET` and streamed to the client, or, with `VECTRA_S3_REDIRECT_SECONDS`, the client is sent a `302` to a URL signed for that long (the redirect is `Cache-Control: no-store`). A missing object surfaces as an inconsistency, as with a missing file; with redirects the client sees the bucket's `404` instead.
 
 ## References, audit and deletion
 
@@ -67,7 +71,8 @@ wins.
 
 ## Current limitations
 
-- Filesystem backend only; S3-compatible backend is a later phase.
+- No move of existing objects between the filesystem and a bucket.
+- With S3, garbage collection and audit hold the whole bucket listing in memory (as they hold the catalog), and audit downloads every object.
 - No generic blob HTTP endpoint is exposed; protocol adapters stream bytes only after authentication, which keeps the storage service internal.
 - Audit/reconciliation is read-only; garbage collection only reclaims unreferenced blobs after the grace period and does not repair corrupt or missing objects.
 - Atomic publish relies on temporary and final paths residing on the same filesystem.

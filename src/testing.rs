@@ -16,6 +16,7 @@ pub(crate) async fn app_state(allow_private_upstreams: bool) -> (TempDir, AppSta
         port: 0,
         log_level: "error".to_owned(),
         storage_path: dir.path().join("blobs").to_string_lossy().into_owned(),
+        s3: None,
         database_path: dir.path().join("vectra.db").to_string_lossy().into_owned(),
         allow_private_upstreams,
         admin_token: None,
@@ -96,4 +97,17 @@ pub(crate) async fn database(fallback: &str) -> String {
     sqlx::query(&format!("CREATE SCHEMA {schema}")).execute(&mut connection).await.expect("create schema");
     let separator = if url.contains('?') { '&' } else { '?' };
     format!("{url}{separator}options=-c%20search_path%3D{schema}")
+}
+
+/// S3 settings for a test: `configured`, or, when `VECTRA_TEST_S3_BUCKET` is
+/// set, that bucket under a fresh prefix (endpoint and credentials from the
+/// `AWS_*` variables). Objects are left behind; empty the bucket to clean up.
+pub(crate) fn s3(configured: Option<crate::config::S3Config>) -> Option<crate::config::S3Config> {
+    configured.or_else(|| {
+        std::env::var("VECTRA_TEST_S3_BUCKET").ok().map(|bucket| crate::config::S3Config {
+            bucket,
+            prefix: format!("t-{}", uuid::Uuid::new_v4().simple()),
+            redirect_seconds: 0,
+        })
+    })
 }
