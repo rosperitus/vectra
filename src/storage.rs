@@ -2,7 +2,7 @@ use sha2::{Digest as _, Sha256};
 use sqlx::SqlitePool;
 use std::{collections::HashSet, io, path::{Path, PathBuf}, sync::{Arc, Mutex as StdMutex}, time::Duration};
 use thiserror::Error;
-use tokio::{fs, io::{AsyncRead, AsyncReadExt, AsyncWriteExt}};
+use tokio::{fs, io::{AsyncRead, AsyncReadExt, AsyncWriteExt}, sync::mpsc};
 use uuid::Uuid;
 
 const CHUNK_SIZE: usize = 256 * 1024;
@@ -138,13 +138,33 @@ impl FilesystemBlobStorage {
     /// then atomically publishes it with a same-filesystem hard link.
     pub async fn put<R>(&self, mut reader: R, content_type: Option<&str>) -> Result<BlobMetadata, StorageError>
     where R: AsyncRead + Unpin + Send {
+        self.put_with_tee(&mut reader, content_type, None).await
+    }
+
+    /// Like [`Self::put`], but also forwards each chunk to `tee` as it is read.
+    /// If the receiver is dropped, storing continues so the cache can still be filled.
+    pub async fn put_with_tee<R>(
+        &self,
+        reader: &mut R,
+        content_type: Option<&str>,
+        mut tee: Option<mpsc::Sender<Result<Vec<u8>, io::Error>>>,
+    ) -> Result<BlobMetadata, StorageError>
+    where R: AsyncRead + Unpin + Send {
         let temp_path = self.root.join(".tmp").join(format!("{}.part", Uuid::new_v4()));
-        let result = self.put_to_temp(&mut reader, &temp_path, content_type).await;
-        if result.is_err() { let _ = fs::remove_file(&temp_path).await; }
+        let result = self.put_to_temp(reader, &temp_path, content_type, &mut tee).await;
+        if result.is_err() {
+            let _ = fs::remove_file(&temp_path).await;
+        }
         result
     }
 
-    async fn put_to_temp<R>(&self, reader: &mut R, temp_path: &Path, content_type: Option<&str>) -> Result<BlobMetadata, StorageError>
+    async fn put_to_temp<R>(
+        &self,
+        reader: &mut R,
+        temp_path: &Path,
+        content_type: Option<&str>,
+        tee: &mut Option<mpsc::Sender<Result<Vec<u8>, io::Error>>>,
+    ) -> Result<BlobMetadata, StorageError>
     where R: AsyncRead + Unpin + Send {
         let mut file = fs::OpenOptions::new().write(true).create_new(true).open(temp_path).await?;
         let mut hasher = Sha256::new();
@@ -152,12 +172,31 @@ impl FilesystemBlobStorage {
         let mut buffer = vec![0_u8; CHUNK_SIZE];
 
         loop {
-            let read = reader.read(&mut buffer).await?;
+            let read = match reader.read(&mut buffer).await {
+                Ok(read) => read,
+                Err(error) => {
+                    if let Some(sender) = tee.as_ref() {
+                        let _ = sender.send(Err(io::Error::new(error.kind(), error.to_string()))).await;
+                    }
+                    return Err(StorageError::Io(error));
+                }
+            };
             if read == 0 { break; }
-            file.write_all(&buffer[..read]).await?;
+            if let Err(error) = file.write_all(&buffer[..read]).await {
+                if let Some(sender) = tee.as_ref() {
+                    let _ = sender.send(Err(io::Error::new(error.kind(), error.to_string()))).await;
+                }
+                return Err(StorageError::Io(error));
+            }
             hasher.update(&buffer[..read]);
             size = size.checked_add(read as u64)
                 .ok_or_else(|| StorageError::Inconsistent("object size overflow".into()))?;
+            if let Some(sender) = tee.as_ref() {
+                if sender.send(Ok(buffer[..read].to_vec())).await.is_err() {
+                    // Client disconnected; keep storing so the cache still warms.
+                    *tee = None;
+                }
+            }
         }
         file.flush().await?;
         file.sync_all().await?;
@@ -1190,6 +1229,78 @@ mod tests {
             .unwrap();
         assert_eq!(key, expected);
         assert!(storage.exists(&blob.digest).await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn put_with_tee_streams_bytes_and_still_stores_when_receiver_drops() {
+        use tokio::io::AsyncReadExt;
+        let (_dir, storage) = test_storage().await;
+
+        // Receiver reads one chunk then drops (simulates client disconnect).
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<Result<Vec<u8>, std::io::Error>>(1);
+        let content = b"hello from tee stream - this payload is stored even if client drops".to_vec();
+        let mut reader: &[u8] = &content;
+        let seen = tokio::spawn(async move {
+            let first = rx.recv().await.unwrap().unwrap();
+            drop(rx); // disconnect
+            first
+        });
+        let blob = storage.put_with_tee(&mut reader, Some("application/octet-stream"), Some(tx)).await.unwrap();
+        let first = seen.await.unwrap();
+        assert!(!first.is_empty());
+        assert_eq!(blob.size, content.len() as i64);
+        let (_meta, mut file) = storage.open(&blob.digest).await.unwrap();
+        let mut out = Vec::new();
+        file.read_to_end(&mut out).await.unwrap();
+        assert_eq!(out, content);
+    }
+
+    #[tokio::test]
+    async fn put_with_tee_reports_read_error_and_stores_nothing() {
+        struct FailReader {
+            sent: bool,
+        }
+        impl tokio::io::AsyncRead for FailReader {
+            fn poll_read(
+                mut self: std::pin::Pin<&mut Self>,
+                _cx: &mut std::task::Context<'_>,
+                buf: &mut tokio::io::ReadBuf<'_>,
+            ) -> std::task::Poll<std::io::Result<()>> {
+                if !self.sent {
+                    self.sent = true;
+                    let data = b"partial";
+                    buf.put_slice(data);
+                    return std::task::Poll::Ready(Ok(()));
+                }
+                std::task::Poll::Ready(Err(std::io::Error::new(std::io::ErrorKind::ConnectionReset, "boom")))
+            }
+        }
+
+        let (dir, storage) = test_storage().await;
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<Result<Vec<u8>, std::io::Error>>(4);
+        let mut reader = FailReader { sent: false };
+        let err = storage.put_with_tee(&mut reader, None, Some(tx)).await.unwrap_err();
+        assert!(matches!(err, StorageError::Io(_)));
+        // tee saw the partial chunk and then an error
+        let first = rx.recv().await.unwrap().unwrap();
+        assert_eq!(first, b"partial");
+        let second = rx.recv().await.unwrap();
+        assert!(second.is_err());
+        // no blob catalog rows / files were published
+        let count: i64 = sqlx::query_scalar("SELECT count(*) FROM blobs").fetch_one(&storage.db).await.unwrap();
+        assert_eq!(count, 0);
+        fn walk(p: std::path::PathBuf) -> bool {
+            let mut found = false;
+            if let Ok(rd) = std::fs::read_dir(p) {
+                for e in rd.flatten() {
+                    let ft = e.file_type().unwrap();
+                    if ft.is_file() { found = true; }
+                    if ft.is_dir() && walk(e.path()) { found = true; }
+                }
+            }
+            found
+        }
+        assert!(!walk(dir.path().join("sha256")));
     }
 
     #[tokio::test]

@@ -1044,7 +1044,7 @@ async fn serve_tarball(
     }
     let key = format!("npm:tarball:{}:{}:{}", repo.id, package, filename);
     let lock = state.cache_lock(&key);
-    let _guard = lock.lock().await;
+    let guard = lock.lock_owned().await;
     let cached = sqlx::query_as::<_, CachedTarball>(
         "SELECT digest, content_type FROM npm_tarball_cache WHERE repository_id = ? AND package_name = ? AND filename = ?"
     ).bind(&repo.id).bind(package).bind(filename).fetch_optional(&state.db).await;
@@ -1081,26 +1081,73 @@ async fn serve_tarball(
     };
     if !upstream_response.status().is_success() { return response(StatusCode::BAD_GATEWAY, "tarball upstream returned an error"); }
     let content_type = upstream_response.headers().get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).map(str::to_owned);
+    let content_length = upstream_response.headers().get(header::CONTENT_LENGTH).and_then(|v| v.to_str().ok()).and_then(|v| v.parse::<u64>().ok());
     let stream = upstream_response.bytes_stream().map_err(io::Error::other);
-    let reader = StreamReader::new(stream);
-    let blob = match state.storage.put(reader, content_type.as_deref()).await {
-        Ok(v) => v,
-        Err(StorageError::Io(_)) => return response(StatusCode::BAD_GATEWAY, "tarball stream failed"),
-        Err(error) => { tracing::error!(%error, "failed to store npm tarball"); return response(StatusCode::INTERNAL_SERVER_ERROR, "tarball storage failed"); }
-    };
-    if let Err(error) = sqlx::query("INSERT INTO npm_tarball_cache(repository_id, package_name, filename, digest, upstream_url, content_type) VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(repository_id, package_name, filename) DO UPDATE SET digest=excluded.digest, upstream_url=excluded.upstream_url, content_type=excluded.content_type")
-        .bind(&repo.id).bind(package).bind(filename).bind(&blob.digest).bind(target.as_str()).bind(&content_type).execute(&state.db).await {
-        tracing::error!(%error, "failed to persist npm tarball cache entry");
-        return response(StatusCode::INTERNAL_SERVER_ERROR, "tarball cache metadata failed");
+    let mut reader = StreamReader::new(stream);
+    if *method == Method::HEAD {
+        let blob = match state.storage.put(reader, content_type.as_deref()).await {
+            Ok(v) => v,
+            Err(StorageError::Io(_)) => return response(StatusCode::BAD_GATEWAY, "tarball stream failed"),
+            Err(error) => { tracing::error!(%error, "failed to store npm tarball"); return response(StatusCode::INTERNAL_SERVER_ERROR, "tarball storage failed"); }
+        };
+        if let Err(error) = sqlx::query("INSERT INTO npm_tarball_cache(repository_id, package_name, filename, digest, upstream_url, content_type) VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(repository_id, package_name, filename) DO UPDATE SET digest=excluded.digest, upstream_url=excluded.upstream_url, content_type=excluded.content_type")
+            .bind(&repo.id).bind(package).bind(filename).bind(&blob.digest).bind(target.as_str()).bind(&content_type).execute(&state.db).await {
+            tracing::error!(%error, "failed to persist npm tarball cache entry");
+            return response(StatusCode::INTERNAL_SERVER_ERROR, "tarball cache metadata failed");
+        }
+        if let Err(error) = state.storage.add_reference(&blob.digest, "npm_tarball", &format!("{}:{}:{}", repo.id, package, filename)).await {
+            tracing::error!(%error, "failed to add npm tarball blob reference");
+        }
+        record_cache("npm", "tarball", CacheResult::Miss);
+        return blob_response_body(Body::empty(), blob.size, content_type.as_deref());
     }
-    if let Err(error) = state.storage.add_reference(&blob.digest, "npm_tarball", &format!("{}:{}:{}", repo.id, package, filename)).await {
-        tracing::error!(%error, "failed to add npm tarball blob reference");
-    }
+
+    let (tx, rx) = tokio::sync::mpsc::channel::<Result<Vec<u8>, io::Error>>(8);
+    let state_for_store = state.clone();
+    let repo_id = repo.id.clone();
+    let package_name = package.to_owned();
+    let filename_owned = filename.to_owned();
+    let target_url = target.to_string();
+    let content_type_owned = content_type.clone();
+    tokio::spawn(async move {
+        let _guard = guard; // keep cache lock until store+insert completes
+        let result = state_for_store
+            .storage
+            .put_with_tee(&mut reader, content_type_owned.as_deref(), Some(tx.clone()))
+            .await;
+        match result {
+            Ok(blob) => {
+                // Bytes were already forwarded to the client. If metadata
+                // persistence fails, log it but do not inject an error after a
+                // complete stream; the cache will just miss next time.
+                if let Err(error) = sqlx::query("INSERT INTO npm_tarball_cache(repository_id, package_name, filename, digest, upstream_url, content_type) VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(repository_id, package_name, filename) DO UPDATE SET digest=excluded.digest, upstream_url=excluded.upstream_url, content_type=excluded.content_type")
+                    .bind(&repo_id).bind(&package_name).bind(&filename_owned).bind(&blob.digest).bind(&target_url).bind(&content_type_owned).execute(&state_for_store.db).await {
+                    tracing::error!(%error, "failed to persist npm tarball cache entry");
+                    return;
+                }
+                if let Err(error) = state_for_store.storage.add_reference(&blob.digest, "npm_tarball", &format!("{}:{}:{}", repo_id, package_name, filename_owned)).await {
+                    tracing::error!(%error, "failed to add npm tarball blob reference");
+                }
+            }
+            Err(error) => {
+                // put_with_tee forwards read/write errors to the client when the
+                // tee is still connected; post-stream/storage errors happen after
+                // bytes may already be sent, so only log here.
+                tracing::error!(%error, "failed to store npm tarball");
+            }
+        }
+    });
     record_cache("npm", "tarball", CacheResult::Miss);
-    match state.storage.open(&blob.digest).await {
-        Ok((metadata, file)) => blob_response(file, metadata.size, content_type.as_deref(), method),
-        Err(_) => response(StatusCode::INTERNAL_SERVER_ERROR, "stored tarball could not be opened"),
+    let body = Body::from_stream(futures_util::stream::unfold(rx, |mut rx| async move {
+        rx.recv().await.map(|item| (item, rx))
+    }));
+    let mut builder = Response::builder().status(StatusCode::OK)
+        .header(header::CACHE_CONTROL, "public, max-age=31536000, immutable");
+    if let Some(len) = content_length { builder = builder.header(header::CONTENT_LENGTH, len.to_string()); }
+    if let Some(value) = content_type.as_deref().and_then(|v| HeaderValue::from_str(v).ok()) {
+        builder = builder.header(header::CONTENT_TYPE, value);
     }
+    builder.body(body).unwrap_or_else(|_| response(StatusCode::INTERNAL_SERVER_ERROR, "response build failed"))
 }
 
 fn tarball_url_allowed(upstream: &reqwest::Url, target: &reqwest::Url) -> bool {
@@ -1133,6 +1180,14 @@ pub(crate) fn blob_response(file: tokio::fs::File, size: i64, content_type: Opti
     // Each read is a trip to tokio's blocking pool; the 4 KiB default made
     // serving cost about six cores per GB/s.
     let body = if *method == Method::HEAD { Body::empty() } else { Body::from_stream(ReaderStream::with_capacity(file, BLOB_READ_CHUNK)) };
+    builder.body(body).unwrap_or_else(|_| response(StatusCode::INTERNAL_SERVER_ERROR, "response build failed"))
+}
+
+fn blob_response_body(body: Body, size: i64, content_type: Option<&str>) -> Response<Body> {
+    let mut builder = Response::builder().status(StatusCode::OK)
+        .header(header::CONTENT_LENGTH, size.to_string())
+        .header(header::CACHE_CONTROL, "public, max-age=31536000, immutable");
+    if let Some(value) = content_type && let Ok(value) = HeaderValue::from_str(value) { builder = builder.header(header::CONTENT_TYPE, value); }
     builder.body(body).unwrap_or_else(|_| response(StatusCode::INTERNAL_SERVER_ERROR, "response build failed"))
 }
 

@@ -211,7 +211,7 @@ PyPI and Cargo behind one URL per format.
   `VECTRA_STALE_ON_ERROR`; `VECTRA_PREPARED_CACHE_BYTES` for prepared npm metadata
 
 ### Verification performed
-- `cargo build`, `cargo check`, `cargo test` pass; 106 unit tests green
+- `cargo build`, `cargo check`, `cargo test` pass; 108 unit tests green
   (12 storage, GC, eviction and repair, 3 backup, 2 configuration, 7 upstream
   resilience, 13 npm adapter and group resolution, 4 hosted npm publishing/group,
   7 PyPI adapter, 2 hosted PyPI, 6 Cargo adapter, 3 hosted Cargo, 3 Go adapter,
@@ -344,6 +344,9 @@ PyPI and Cargo behind one URL per format.
 - Real npm metadata-rewrite smoke after the no-DOM tarball URL rewrite (scratch release Vectra,
   npm 11.8.0): `npm install is-number@7.0.0` through a proxy npm repo succeeded; package
   metadata tarball URL pointed at local Vectra (`http://127.0.0.1:18200/npm/npmjs/is-number/-/is-number-7.0.0.tgz`).
+- Real npm cold-path tee smoke (scratch release Vectra, npm 11.8.0, curl): `npm install is-number@7.0.0`
+  succeeded through proxy; interrupted cold tarball download (client aborted mid-stream) did not poison cache —
+  subsequent full download returned `200` with complete gzip tarball (`3730` bytes).
 - Repository API: create 201, list/get 200, patch 200, delete 204, duplicate 409,
   invalid format 422; the npm proxy picks up a repository created through the API
   and returns 503 after it is deleted

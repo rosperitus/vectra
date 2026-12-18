@@ -39,10 +39,7 @@ for later mutations). Full npm access/org model is still out of scope.
 
 ## 2. Smaller CI-relevant items
 
-- Cold path: stream a tarball to the client while it is being downloaded
-  (tee to the client and the temporary blob file). Saves ~1.5 s for the largest
-  `next` tarball on the first install only; touches the integrity-check path,
-  so do it only with a test for interrupted downloads.
+- (none currently; pick next CI-relevant bottleneck from real measurements)
 
 ## 3. Production and scale (later)
 
