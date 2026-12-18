@@ -181,7 +181,11 @@ impl FilesystemBlobStorage {
                     return Err(StorageError::Io(error));
                 }
             };
-            if read == 0 { break; }
+            if read == 0 {
+                // Every byte is forwarded: end the client's stream now instead of after fsync and the catalog insert.
+                *tee = None;
+                break;
+            }
             if let Err(error) = file.write_all(&buffer[..read]).await {
                 if let Some(sender) = tee.as_ref() {
                     let _ = sender.send(Err(io::Error::new(error.kind(), error.to_string()))).await;

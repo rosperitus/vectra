@@ -434,31 +434,26 @@ fn generate_token() -> String {
     )
 }
 
-fn normalize_expires_at(value: Option<&str>) -> Result<Option<String>, ApiError> {
+/// Accepts `YYYY-MM-DD` (end of that day, UTC) or an RFC 3339 timestamp with
+/// `Z` or an offset; SQLite validates and normalizes it to UTC so stored
+/// values compare correctly as text against `strftime(..., 'now')`.
+async fn normalize_expires_at(state: &AppState, value: Option<&str>) -> Result<Option<String>, ApiError> {
     let Some(value) = value.map(str::trim).filter(|v| !v.is_empty()) else {
         return Ok(None);
     };
-    // Accept RFC3339-like (YYYY-MM-DDTHH:MM:SSZ) or YYYY-MM-DD (end of day UTC).
-    if value.len() == 10 && value.as_bytes().get(4) == Some(&b'-') && value.as_bytes().get(7) == Some(&b'-') {
-        let (y, m, d) = (&value[0..4], &value[5..7], &value[8..10]);
-        if y.chars().all(|c| c.is_ascii_digit()) && m.chars().all(|c| c.is_ascii_digit()) && d.chars().all(|c| c.is_ascii_digit()) {
-            return Ok(Some(format!("{y}-{m}-{d}T23:59:59Z")));
-        }
+    let invalid = || unprocessable("expires_at must be YYYY-MM-DD or an RFC 3339 timestamp (e.g. 2026-12-31T23:59:59Z)".to_owned());
+    // Require a calendar date prefix: SQLite also takes `now` and Julian day numbers.
+    let b = value.as_bytes();
+    if b.len() < 10 || b[4] != b'-' || b[7] != b'-' || !b[..4].iter().chain(&b[5..7]).chain(&b[8..10]).all(u8::is_ascii_digit) {
+        return Err(invalid());
     }
-    // basic RFC3339 validation: YYYY-MM-DDTHH:MM:SSZ / with fractional / timezone offset not stored; require Z/UTC form for simplicity
-    let ok = value.len() >= 20
-        && value.as_bytes().get(4) == Some(&b'-')
-        && value.as_bytes().get(7) == Some(&b'-')
-        && value.as_bytes().get(10) == Some(&b'T')
-        && value.as_bytes().get(13) == Some(&b':')
-        && value.as_bytes().get(16) == Some(&b':')
-        && (value.ends_with('Z') || value.ends_with("+00:00"));
-    if ok {
-        // Normalize to Z form for SQLite text comparison.
-        let normalized = if let Some(base) = value.strip_suffix("+00:00") { format!("{base}Z") } else { value.to_owned() };
-        return Ok(Some(normalized));
-    }
-    Err(unprocessable("expires_at must be YYYY-MM-DD or RFC3339 UTC timestamp (e.g. 2026-12-31T23:59:59Z)".to_owned()))
+    let value = if b.len() == 10 { format!("{value}T23:59:59Z") } else { value.to_owned() };
+    let normalized: Option<String> = sqlx::query_scalar("SELECT strftime('%Y-%m-%dT%H:%M:%fZ', ?)")
+        .bind(&value)
+        .fetch_one(&state.db)
+        .await
+        .map_err(|error| database_error(error, "failed to validate expires_at"))?;
+    normalized.map(Some).ok_or_else(invalid)
 }
 
 pub(crate) async fn load_tokens(state: &AppState, query: &ListQuery) -> Result<Page<TokenRow>, ApiError> {
@@ -532,7 +527,7 @@ pub(crate) async fn insert_token(state: &AppState, input: CreateToken) -> Result
         }
     };
 
-    let expires_at = normalize_expires_at(input.expires_at.as_deref())?;
+    let expires_at = normalize_expires_at(state, input.expires_at.as_deref()).await?;
 
     let id = uuid::Uuid::new_v4().to_string();
     let secret = generate_token();

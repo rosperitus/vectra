@@ -211,11 +211,11 @@ PyPI and Cargo behind one URL per format.
   `VECTRA_STALE_ON_ERROR`; `VECTRA_PREPARED_CACHE_BYTES` for prepared npm metadata
 
 ### Verification performed
-- `cargo build`, `cargo check`, `cargo test` pass; 108 unit tests green
+- `cargo build`, `cargo check`, `cargo test` pass; 110 unit tests green
   (12 storage, GC, eviction and repair, 3 backup, 2 configuration, 7 upstream
   resilience, 13 npm adapter and group resolution, 4 hosted npm publishing/group,
-  7 PyPI adapter, 2 hosted PyPI, 6 Cargo adapter, 3 hosted Cargo, 3 Go adapter,
-  3 cache policy, 4 upstream network policy, 9 authentication, 12 repository,
+  7 PyPI adapter, 3 hosted PyPI, 6 Cargo adapter, 3 hosted Cargo, 3 Go adapter,
+  3 cache policy, 4 upstream network policy, 10 authentication, 12 repository,
   token and maintenance API, 1 observability, 9 admin UI) plus one gated npm CLI
   end-to-end test
 - Real upstream `registry.npmjs.org`: metadata 200, `If-None-Match` 304,
@@ -330,6 +330,13 @@ PyPI and Cargo behind one URL per format.
   token got `401`, active got `200`. Rotated the active token via
   `POST /api/v1/tokens/{id}/rotate`: old secret returned `401`, new secret
   returned `200`.
+- Hotfix check on a scratch Vectra (release, uv 0.13.5 `uv publish`, curl): a
+  package with a 136 KB README (sent as `description`) uploaded to a hosted
+  PyPI repository (before the fix: `400 form field too large`);
+  `expires_at=2099-01-01T00:00:00+03:00` stored as `2098-12-31T21:00:00.000Z`,
+  `abcd-ef-ghTij:kl:mnZ` rejected with `422`; a cold npm tarball through the
+  proxy (`is-number-7.0.0.tgz`) matched the metadata `shasum` on the cold and
+  the warm request.
 - Real hosted PyPI yank/delete check on a scratch Vectra (release, uv build + twine
   6.2.0 upload, uv pip install, curl/admin API): uploaded `demo-lib==1.0.0`
   (wheel+sdist) to hosted repo; project index listed both files. Admin

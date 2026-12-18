@@ -21,9 +21,11 @@ use crate::{
 };
 
 /// PyPI's default per-file limit.
-// ponytail: an upload is buffered in memory; stream it to storage when files get much bigger.
 pub(crate) const MAX_UPLOAD_BYTES: usize = 100 * 1024 * 1024;
 pub(crate) const MAX_UPLOAD_BYTES_CEILING: usize = 512 * 1024 * 1024;
+
+/// Total size of the non-file form fields of one upload (metadata and README).
+const MAX_TEXT_FIELD_BYTES: usize = 4 * 1024 * 1024;
 
 pub(crate) fn max_upload_bytes(config: &str) -> usize {
     serde_json::from_str::<serde_json::Value>(config)
@@ -197,6 +199,7 @@ async fn upload(state: &AppState, repository_id: &str, repository_config: &str, 
     let mut fields = HashMap::new();
     let mut filename: Option<String> = None;
     let mut blob: Option<crate::storage::BlobMetadata> = None;
+    let mut text_bytes = 0usize;
 
     loop {
         let field = match multipart.next_field().await {
@@ -242,8 +245,10 @@ async fn upload(state: &AppState, repository_id: &str, repository_config: &str, 
                 Ok(text) => text,
                 Err(error) => return error.into_response(),
             };
-            if text.len() > 16 * 1024 {
-                return response(StatusCode::BAD_REQUEST, "form field too large");
+            // twine and uv send the whole README as `description`; cap all text fields together.
+            text_bytes += text.len();
+            if text_bytes > MAX_TEXT_FIELD_BYTES {
+                return response(StatusCode::PAYLOAD_TOO_LARGE, "form fields are too large");
             }
             fields.insert(name, text);
         }
@@ -414,6 +419,20 @@ mod tests {
         let status = response.status();
         let bytes = response.into_body().collect().await.unwrap().to_bytes();
         (status, String::from_utf8_lossy(&bytes).into_owned())
+    }
+
+    #[tokio::test]
+    async fn upload_accepts_a_long_description_and_caps_text_fields() {
+        let (_dir, app) = test_app().await;
+        let readme = "x".repeat(100 * 1024);
+        let fields = [(":action", "file_upload"), ("name", "demo"), ("version", "1.0"), ("description", readme.as_str())];
+        let (status, text) = call(&app, "POST", "/pypi/internal/", "vct_publish", upload_body(&fields, "demo-1.0-py3-none-any.whl", b"w")).await;
+        assert_eq!(status, StatusCode::OK, "{text}");
+
+        let huge = "x".repeat(MAX_TEXT_FIELD_BYTES + 1);
+        let fields = [(":action", "file_upload"), ("name", "demo"), ("version", "2.0"), ("description", huge.as_str())];
+        let (status, _) = call(&app, "POST", "/pypi/internal/", "vct_publish", upload_body(&fields, "demo-2.0-py3-none-any.whl", b"w")).await;
+        assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
     }
 
     #[tokio::test]

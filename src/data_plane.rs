@@ -478,16 +478,20 @@ async fn prepared_metadata(
     let (raw, fresh_for) = fetch.await?;
     let package = package.to_owned();
     let base = base.to_owned();
-    // Limit concurrent preparations: each one builds a full JSON Value tree + gzip buffer.
-    let _permit = state
+    // Limit concurrent preparations: each holds the raw document, its rewrite and gzip.
+    // The permit moves into the blocking task so a cancelled request cannot release it early.
+    let permit = state
         .npm_prepare
-        .acquire()
+        .clone()
+        .acquire_owned()
         .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-    let document = tokio::task::spawn_blocking(move || prepare_document(&raw, &package, &base, fresh_for))
+    let document = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        prepare_document(&raw, &package, &base, fresh_for)
+    })
         .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)??;
-    drop(_permit);
     let document = Arc::new(document);
     if !fresh_for.is_zero() {
         state.prepared.insert(key, document.clone());
@@ -1113,7 +1117,7 @@ async fn serve_tarball(
         let _guard = guard; // keep cache lock until store+insert completes
         let result = state_for_store
             .storage
-            .put_with_tee(&mut reader, content_type_owned.as_deref(), Some(tx.clone()))
+            .put_with_tee(&mut reader, content_type_owned.as_deref(), Some(tx))
             .await;
         match result {
             Ok(blob) => {

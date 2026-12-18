@@ -172,7 +172,7 @@ creation.
 {"name": "temp-ci", "scope": "publish", "repository_id": "<repo id>", "expires_at": "2026-12-31T23:59:59Z"}
 ```
 
-`expires_at` accepts RFC3339 UTC (e.g. `2026-12-31T23:59:59Z`) or `YYYY-MM-DD` (end of day UTC). Expired tokens are rejected with `401`. `last_used_at` is recorded in batches (updated on maintenance/access flush), so it may lag slightly.
+`expires_at` accepts an RFC 3339 timestamp (e.g. `2026-12-31T23:59:59Z`; offsets are converted to UTC) or `YYYY-MM-DD` (end of day UTC); anything else is rejected with `422`. Expired tokens are rejected with `401`. `last_used_at` is recorded in batches (updated on maintenance/access flush), so it may lag slightly.
 
 Point npm at a repository token through `.npmrc`:
 

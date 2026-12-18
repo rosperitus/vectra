@@ -550,6 +550,22 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn token_expiry_is_validated_and_normalized_to_utc() {
+        let (_dir, state) = test_state(None).await;
+        let create = |name: &str, expires: &str| crate::api::CreateToken {
+            name: name.into(), scope: "admin".into(), repository_id: None, expires_at: Some(expires.into()),
+        };
+        for (i, bad) in ["abcd-ef-ghTij:kl:mnZ", "2026-13-01", "2026-12-31T99:00:00Z", "now", "2460000.5"].iter().enumerate() {
+            let Err(err) = crate::api::insert_token(&state, create(&format!("bad{i}"), bad)).await else { panic!("{bad} accepted") };
+            assert_eq!(err.status, axum::http::StatusCode::UNPROCESSABLE_ENTITY, "{bad}");
+        }
+        let day = crate::api::insert_token(&state, create("day", "2026-12-31")).await.unwrap();
+        assert_eq!(day.details.expires_at.as_deref(), Some("2026-12-31T23:59:59.000Z"));
+        let offset = crate::api::insert_token(&state, create("offset", "2026-12-31T23:00:00+02:00")).await.unwrap();
+        assert_eq!(offset.details.expires_at.as_deref(), Some("2026-12-31T21:00:00.000Z"));
+    }
+
+    #[tokio::test]
     async fn expired_token_is_rejected() {
         let (_dir, state) = test_state(None).await;
         let repo = sqlx::query_as::<_, (String,)>("INSERT INTO repositories(id,name,format,kind,config) VALUES ('r2','cargo','cargo','hosted','{}') RETURNING id")
