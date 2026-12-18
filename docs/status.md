@@ -211,7 +211,7 @@ PyPI and Cargo behind one URL per format.
   `VECTRA_STALE_ON_ERROR`; `VECTRA_PREPARED_CACHE_BYTES` for prepared npm metadata
 
 ### Verification performed
-- `cargo build`, `cargo check`, `cargo test` pass; 105 unit tests green
+- `cargo build`, `cargo check`, `cargo test` pass; 106 unit tests green
   (12 storage, GC, eviction and repair, 3 backup, 2 configuration, 7 upstream
   resilience, 13 npm adapter and group resolution, 4 hosted npm publishing/group,
   7 PyPI adapter, 2 hosted PyPI, 6 Cargo adapter, 3 hosted Cargo, 3 Go adapter,
@@ -339,7 +339,11 @@ PyPI and Cargo behind one URL per format.
   `uv pip install --index-url ... demo-lib==1.0.0` installed the remaining wheel.
 - Real PyPI streaming-upload/limit check on a scratch Vectra (release, uv build + twine):
   hosted repo configured with `max_upload_bytes=200`; `twine upload` was rejected
-  with `413 Payload Too Large` (file larger than limit).
+  with `413 Payload Too Large` (file larger than limit). A normal twine upload to
+  the same (default-limit) hosted repo succeeded and `uv pip install` installed the package.
+- Real npm metadata-rewrite smoke after the no-DOM tarball URL rewrite (scratch release Vectra,
+  npm 11.8.0): `npm install is-number@7.0.0` through a proxy npm repo succeeded; package
+  metadata tarball URL pointed at local Vectra (`http://127.0.0.1:18200/npm/npmjs/is-number/-/is-number-7.0.0.tgz`).
 - Repository API: create 201, list/get 200, patch 200, delete 204, duplicate 409,
   invalid format 422; the npm proxy picks up a repository created through the API
   and returns 503 after it is deleted

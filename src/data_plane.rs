@@ -497,12 +497,9 @@ async fn prepared_metadata(
 
 fn prepare_document(raw: &str, package: &str, base: &str, fresh_for: Duration) -> Result<PreparedDocument, StatusCode> {
     use std::io::Write;
-    let mut json: Value = serde_json::from_str(raw).map_err(|_| StatusCode::BAD_GATEWAY)?;
-    // npm clients require absolute tarball URLs; relative paths are treated as
-    // local filesystem paths and break `npm install`. `base` already names the
-    // repository prefix (`.../npm` or `.../npm/<name>`).
-    rewrite_tarball_urls(&mut json, package, base);
-    let body = serde_json::to_vec(&json).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    // Validate JSON without building a DOM tree, preserving BAD_GATEWAY on corrupt upstream/cache data.
+    serde_json::from_str::<serde::de::IgnoredAny>(raw).map_err(|_| StatusCode::BAD_GATEWAY)?;
+    let body = rewrite_tarball_urls_in_json(raw, package, base).into_bytes();
     let mut encoder = flate2::write::GzEncoder::new(Vec::with_capacity(body.len() / 8), flate2::Compression::default());
     encoder.write_all(&body).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     let gzip = encoder.finish().map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
@@ -512,6 +509,79 @@ fn prepare_document(raw: &str, package: &str, base: &str, fresh_for: Duration) -
         gzip: gzip.into(),
         fresh_until: Instant::now() + fresh_for,
     })
+}
+
+/// Rewrites `"tarball":"..."` values without building a JSON DOM.
+/// Keeps memory to roughly raw + rewritten body + gzip (no Value tree).
+fn rewrite_tarball_urls_in_json(raw: &str, package: &str, base: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = String::with_capacity(raw.len() + 64);
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'"' && raw[i..].starts_with("\"tarball\"") {
+            let mut j = i + "\"tarball\"".len();
+            while j < bytes.len() && bytes[j].is_ascii_whitespace() { j += 1; }
+            if j < bytes.len() && bytes[j] == b':' {
+                j += 1;
+                while j < bytes.len() && bytes[j].is_ascii_whitespace() { j += 1; }
+                if j < bytes.len() && bytes[j] == b'"' {
+                    if let Some((value, end)) = parse_json_string(&raw[j..]) {
+                        if let Some(filename) = value.rsplit('/').next().filter(|n| *n != ".." && *n != ".") {
+                            let url = format!("{}/{}/-/{}", base, encode_package_name(package), filename);
+                            let replacement = format!("\"tarball\":{}", serde_json::to_string(&url).expect("json string"));
+                            out.push_str(&replacement);
+                            i = j + end;
+                            continue;
+                        }
+                    }
+                }
+            }
+        }
+        let ch = raw[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn parse_json_string(s: &str) -> Option<(String, usize)> {
+    let bytes = s.as_bytes();
+    if bytes.first() != Some(&b'"') { return None; }
+    let mut i = 1usize;
+    let mut out = String::new();
+    while i < bytes.len() {
+        match bytes[i] {
+            b'"' => return Some((out, i + 1)),
+            b'\\' => {
+                i += 1;
+                if i >= bytes.len() { return None; }
+                match bytes[i] {
+                    b'"' => { out.push('"'); i += 1; }
+                    b'\\' => { out.push('\\'); i += 1; }
+                    b'/' => { out.push('/'); i += 1; }
+                    b'b' => { out.push('\u{0008}'); i += 1; }
+                    b'f' => { out.push('\u{000C}'); i += 1; }
+                    b'n' => { out.push('\n'); i += 1; }
+                    b'r' => { out.push('\r'); i += 1; }
+                    b't' => { out.push('\t'); i += 1; }
+                    b'u' => {
+                        if i + 5 > bytes.len() { return None; }
+                        let hex = &s[i + 1..i + 5];
+                        let code = u16::from_str_radix(hex, 16).ok()?;
+                        if let Some(ch) = char::from_u32(code as u32) { out.push(ch); }
+                        i += 5;
+                    }
+                    _ => return None,
+                }
+            }
+            _ => {
+                let ch = s[i..].chars().next()?;
+                out.push(ch);
+                i += ch.len_utf8();
+            }
+        }
+    }
+    None
 }
 
 /// Sends a prepared document, gzip-encoded to clients that accept it. Each
@@ -964,21 +1034,6 @@ fn base_url(public_url: Option<&str>, port: u16, headers: &HeaderMap) -> String 
     }
 }
 
-fn rewrite_tarball_urls(value: &mut Value, package: &str, base: &str) {
-    match value {
-        Value::Object(map) => {
-            if let Some(Value::String(url)) = map.get_mut("tarball")
-                && let Ok(parsed) = reqwest::Url::parse(url)
-                && let Some(filename) = parsed.path_segments().and_then(|mut s| s.next_back())
-            {
-                *url = format!("{base}/{}/-/{}", encode_package_name(package), filename);
-            }
-            for child in map.values_mut() { rewrite_tarball_urls(child, package, base); }
-        }
-        Value::Array(items) => for child in items { rewrite_tarball_urls(child, package, base); },
-        _ => {}
-    }
-}
 
 async fn serve_tarball(
     state: &AppState, repo: &RepositoryRecord, settings: &RepositorySettings,
@@ -1229,9 +1284,23 @@ mod tests {
 
     #[test]
     fn rewrites_tarball_urls_to_local_registry() {
-        let mut metadata = serde_json::json!({"versions":{"1.0.0":{"dist":{"tarball":"https://registry.npmjs.org/pkg/-/pkg-1.0.0.tgz"}}}});
-        rewrite_tarball_urls(&mut metadata, "pkg", "http://registry.example:8080/npm");
+        let raw = r#"{"versions":{"1.0.0":{"dist":{"tarball":"https://registry.npmjs.org/pkg/-/pkg-1.0.0.tgz","shasum":"abc"}}},"other":"keep"}"#;
+        let rewritten = rewrite_tarball_urls_in_json(raw, "pkg", "http://registry.example:8080/npm");
+        let metadata: serde_json::Value = serde_json::from_str(&rewritten).unwrap();
         assert_eq!(metadata["versions"]["1.0.0"]["dist"]["tarball"], "http://registry.example:8080/npm/pkg/-/pkg-1.0.0.tgz");
+        assert_eq!(metadata["other"], "keep");
+        assert_eq!(metadata["versions"]["1.0.0"]["dist"]["shasum"], "abc");
+
+        let scoped = r#"{"versions":{"1.0.0":{"dist":{"tarball":"https://registry.npmjs.org/@scope/pkg/-/pkg-1.0.0.tgz"}}}}"#;
+        let rewritten = rewrite_tarball_urls_in_json(scoped, "@scope/pkg", "http://registry.example:8080/npm/ns");
+        let metadata: serde_json::Value = serde_json::from_str(&rewritten).unwrap();
+        assert_eq!(metadata["versions"]["1.0.0"]["dist"]["tarball"], "http://registry.example:8080/npm/ns/@scope%2Fpkg/-/pkg-1.0.0.tgz");
+    }
+
+    #[test]
+    fn prepare_document_rejects_invalid_json() {
+        let result = prepare_document("not json", "pkg", "http://localhost/npm", Duration::from_secs(1));
+        assert!(matches!(result, Err(status) if status == StatusCode::BAD_GATEWAY));
     }
 
     #[test]
