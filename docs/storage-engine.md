@@ -27,7 +27,7 @@ Concurrent uploads of identical bytes converge on one physical path. A crash aft
 
 ## Read protocol
 
-The caller resolves metadata from SQLite, derives the storage path from the validated digest (never trusts a path from the request), and opens the file. The API layer should stream the file to the HTTP body using bounded buffers and backpressure.
+The caller resolves metadata from SQLite, derives the storage path from the validated digest (never trusts a path from the request), and opens the file. `blob_response` maps the whole file read-only (prefaulted, in one blocking-pool call) and hands the mapping to the HTTP body, so bytes go from the page cache to the socket without a userspace buffer. This relies on objects never changing in place: they are published by hard link and only ever unlinked, which leaves an existing mapping intact. A file truncated in place by something outside Vectra would make the server crash with `SIGBUS`. An object still being written is streamed to its first client by following the temporary file (`storage::follow`).
 
 ## References, audit and deletion
 

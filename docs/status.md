@@ -211,9 +211,9 @@ PyPI and Cargo behind one URL per format.
   `VECTRA_STALE_ON_ERROR`; `VECTRA_PREPARED_CACHE_BYTES` for prepared npm metadata
 
 ### Verification performed
-- `cargo build`, `cargo check`, `cargo test` pass; 112 unit tests green
+- `cargo build`, `cargo check`, `cargo test` pass; 113 unit tests green
   (12 storage, GC, eviction and repair, 3 backup, 2 configuration, 7 upstream
-  resilience, 15 npm adapter and group resolution, 4 hosted npm publishing/group,
+  resilience, 16 npm adapter and group resolution, 4 hosted npm publishing/group,
   7 PyPI adapter, 3 hosted PyPI, 6 Cargo adapter, 3 hosted Cargo, 3 Go adapter,
   3 cache policy, 4 upstream network policy, 10 authentication, 12 repository,
   token and maintenance API, 1 observability, 9 admin UI) plus one gated npm CLI
@@ -290,7 +290,7 @@ PyPI and Cargo behind one URL per format.
   | Cold metadata | 15.5 s per install, 18 s CPU, 1.78 GB | 3.0 s, 1.1 s CPU, 204 MB |
   | Cold tarballs (1 runner) | 761 MB | 204 MB |
   | Cold tarballs | 23.4 s per install, 935 MB | 24.7 s, 269 MB |
-  | Warm tarballs, 3 rounds | 2444 MiB/s, 520 req/s, 2.4 s per install, 351 MB | unchanged (path not touched) |
+  | Warm tarballs, 3 rounds | 2574 MiB/s, 547 req/s, 2.3 s per install, 9.8 s user + 27.7 s system CPU, 354 MB | 3829 MiB/s, 814 req/s, 1.6 s per install, 1.6 s user + 16.9 s system CPU, 28 MiB anonymous memory |
 
   Causes: since `37ce3bb` every npm metadata request loaded the package
   document (from SQLite, or upstream once stale) and merged it before looking
@@ -299,6 +299,15 @@ PyPI and Cargo behind one URL per format.
   cold tarball parsed the whole document as a tree to find one URL; a group of
   one member did the same in `merge_metadata`. Cold tarball installs are bound
   by the upstream (~141 MB at ~6 MB/s), not by Vectra
+
+  Warm tarballs: `strace -c` showed ~23 `futex` calls per 64 KiB read (each
+  read was a round trip to tokio's blocking pool) and a fresh buffer per
+  chunk. Larger chunks barely helped (256 KiB: 22 s system CPU, more memory;
+  1 MiB: slower). `socat` sending the same 21.3 GB over loopback in 64 KiB
+  writes needs 13.8 s system CPU, so that much is the copy and loopback TCP.
+  Blobs are now memory-mapped (prefaulted, one blocking-pool trip per
+  response) and written from the page cache; the peak RSS that
+  `/usr/bin/time` reports (1.1 GB) is mapped page cache, not heap
 - Behind a simulated proxy (`VECTRA_TRUSTED_PROXIES=127.0.0.1`, limit 3):
   runner A got 401 three times and then 429, also with the right token and
   with a forged leftmost `X-Forwarded-For`, while runner B through the same

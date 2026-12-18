@@ -24,6 +24,7 @@ tokio-util = { version = "0.7", features = ["io"] }
 flate2 = "1"
 base64 = "0.22"
 sha1 = "0.10"
+memmap2 = "0.9"
 
 [dev-dependencies]
 tempfile = "3"

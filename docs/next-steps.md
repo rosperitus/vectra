@@ -60,6 +60,7 @@ happens.
 |---|---|---|
 | `src/storage.rs` (`flush_access`) | Access times rounded to the maintenance interval, lost on a crash | LRU order needs to be exact |
 | `src/storage.rs` (`evict`) | All eviction candidates loaded at once | The cache holds millions of files |
+| `src/data_plane.rs` (`blob_response`) | Blobs served from a memory map; a blob file truncated in place would crash the server (SIGBUS) | Anything other than Vectra can write to the storage directory |
 | `src/data_plane.rs` (`PreparedCache`) | Oldest-first eviction of prepared npm documents | Many hot packages and a low hit rate |
 | `src/pypi.rs` | No PEP 658 metadata files; `Accept` q-values ignored | Resolver speed on large graphs matters |
 | `src/cargo.rs` | Upstream `config.json` not read; non-crates.io registries must set `download_url` | Proxying another sparse registry |

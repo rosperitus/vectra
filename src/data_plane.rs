@@ -12,7 +12,7 @@ use serde_json::Value;
 use sqlx::FromRow;
 use std::{collections::{HashMap, VecDeque}, io, sync::{Arc, Mutex as StdMutex}, time::{Duration, Instant}};
 use sha2::Digest;
-use tokio_util::io::{ReaderStream, StreamReader};
+use tokio_util::io::StreamReader;
 
 use crate::{cache::{CacheConfig, CachePolicy}, net::ensure_allowed_host, observability::{record_cache, CacheResult}, state::AppState, storage::StorageError, upstream::UpstreamError};
 
@@ -1148,18 +1148,30 @@ fn find_tarball_url(raw: &str, filename: &str) -> Result<Option<String>, serde_j
     }))
 }
 
-/// Bytes read from a blob file per chunk when serving it. Memory per
-/// download in flight is about this much.
-const BLOB_READ_CHUNK: usize = 64 * 1024;
-
 pub(crate) fn blob_response(file: tokio::fs::File, size: i64, content_type: Option<&str>, method: &Method) -> Response<Body> {
     let mut builder = Response::builder().status(StatusCode::OK)
         .header(header::CONTENT_LENGTH, size.to_string())
         .header(header::CACHE_CONTROL, "public, max-age=31536000, immutable");
     if let Some(value) = content_type && let Ok(value) = HeaderValue::from_str(value) { builder = builder.header(header::CONTENT_TYPE, value); }
-    // Each read is a trip to tokio's blocking pool; the 4 KiB default made
-    // serving cost about six cores per GB/s.
-    let body = if *method == Method::HEAD { Body::empty() } else { Body::from_stream(ReaderStream::with_capacity(file, BLOB_READ_CHUNK)) };
+    let body = if *method == Method::HEAD || size == 0 {
+        Body::empty()
+    } else {
+        // One trip to the blocking pool per response maps the whole file (prefaulted), then
+        // hyper writes straight from the page cache. Reading it in chunks cost a pool round
+        // trip, a buffer and an extra copy per chunk: about half the server's system time.
+        Body::from_stream(futures_util::stream::once(async move {
+            let file = file.into_std().await;
+            tokio::task::spawn_blocking(move || {
+                // SAFETY: blobs are immutable once published (written to a temporary file,
+                // then hard-linked) and only ever unlinked, which leaves a mapping intact.
+                // ponytail: something truncating a blob file in place would SIGBUS the server.
+                let map = unsafe { memmap2::MmapOptions::new().populate().map(&file) }?;
+                Ok::<_, io::Error>(axum::body::Bytes::from_owner(map))
+            })
+            .await
+            .map_err(io::Error::other)?
+        }))
+    };
     builder.body(body).unwrap_or_else(|_| response(StatusCode::INTERNAL_SERVER_ERROR, "response build failed"))
 }
 
@@ -1441,6 +1453,26 @@ mod tests {
         assert_eq!(document["dist-tags"]["next"], "2.0.0");
         assert_eq!(document["time"]["2.0.0"], "2020-01-01");
         assert_eq!(fresh_for, Duration::from_secs(30), "the shortest freshness wins");
+    }
+
+    #[tokio::test]
+    async fn blob_response_serves_the_mapped_file_and_empty_files() {
+        use http_body_util::BodyExt;
+        let dir = tempfile::tempdir().unwrap();
+        let content: Vec<u8> = (0..300_000).map(|i| (i % 253) as u8).collect();
+        for (name, bytes, method, expected) in [
+            ("full", &content[..], Method::GET, &content[..]),
+            ("empty", &b""[..], Method::GET, &b""[..]),
+            ("head", &content[..], Method::HEAD, &b""[..]),
+        ] {
+            let path = dir.path().join(name);
+            std::fs::write(&path, bytes).unwrap();
+            let file = tokio::fs::File::open(&path).await.unwrap();
+            let response = blob_response(file, bytes.len() as i64, None, &method);
+            assert_eq!(response.headers()[header::CONTENT_LENGTH], bytes.len().to_string(), "{name}");
+            let body = response.into_body().collect().await.unwrap().to_bytes();
+            assert_eq!(&body[..], expected, "{name}");
+        }
     }
 
     #[tokio::test]
