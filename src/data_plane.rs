@@ -260,8 +260,9 @@ async fn npm_dispatch(
         .map(|(_, settings)| settings.cache.client_max_age_seconds)
         .min()
         .unwrap_or(0);
-    let merged = load_group_metadata(&state, &sources, &proxies, &package_name, variant, false, &base).await;
-    match prepared_metadata(&state, &repository.id, &package_name, variant, &base, async { merged }).await {
+    // Not awaited here: prepared_metadata polls it only when the prepared document is missing or stale.
+    let fetch = load_group_metadata(&state, &sources, &proxies, &package_name, variant, false, &base);
+    match prepared_metadata(&state, &repository.id, &package_name, variant, &base, fetch).await {
         Ok(document) => prepared_response(&headers, &method, variant.content_type(), &document, max_age),
         Err(status) => response(status, "npm upstream request failed"),
     }
@@ -328,6 +329,10 @@ async fn load_group_metadata(
 }
 
 fn merge_metadata(documents: Vec<(String, Duration)>) -> Result<(String, Duration), StatusCode> {
+    // One member (every plain proxy): nothing to merge, so no DOM round trip.
+    if documents.len() == 1 {
+        return documents.into_iter().next().ok_or(StatusCode::NOT_FOUND);
+    }
     let mut documents = documents.into_iter();
     let (first, mut fresh_for) = documents.next().ok_or(StatusCode::NOT_FOUND)?;
     let mut merged: Value = serde_json::from_str(&first).map_err(|_| StatusCode::BAD_GATEWAY)?;
@@ -781,8 +786,9 @@ async fn load_metadata(
     let etag = response.headers().get(header::ETAG).and_then(|v| v.to_str().ok()).map(str::to_owned);
     let last_modified = response.headers().get(header::LAST_MODIFIED).and_then(|v| v.to_str().ok()).map(str::to_owned);
     let body = read_capped(response, policy.metadata_max_bytes()).await?;
-    let json: Value = serde_json::from_slice(&body).map_err(|_| StatusCode::BAD_GATEWAY)?;
-    let raw = serde_json::to_string(&json).map_err(|_| StatusCode::BAD_GATEWAY)?;
+    // Validate without a DOM (a Value tree is several times the document) and keep the upstream bytes.
+    serde_json::from_slice::<serde::de::IgnoredAny>(&body).map_err(|_| StatusCode::BAD_GATEWAY)?;
+    let raw = String::from_utf8(body).map_err(|_| StatusCode::BAD_GATEWAY)?;
     sqlx::query("INSERT INTO npm_package_cache(repository_id, package_name, variant, metadata_json, etag, last_modified, expires_at) VALUES (?, ?, ?, ?, ?, ?, strftime('%Y-%m-%dT%H:%M:%fZ','now', ?)) ON CONFLICT(repository_id, package_name, variant) DO UPDATE SET metadata_json=excluded.metadata_json, etag=excluded.etag, last_modified=excluded.last_modified, expires_at=excluded.expires_at, updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')")
         .bind(&repo.id).bind(package).bind(variant.as_str()).bind(&raw).bind(etag).bind(last_modified).bind(&expires).execute(&state.db).await.map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     record_cache("npm", "metadata", CacheResult::Miss);
@@ -1021,8 +1027,11 @@ async fn serve_tarball(
         Ok((value, _)) => value,
         Err(status) => return response(status, "unable to load package metadata"),
     };
-    let json: Value = match serde_json::from_str(&raw) { Ok(v) => v, Err(_) => return response(StatusCode::BAD_GATEWAY, "invalid package metadata") };
-    let Some(url) = find_tarball_url(&json, filename) else { return response(StatusCode::NOT_FOUND, "tarball not found in package metadata"); };
+    let url = match find_tarball_url(&raw, filename) {
+        Ok(Some(url)) => url,
+        Ok(None) => return response(StatusCode::NOT_FOUND, "tarball not found in package metadata"),
+        Err(_) => return response(StatusCode::BAD_GATEWAY, "invalid package metadata"),
+    };
     let target = match reqwest::Url::parse(&url) { Ok(v) => v, Err(_) => return response(StatusCode::BAD_GATEWAY, "invalid upstream tarball URL") };
     if !tarball_url_allowed(&settings.upstream, &target) {
         return response(StatusCode::BAD_GATEWAY, "upstream tarball host is not allowed");
@@ -1124,12 +1133,19 @@ fn tarball_url_allowed(upstream: &reqwest::Url, target: &reqwest::Url) -> bool {
         && target.password().is_none()
 }
 
-fn find_tarball_url(value: &Value, filename: &str) -> Option<String> {
-    let versions = value.get("versions")?.as_object()?;
-    versions.values().find_map(|version| {
-        let url = version.get("dist")?.get("tarball")?.as_str()?;
-        (tarball_filename(url)? == filename).then(|| url.to_owned())
-    })
+/// The upstream URL of `filename` in a package document. Deserializes only
+/// `versions.*.dist`, skipping everything else: a full DOM of a large package
+/// (`next`: 32 MB) costs several hundred MB on every cold tarball.
+fn find_tarball_url(raw: &str, filename: &str) -> Result<Option<String>, serde_json::Error> {
+    #[derive(Deserialize)]
+    struct Document { #[serde(default)] versions: HashMap<String, Version> }
+    #[derive(Deserialize)]
+    struct Version { #[serde(default)] dist: Option<Value> }
+    let document: Document = serde_json::from_str(raw)?;
+    Ok(document.versions.into_values().find_map(|version| {
+        let url = version.dist?.get("tarball")?.as_str()?.to_owned();
+        (tarball_filename(&url)? == filename).then_some(url)
+    }))
 }
 
 /// Bytes read from a blob file per chunk when serving it. Memory per
@@ -1334,7 +1350,9 @@ mod tests {
         // The served URL and the upstream lookup agree on the file name.
         let upstream = before["versions"]["1.0.0"]["dist"]["tarball"].as_str().unwrap();
         assert_eq!(tarball_filename(upstream).as_deref(), Some("pkg-1.0.0.tgz"));
-        assert_eq!(find_tarball_url(&before, "pkg-1.0.0.tgz").as_deref(), Some(upstream));
+        assert_eq!(find_tarball_url(raw, "pkg-1.0.0.tgz").unwrap().as_deref(), Some(upstream));
+        assert_eq!(find_tarball_url(raw, "missing.tgz").unwrap(), None);
+        assert!(find_tarball_url("not json", "pkg-1.0.0.tgz").is_err());
     }
 
     #[test]
@@ -1423,6 +1441,32 @@ mod tests {
         assert_eq!(document["dist-tags"]["next"], "2.0.0");
         assert_eq!(document["time"]["2.0.0"], "2020-01-01");
         assert_eq!(fresh_for, Duration::from_secs(30), "the shortest freshness wins");
+    }
+
+    #[tokio::test]
+    async fn prepared_metadata_hit_does_not_load_the_package_document() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tower::ServiceExt;
+        // An "upstream" that only counts connections: any metadata load that misses the row reaches it.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let connections = Arc::new(AtomicUsize::new(0));
+        let counter = connections.clone();
+        std::thread::spawn(move || for stream in listener.incoming() { drop(stream); counter.fetch_add(1, Ordering::SeqCst); });
+
+        let (_dir, state) = crate::testing::app_state(true).await;
+        let upstream = format!("https://127.0.0.1:{port}");
+        crate::testing::insert_repository(&state, "p", "npmjs", "npm", "proxy", &serde_json::json!({"upstream_url": upstream})).await;
+        sqlx::query("INSERT INTO npm_package_cache(repository_id, package_name, variant, metadata_json, expires_at) VALUES ('p', 'pkg', 'default', ?, strftime('%Y-%m-%dT%H:%M:%fZ','now','+1 hour'))")
+            .bind(format!(r#"{{"name":"pkg","versions":{{"1.0.0":{{"dist":{{"tarball":"{upstream}/pkg/-/pkg-1.0.0.tgz"}}}}}}}}"#))
+            .execute(&state.db).await.unwrap();
+        let app = router().with_state(state.clone());
+        let get = || Request::builder().uri("/npm/npmjs/pkg").body(Body::empty()).unwrap();
+        assert_eq!(app.clone().oneshot(get()).await.unwrap().status(), StatusCode::OK);
+        // Without the row, loading the document would go upstream; a prepared hit must not load it.
+        sqlx::query("DELETE FROM npm_package_cache").execute(&state.db).await.unwrap();
+        assert_eq!(app.clone().oneshot(get()).await.unwrap().status(), StatusCode::OK);
+        assert_eq!(connections.load(Ordering::SeqCst), 0, "a prepared-cache hit loaded the package document");
     }
 
     #[tokio::test]

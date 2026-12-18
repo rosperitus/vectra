@@ -211,9 +211,9 @@ PyPI and Cargo behind one URL per format.
   `VECTRA_STALE_ON_ERROR`; `VECTRA_PREPARED_CACHE_BYTES` for prepared npm metadata
 
 ### Verification performed
-- `cargo build`, `cargo check`, `cargo test` pass; 111 unit tests green
+- `cargo build`, `cargo check`, `cargo test` pass; 112 unit tests green
   (12 storage, GC, eviction and repair, 3 backup, 2 configuration, 7 upstream
-  resilience, 14 npm adapter and group resolution, 4 hosted npm publishing/group,
+  resilience, 15 npm adapter and group resolution, 4 hosted npm publishing/group,
   7 PyPI adapter, 3 hosted PyPI, 6 Cargo adapter, 3 hosted Cargo, 3 Go adapter,
   3 cache policy, 4 upstream network policy, 10 authentication, 12 repository,
   token and maintenance API, 1 observability, 9 admin UI) plus one gated npm CLI
@@ -277,10 +277,28 @@ PyPI and Cargo behind one URL per format.
   219 MiB peak, no errors. Serving blobs in 4 KiB chunks (the `ReaderStream`
   default) had capped this at ~1 GB/s with 6.4 cores and 7 s installs; 64 KiB
   chunks fixed it. Metadata, 50 runners: 2716 req/s, 0.5 s per install, 0.48 s
-  of server CPU for 1500 requests (prepared documents). Preparing `next`'s
-  26 MB document peaks memory at ~470 MiB because the parsed JSON tree is
-  several times the document. SQLite (5 connections) was not a bottleneck.
-  Three real `npm ci` in parallel took 3.7 s each, against 3.4 s alone
+  of server CPU for 1500 requests (prepared documents). SQLite (5
+  connections) was not a bottleneck. Three real `npm ci` in parallel took
+  3.7 s each, against 3.4 s alone
+- Load test of 2026-12-18 (same setup, lock file re-resolved: `next` 16.5.3,
+  30 tarballs and ~141 MB per install; server peak RSS and CPU from
+  `/usr/bin/time`, upstream `registry.npmjs.org` at ~6 MB/s from this machine):
+
+  | Scenario, 50 runners | Before | After |
+  |---|---|---|
+  | Warm metadata, 3 rounds | 109 req/s, 11.6 s per install, 60 s CPU, 1.87 GB | 2805 req/s, 0.43 s per install, 1.4 s CPU, 186 MB |
+  | Cold metadata | 15.5 s per install, 18 s CPU, 1.78 GB | 3.0 s, 1.1 s CPU, 204 MB |
+  | Cold tarballs (1 runner) | 761 MB | 204 MB |
+  | Cold tarballs | 23.4 s per install, 935 MB | 24.7 s, 269 MB |
+  | Warm tarballs, 3 rounds | 2444 MiB/s, 520 req/s, 2.4 s per install, 351 MB | unchanged (path not touched) |
+
+  Causes: since `37ce3bb` every npm metadata request loaded the package
+  document (from SQLite, or upstream once stale) and merged it before looking
+  at the prepared cache, so a hit cost a 26 MB row read and copy; each cold
+  metadata fetch parsed and re-serialized the document as a JSON tree; each
+  cold tarball parsed the whole document as a tree to find one URL; a group of
+  one member did the same in `merge_metadata`. Cold tarball installs are bound
+  by the upstream (~141 MB at ~6 MB/s), not by Vectra
 - Behind a simulated proxy (`VECTRA_TRUSTED_PROXIES=127.0.0.1`, limit 3):
   runner A got 401 three times and then 429, also with the right token and
   with a forged leftmost `X-Forwarded-For`, while runner B through the same
@@ -448,7 +466,7 @@ PyPI and Cargo behind one URL per format.
 |---|---|
 | Database | SQLite only; the specification targets PostgreSQL for clustered deployments |
 | Auth | Bearer tokens only: no user accounts, RBAC, OIDC, token expiry or rotation; repository tokens read and publish tokens also publish, each for one repository |
-| Cache | Preparing a large npm document holds its parsed JSON tree (~470 MiB peak for `next`), and several at once add up; proxy files evicted by size (LRU) and idle age; index documents only by idle age, not by size; access times are rounded to the maintenance interval; no shared cache engine across nodes |
+| Cache | Preparing a large npm document holds the document, its rewrite and gzip (two at once at most); proxy files evicted by size (LRU) and idle age; index documents only by idle age, not by size; access times are rounded to the maintenance interval; no shared cache engine across nodes |
 | SSRF | IP-based egress filtering only: no allowlist per upstream, no proxy/egress firewall, and the private-address check can be disabled process-wide |
 | Resilience | Retries, circuits and concurrency limits are per process and keyed by `host:port`; no cross-node coordination, health checks or request hedging |
 | npm | The unnamed `/npm/...` route needs exactly one npm proxy (zero or several yield 503); use `/npm/<repository>/...` for several proxies or a group. npm has no hosted kind |
