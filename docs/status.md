@@ -3,7 +3,7 @@
 Living document: what is implemented, what is verified, and what comes next.
 Update it whenever a milestone lands.
 
-- Last updated: 2026-12-16
+- Last updated: 2026-12-18
 - Branch: `main`
 - Recent commits: group repositories, repository detail page in the admin UI,
   and hosted npm publishing (`npm publish`)
@@ -29,7 +29,8 @@ PyPI and Cargo behind one URL per format.
   `0004_npm_metadata_variants`, `0005_auth_tokens`, `0006_pypi_proxy_cache`,
   `0007_cargo_proxy_cache`, `0008_go_proxy_cache`, `0009_publishing`,
   `0010_pypi_hosted`, `0011_blob_access`, `0012_npm_hosted`, `0013_npm_owners`,
-  `0014_token_lifecycle` (`expires_at`, `last_used_at`), `0015_pypi_yank`
+  `0014_token_lifecycle` (`expires_at`, `last_used_at`), `0015_pypi_yank`,
+  `0016_npm_owner_token_id`
 - [x] Prometheus metrics endpoint and structured logging (`RUST_LOG`)
 - [x] Repository management API: list, create, get, update and delete with validation
 - [x] Bearer-token authentication for control and data planes, enabled by
@@ -112,9 +113,11 @@ PyPI and Cargo behind one URL per format.
 - [x] Per-repository publish/upload size limits: npm `max_publish_bytes`
   (default 64 MiB), Cargo `max_publish_bytes` (default 32 MiB), PyPI
   `max_upload_bytes` (default 100 MiB), all capped at 512 MiB
-- [x] Minimal npm owner/access management: token-name owners per package
-  (first publish claims ownership; owner or admin required for publish,
-  dist-tag, deprecate and `npm owner` mutation); `npm owner ls/add/rm` supported
+- [x] Minimal npm owner/access management: owners per package, matched by
+  token id (first publish claims ownership inside the publish transaction;
+  owner or admin required for publish, dist-tag, deprecate and `npm owner`
+  mutation); `npm owner ls/add/rm` supported; a new token reusing a deleted
+  token's name inherits nothing
 
 ### PyPI Proxy (read-only)
 - [x] `/pypi/simple/<project>/`: PEP 691 JSON or PEP 503 HTML by `Accept`,
@@ -410,6 +413,14 @@ PyPI and Cargo behind one URL per format.
   JSON simple index; `.../unyank` cleared it; `DELETE .../admin/.../demo_lib-1.0.0.tar.gz`
   returned `204`, file download became `404`, index listed only wheel.
   `uv pip install --index-url ... demo-lib==1.0.0` installed the remaining wheel.
+- Real npm owner-by-token-id and PyPI yank-reason check on a scratch Vectra
+  (2026-12-18, release, npm 11.8.0, uv): `alice` published `livedemo`, `bob`
+  got `403`; `npm owner add bob` worked, `npm owner add nobody` got `404`;
+  after deleting `alice`'s token and creating a new token named `alice`, its
+  publish and `npm owner rm bob` got `403` while `bob` still published.
+  `POST .../admin/demo-lib/<wheel>/yank` with body `CVE-2026-0001: broken build`
+  set that string as `yanked` (JSON) and `data-yanked` (HTML), and
+  `uv pip install` warned `is yanked (reason: "CVE-2026-0001: broken build")`.
 - Real PyPI streaming-upload/limit check on a scratch Vectra (release, uv build + twine):
   hosted repo configured with `max_upload_bytes=200`; `twine upload` was rejected
   with `413 Payload Too Large` (file larger than limit). A normal twine upload to
@@ -521,7 +532,7 @@ PyPI and Cargo behind one URL per format.
 | Deletion | Repository deletion cascades metadata; blob bytes become collectable only after the grace period, and generic owner types other than `npm_tarball`, `pypi_file`, `cargo_crate` and `go_file` are never reference-pruned |
 | Integrity | Audit/repair cannot restore missing or corrupt bytes: referenced breakage is reported as unrepaired and left in place, and repair has to re-hash every catalogued object |
 | Backup | The collection hold lives in the running process, so a restart clears it; snapshots are never pruned automatically, and blob bytes are copied by the operator |
-| Protocols | Go is proxy-only, does not proxy the checksum database and needs HTTPS for authenticated clients; Cargo hosted has publish and yank but no owners or search API and does not inspect `.crate` contents; the Cargo proxy does not read the upstream `config.json`; groups exist for npm, PyPI and Cargo but not Go; PyPI hosted supports upload, yank/unyank, and admin delete but does not inspect uploaded metadata; the PyPI proxy has no PEP 658 metadata files or root project list, and the upstream must support PEP 691 JSON |
+| Protocols | Go is proxy-only, does not proxy the checksum database and needs HTTPS for authenticated clients; Cargo hosted has publish and yank but no owners or search API and does not inspect `.crate` contents; the Cargo proxy does not read the upstream `config.json`; groups exist for npm, PyPI and Cargo but not Go; PyPI hosted supports upload, yank/unyank (with an optional reason), and admin delete but does not inspect uploaded metadata; the PyPI proxy has no PEP 658 metadata files or root project list, and the upstream must support PEP 691 JSON |
 | Groups | A cold group read queries every proxy member that is not shadowed by a hosted member, and the merged npm/PyPI/Cargo answer is not cached as one row; a package name in a hosted member hides the same name from proxies for every version; deleting a member leaves its id in the config, skipped at read time |
 | UI | No user accounts or CSRF tokens; the session cookie carries the admin token and HTMX is not used yet |
 | Auth limit | Keyed by the TCP peer or, behind `VECTRA_TRUSTED_PROXIES`, the `X-Forwarded-For` client (RFC 7239 `Forwarded` is not read); kept per process, so a restart resets the counters |
@@ -531,9 +542,7 @@ PyPI and Cargo behind one URL per format.
 ## Next steps
 
 The ordered plan, with approach, touch points and done criteria for each
-stage, is in [docs/next-steps.md](next-steps.md): npm publishing, smaller CI
-items (token expiry, PyPI yank, memory of large npm documents, cold-path
-streaming), then production and scale.
+stage, is in [docs/next-steps.md](next-steps.md): production and scale.
 
 ## Phase map (from `docs/vectra-technical-specification.md`)
 

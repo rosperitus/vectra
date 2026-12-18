@@ -196,12 +196,12 @@ async fn npm_dispatch(
         }
     };
 
-    let mut actor: Option<String> = None;
+    let mut principal = None;
     let is_write = method == Method::PUT || method == Method::DELETE || method == Method::POST;
     if is_write {
         if repository.kind == "hosted" {
             match crate::auth::guard_publish(&state, &headers, &repository.id).await {
-                Ok(principal) => actor = principal.token_name().map(str::to_owned),
+                Ok(found) => principal = Some(found),
                 Err(error) => return error.into_response(),
             }
         } else if repository.kind == "group" {
@@ -232,7 +232,7 @@ async fn npm_dispatch(
     );
 
     if repository.kind == "hosted" {
-        return crate::npm_hosted::handle(&state, &repository.id, &repository.config, &package_name, tail, &method, &headers, &base, actor.as_deref(), Request::from_parts(parts, body)).await;
+        return crate::npm_hosted::handle(&state, &repository.id, &repository.config, &package_name, tail, &method, &headers, &base, principal.as_ref().and_then(crate::auth::Principal::token), Request::from_parts(parts, body)).await;
     }
 
     let variant = MetadataVariant::from_headers(&headers);

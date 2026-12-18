@@ -132,7 +132,7 @@ pub async fn dispatch(State(state): State<AppState>, request: Request) -> Respon
                 if let Err(error) = crate::auth::guard_admin(&state, &headers).await {
                     return error.into_response();
                 }
-                return crate::pypi_hosted::handle_admin_action(&state, &repository.id, &project, &filename, action).await;
+                return crate::pypi_hosted::handle_admin_action(&state, &repository.id, &project, &filename, action, request).await;
             }
             return crate::pypi_hosted::handle(&state, &repository.id, &repository.config, route, &files_url, &headers, &method, request)
                 .await;

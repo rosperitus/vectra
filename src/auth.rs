@@ -24,16 +24,17 @@ use crate::state::AppState;
 pub enum Principal {
     Admin,
     /// Reads one repository.
-    Repository { repository_id: String, token_name: String },
+    Repository { repository_id: String, token_id: String, token_name: String },
     /// Reads and publishes to one repository.
-    Publisher { repository_id: String, token_name: String },
+    Publisher { repository_id: String, token_id: String, token_name: String },
 }
 
 impl Principal {
-    pub fn token_name(&self) -> Option<&str> {
+    /// `(id, name)` of the token behind a non-admin principal.
+    pub fn token(&self) -> Option<(&str, &str)> {
         match self {
             Self::Admin => None,
-            Self::Repository { token_name, .. } | Self::Publisher { token_name, .. } => Some(token_name),
+            Self::Repository { token_id, token_name, .. } | Self::Publisher { token_id, token_name, .. } => Some((token_id, token_name)),
         }
     }
 }
@@ -199,9 +200,9 @@ pub async fn authorize_token(
             let granted = record.repository_id.as_deref();
             match (granted, repository) {
                 (Some(granted), Some(repository)) if granted == repository => Ok(if scope == "publish" {
-                    Principal::Publisher { repository_id: repository.to_owned(), token_name: record.name }
+                    Principal::Publisher { repository_id: repository.to_owned(), token_id: record.id, token_name: record.name }
                 } else {
-                    Principal::Repository { repository_id: repository.to_owned(), token_name: record.name }
+                    Principal::Repository { repository_id: repository.to_owned(), token_id: record.id, token_name: record.name }
                 }),
                 _ => Err(AuthError::Forbidden),
             }
@@ -618,7 +619,7 @@ mod tests {
         assert_eq!(authorize(&state, &bearer(admin), None).await, Ok(Principal::Admin));
         assert_eq!(
             authorize(&state, &bearer(repo), Some("repo-a")).await,
-            Ok(Principal::Repository { repository_id: "repo-a".to_owned(), token_name: "repo".to_owned() })
+            Ok(Principal::Repository { repository_id: "repo-a".to_owned(), token_id: "id-repo".to_owned(), token_name: "repo".to_owned() })
         );
         assert_eq!(authorize(&state, &bearer(repo), Some("repo-b")).await, Err(AuthError::Forbidden));
         assert_eq!(authorize(&state, &bearer(repo), None).await, Err(AuthError::Forbidden));

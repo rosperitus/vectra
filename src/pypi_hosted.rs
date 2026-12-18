@@ -49,17 +49,24 @@ pub(crate) async fn handle(
 }
 
 pub(crate) async fn handle_admin_action(
-    state: &AppState, repository_id: &str, project: &str, filename: &str, action: crate::pypi::AdminAction,
+    state: &AppState, repository_id: &str, project: &str, filename: &str, action: crate::pypi::AdminAction, request: Request,
 ) -> Response<Body> {
     match action {
-        crate::pypi::AdminAction::Yank => yank(state, repository_id, project, filename, true).await,
-        crate::pypi::AdminAction::Unyank => yank(state, repository_id, project, filename, false).await,
+        crate::pypi::AdminAction::Yank => {
+            // PEP 592 reason: the request body as plain text, optional.
+            let reason = match axum::body::to_bytes(request.into_body(), 1024).await.map(|b| String::from_utf8(b.to_vec())) {
+                Ok(Ok(text)) => Some(text.trim().to_owned()).filter(|text| !text.is_empty()),
+                Ok(Err(_)) => return response(StatusCode::BAD_REQUEST, "yank reason must be UTF-8 text"),
+                Err(_) => return response(StatusCode::PAYLOAD_TOO_LARGE, "yank reason is longer than 1024 bytes"),
+            };
+            yank(state, repository_id, project, filename, true, reason).await
+        }
+        crate::pypi::AdminAction::Unyank => yank(state, repository_id, project, filename, false, None).await,
         crate::pypi::AdminAction::Delete => delete_file(state, repository_id, project, filename).await,
     }
 }
 
-async fn yank(state: &AppState, repository_id: &str, project: &str, filename: &str, yanked: bool) -> Response<Body> {
-    let reason: Option<String> = None;
+async fn yank(state: &AppState, repository_id: &str, project: &str, filename: &str, yanked: bool, reason: Option<String>) -> Response<Body> {
     let result = sqlx::query(
         "UPDATE pypi_hosted_files SET yanked = ?, yanked_reason = ? WHERE repository_id = ? AND project = ? AND filename = ?",
     )
@@ -462,11 +469,15 @@ mod tests {
     }
 
     async fn call_admin(app: &Router, method: &str, uri: &str) -> (StatusCode, String) {
+        call_admin_with(app, method, uri, "").await
+    }
+
+    async fn call_admin_with(app: &Router, method: &str, uri: &str, body: &str) -> (StatusCode, String) {
         let request = Request::builder()
             .method(method)
             .uri(uri)
             .header("authorization", "Bearer admin-secret")
-            .body(Body::empty())
+            .body(Body::from(body.to_owned()))
             .unwrap();
         let response = app.clone().oneshot(request).await.unwrap();
         let status = response.status();
@@ -493,6 +504,13 @@ mod tests {
         assert_eq!(status, StatusCode::OK, "{body}");
         let json: serde_json::Value = serde_json::from_str(&body).unwrap();
         assert_eq!(json["files"][0]["yanked"], true);
+
+        let (status, _) =
+            call_admin_with(&app, "POST", "/pypi/internal/admin/demo-lib/demo_lib-1.0.0-py3-none-any.whl/yank", " broken build\n").await;
+        assert_eq!(status, StatusCode::OK);
+        let (_, body) = call(&app, "GET", "/pypi/internal/simple/demo-lib/", "vct_read", Vec::new()).await;
+        let json: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(json["files"][0]["yanked"], "broken build");
 
         let (status, _) = call_admin(&app, "POST", "/pypi/internal/admin/demo-lib/demo_lib-1.0.0-py3-none-any.whl/unyank").await;
         assert_eq!(status, StatusCode::OK);

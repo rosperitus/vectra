@@ -29,18 +29,7 @@ serve that goal come first.
   parallel there. An `errno -122` (EDQUOT) or an empty npm error log means the
   quota, not Vectra.
 
-## 1. Smaller items
-
-- npm package owners are keyed by token name: a new token with a deleted
-  token's name inherits its packages, and two concurrent first publishes can
-  both claim a package. Key owners by token id; claim in one transaction.
-- PyPI yank takes no reason (`yanked_reason` is always empty).
-- The full npm access/org model is out of scope.
-- `prepared` bodies built from a stale document live `STALE_SERVE_FOR` (5 s),
-  so a large npm document is rebuilt every 5 s while its background refresh
-  runs; keep the previous body instead if that ever shows in a profile.
-
-## 2. Production and scale (later)
+## 1. Production and scale (later)
 
 - RBAC, user accounts, OIDC; audit log of admin actions.
 - PostgreSQL backend and S3-compatible blob storage for several nodes; shared
@@ -64,6 +53,9 @@ happens.
 | `src/pypi.rs` | No PEP 658 metadata files; `Accept` q-values ignored | Resolver speed on large graphs matters |
 | `src/cargo.rs` | Upstream `config.json` not read; non-crates.io registries must set `download_url` | Proxying another sparse registry |
 | `src/auth.rs` | Only `X-Forwarded-For`, not RFC 7239 `Forwarded` | A proxy sends only `Forwarded` |
+| `src/data_plane.rs` (`STALE_SERVE_FOR`) | `prepared` npm bodies built from a stale document live 5 s, so a large document is rebuilt every 5 s while its background refresh runs | That rebuild shows in a profile: keep the previous body instead |
+
+The full npm access/org model is out of scope.
 
 Also: `storage.rs` has dead-code warnings (`StorageError::DigestMismatch`,
 `exists`, `verify`, `remove_reference` used only in tests) that predate this

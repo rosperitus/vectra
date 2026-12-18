@@ -102,8 +102,11 @@ are supported; `npm unpublish` is refused (versions are immutable). The
 publish body limit defaults to 64 MiB and can be set per hosted repository with
 `config.max_publish_bytes` (max 512 MiB). Package owners are tracked per
 hosted package: the first publish by a publish/repository token records that
-token name as owner; further publishes, dist-tag changes, deprecations and
-`npm owner` mutations require an owner (or an admin token).
+token as owner; further publishes, dist-tag changes, deprecations and
+`npm owner` mutations require an owner (or an admin token). Owners are shown by
+token name but matched by token id: a new token that reuses a deleted token's
+name owns nothing, and `npm owner add <name>` needs an existing token by that
+name (`404` otherwise).
 
 ### Group repositories
 
@@ -519,8 +522,8 @@ pip install --index-url http://__token__:vct_...@127.0.0.1:8080/pypi/internal/si
   --check-url` skips files already present; twine's `--skip-existing` only
   works against pypi.org.
 - Project pages list the files with their SHA-256 and `requires-python`.
-  Admins can yank/unyank a file (PEP 592, sets `yanked` in the simple index)
-  or delete it:
+  Admins can yank/unyank a file (PEP 592, sets `yanked` in the simple index;
+  the request body, if any, is the reason: plain text, up to 1 KiB) or delete it:
   `POST /pypi/<repo>/admin/<project>/<filename>/yank`,
   `POST /pypi/<repo>/admin/<project>/<filename>/unyank`,
   `DELETE /pypi/<repo>/admin/<project>/<filename>` (admin token required).

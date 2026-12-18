@@ -43,7 +43,8 @@ pub(crate) async fn handle(
     method: &Method,
     headers: &HeaderMap,
     base: &str,
-    actor: Option<&str>,
+    // `(token id, token name)` of the caller; `None` for an admin.
+    actor: Option<(&str, &str)>,
     request: Request,
 ) -> Response<Body> {
     if let Some(filename) = tail.strip_prefix("/-/") {
@@ -100,18 +101,30 @@ fn bad_request(message: impl Into<String>) -> Response<Body> { response(StatusCo
 
 fn method_not_allowed() -> Response<Body> { response(StatusCode::METHOD_NOT_ALLOWED, "method not allowed") }
 
-async fn ensure_publish_allowed(state: &AppState, repository_id: &str, package: &str, actor: Option<&str>) -> Result<(), Response<Body>> {
-    let Some(actor) = actor else { return Ok(()); }; // admin/bootstrap token
+async fn ensure_publish_allowed(state: &AppState, repository_id: &str, package: &str, actor: Option<(&str, &str)>) -> Result<(), Response<Body>> {
+    let Some((actor_id, actor_name)) = actor else { return Ok(()); }; // admin/bootstrap token
     let owners = list_owners(state, repository_id, package).await.map_err(database_failure)?;
-    if owners.is_empty() || owners.iter().any(|(name, _)| name == actor) {
+    if owners.is_empty() || is_owner(&owners, actor_id) {
         return Ok(());
     }
-    Err(response(StatusCode::FORBIDDEN, format!("token '{actor}' is not an owner of package '{package}'")))
+    Err(not_owner(actor_name, package))
 }
 
-async fn list_owners(state: &AppState, repository_id: &str, package: &str) -> Result<Vec<(String, String)>, sqlx::Error> {
-    sqlx::query_as::<_, (String, String)>(
-        "SELECT username, email FROM npm_package_owners WHERE repository_id = ? AND package_name = ? ORDER BY username",
+fn not_owner(actor_name: &str, package: &str) -> Response<Body> {
+    response(StatusCode::FORBIDDEN, format!("token '{actor_name}' is not an owner of package '{package}'"))
+}
+
+/// Owners as `(name, email, token id)`. Ownership is matched by token id; the
+/// name is what npm shows. A row whose token was deleted matches nobody.
+type Owner = (String, String, Option<String>);
+
+fn is_owner(owners: &[Owner], token_id: &str) -> bool {
+    owners.iter().any(|(_, _, id)| id.as_deref() == Some(token_id))
+}
+
+async fn list_owners(state: &AppState, repository_id: &str, package: &str) -> Result<Vec<Owner>, sqlx::Error> {
+    sqlx::query_as::<_, Owner>(
+        "SELECT username, email, token_id FROM npm_package_owners WHERE repository_id = ? AND package_name = ? ORDER BY username",
     )
     .bind(repository_id)
     .bind(package)
@@ -119,7 +132,7 @@ async fn list_owners(state: &AppState, repository_id: &str, package: &str) -> Re
     .await
 }
 
-async fn owner_mutation(state: &AppState, repository_id: &str, package: &str, actor: Option<&str>, request: Request) -> Response<Body> {
+async fn owner_mutation(state: &AppState, repository_id: &str, package: &str, actor: Option<(&str, &str)>, request: Request) -> Response<Body> {
     let bytes = match axum::body::to_bytes(request.into_body(), 256 * 1024).await {
         Ok(bytes) => bytes,
         Err(_) => return response(StatusCode::PAYLOAD_TOO_LARGE, "owner mutation body is too large"),
@@ -170,16 +183,31 @@ async fn owner_mutation(state: &AppState, repository_id: &str, package: &str, ac
             Err(error) => return database_failure(error),
         }
     }
-    if let Some(actor) = actor
-        && !owners.is_empty() && !owners.iter().any(|(name, _)| name == actor) {
-            return response(StatusCode::FORBIDDEN, format!("token '{actor}' is not an owner of package '{package}'"));
+    if let Some((actor_id, actor_name)) = actor
+        && !owners.is_empty() && !is_owner(&owners, actor_id) {
+            return not_owner(actor_name, package);
         }
     // Ensure actor remains/ becomes an owner when taking ownership of an ownerless package.
     if owners.is_empty()
-        && let Some(actor) = actor
-            && !desired.iter().any(|(n, _)| n == actor) {
-                desired.push((actor.to_owned(), String::new()));
+        && let Some((_, actor_name)) = actor
+            && !desired.iter().any(|(n, _)| n == actor_name) {
+                desired.push((actor_name.to_owned(), String::new()));
             }
+    // A name already on the list keeps its token, so a new token that reuses a
+    // deleted owner's name gains nothing; a new name must be an existing token.
+    let mut resolved: Vec<Owner> = Vec::with_capacity(desired.len());
+    for (name, email) in desired {
+        let token_id = match owners.iter().find(|(n, _, _)| *n == name) {
+            Some((_, _, id)) => id.clone(),
+            None => match sqlx::query_scalar::<_, String>("SELECT id FROM auth_tokens WHERE name = ?")
+                .bind(&name).fetch_optional(&state.db).await {
+                Ok(Some(id)) => Some(id),
+                Ok(None) => return response(StatusCode::NOT_FOUND, format!("no token named '{name}'")),
+                Err(error) => return database_failure(error),
+            },
+        };
+        resolved.push((name, email, token_id));
+    }
 
     let mut tx = match state.db.begin().await {
         Ok(tx) => tx,
@@ -189,11 +217,11 @@ async fn owner_mutation(state: &AppState, repository_id: &str, package: &str, ac
         .bind(repository_id).bind(package).execute(&mut *tx).await {
         return database_failure(error);
     }
-    for (name, email) in &desired {
+    for (name, email, token_id) in &resolved {
         if let Err(error) = sqlx::query(
-            "INSERT INTO npm_package_owners (repository_id, package_name, username, email) VALUES (?, ?, ?, ?)",
+            "INSERT INTO npm_package_owners (repository_id, package_name, username, email, token_id) VALUES (?, ?, ?, ?, ?)",
         )
-        .bind(repository_id).bind(package).bind(name).bind(email)
+        .bind(repository_id).bind(package).bind(name).bind(email).bind(token_id)
         .execute(&mut *tx).await {
             return database_failure(error);
         }
@@ -204,7 +232,7 @@ async fn owner_mutation(state: &AppState, repository_id: &str, package: &str, ac
     Response::builder()
         .status(StatusCode::OK)
         .header(header::CONTENT_TYPE, "application/json")
-        .body(Body::from(json!({"ok": true, "id": package, "maintainers": desired.iter().map(|(name,email)| json!({"name":name,"email":email})).collect::<Vec<_>>() }).to_string()))
+        .body(Body::from(json!({"ok": true, "id": package, "maintainers": resolved.iter().map(|(name, email, _)| json!({"name":name,"email":email})).collect::<Vec<_>>() }).to_string()))
         .unwrap_or_else(|_| response(StatusCode::INTERNAL_SERVER_ERROR, "response build failed"))
 }
 
@@ -272,12 +300,12 @@ pub(crate) async fn dist_tags_dispatch(
         }
     };
 
-    let mut actor: Option<String> = None;
+    let mut principal = None;
     let is_write = matches!(method, &Method::PUT | &Method::DELETE | &Method::POST);
     if is_write {
         if repository.kind == "hosted" {
             match crate::auth::guard_publish(state, headers, &repository.id).await {
-                Ok(principal) => actor = principal.token_name().map(str::to_owned),
+                Ok(found) => principal = Some(found),
                 Err(error) => return error.into_response(),
             }
         } else if repository.kind == "group" {
@@ -306,7 +334,7 @@ pub(crate) async fn dist_tags_dispatch(
     }
 
     if is_write
-        && let Err(resp) = ensure_publish_allowed(state, &repository.id, &package, actor.as_deref()).await {
+        && let Err(resp) = ensure_publish_allowed(state, &repository.id, &package, principal.as_ref().and_then(crate::auth::Principal::token)).await {
             return resp;
         }
 
@@ -495,7 +523,7 @@ pub(crate) async fn render_packument(
     let owners = list_owners(state, repository_id, package).await.unwrap_or_default();
     let maintainers: Vec<Value> = owners
         .iter()
-        .map(|(name, email)| json!({"name": name, "email": email}))
+        .map(|(name, email, _)| json!({"name": name, "email": email}))
         .collect();
 
     let mut out = json!({
@@ -575,7 +603,7 @@ async fn publish(
     repository_config: &str,
     package: &str,
     base: &str,
-    actor: Option<&str>,
+    actor: Option<(&str, &str)>,
     request: Request,
 ) -> Response<Body> {
     let limit = max_publish_bytes(repository_config);
@@ -687,19 +715,31 @@ async fn publish(
             return database_failure(error);
         }
     }
-    // First publish establishes ownership. Existing owner lists are preserved.
-    if let Some(actor) = actor
-        && let Err(error) = sqlx::query(
-            "INSERT OR IGNORE INTO npm_package_owners (repository_id, package_name, username, email) VALUES (?, ?, ?, '')",
+    // First publish claims the package; the claim and the owner check run in
+    // this transaction, so two first publishes cannot both own it.
+    if let Some((actor_id, actor_name)) = actor {
+        let claimed = sqlx::query(
+            "INSERT INTO npm_package_owners (repository_id, package_name, username, email, token_id) SELECT ?, ?, ?, '', ? \
+             WHERE NOT EXISTS (SELECT 1 FROM npm_package_owners WHERE repository_id = ? AND package_name = ?)",
         )
-        .bind(repository_id)
-        .bind(package)
-        .bind(actor)
+        .bind(repository_id).bind(package).bind(actor_name).bind(actor_id).bind(repository_id).bind(package)
         .execute(&mut *tx)
-        .await
-        {
+        .await;
+        if let Err(error) = claimed {
             return database_failure(error);
         }
+        let owns = sqlx::query_scalar::<_, i64>(
+            "SELECT EXISTS(SELECT 1 FROM npm_package_owners WHERE repository_id = ? AND package_name = ? AND token_id = ?)",
+        )
+        .bind(repository_id).bind(package).bind(actor_id)
+        .fetch_one(&mut *tx)
+        .await;
+        match owns {
+            Ok(0) => return not_owner(actor_name, package),
+            Ok(_) => {}
+            Err(error) => return database_failure(error),
+        }
+    }
     if let Err(error) = tx.commit().await {
         return database_failure(error);
     }
@@ -1092,8 +1132,30 @@ mod tests {
             .header("content-type", "application/json")
             .header("authorization", format!("Bearer {token}"))
             .body(Body::from(body3)).unwrap();
-        let resp = app.oneshot(req).await.unwrap();
+        let resp = app.clone().oneshot(req).await.unwrap();
         assert_eq!(resp.status(), StatusCode::OK);
+
+        // a new token that reuses the deleted owner's name inherits nothing
+        let token3 = "vct_test_ci_reborn";
+        sqlx::query("DELETE FROM auth_tokens WHERE id = 't1'").execute(&state.db).await.unwrap();
+        sqlx::query("INSERT INTO auth_tokens (id,name,token_hash,scope,repository_id) VALUES ('t3','ci',?,'publish','r1')")
+            .bind(crate::auth::token_hash(token3)).execute(&state.db).await.unwrap();
+        let body4 = json!({
+            "name": "demo-pkg",
+            "versions": {"1.0.3": {"name":"demo-pkg","version":"1.0.3","dist":{}}},
+            "_attachments": {"demo-pkg-1.0.3.tgz": {"data": data}}
+        }).to_string();
+        let req = Request::builder().method("PUT").uri("/npm/local-npm/demo-pkg")
+            .header("content-type", "application/json")
+            .header("authorization", format!("Bearer {token3}"))
+            .body(Body::from(body4.clone())).unwrap();
+        assert_eq!(app.clone().oneshot(req).await.unwrap().status(), StatusCode::FORBIDDEN);
+        // nor by rewriting the owner list with that name
+        let req = Request::builder().method("PUT").uri("/npm/local-npm/demo-pkg/-rev/1-0")
+            .header("content-type", "application/json")
+            .header("authorization", format!("Bearer {token3}"))
+            .body(Body::from(json!({"maintainers": [{"name": "ci"}]}).to_string())).unwrap();
+        assert_eq!(app.oneshot(req).await.unwrap().status(), StatusCode::FORBIDDEN);
     }
 
     #[tokio::test]
