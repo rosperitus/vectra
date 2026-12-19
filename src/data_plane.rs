@@ -579,20 +579,9 @@ async fn load_group_metadata(
                 let Some((repository, settings)) = proxies.iter().find(|(r, _)| r.id == source.id) else { continue; };
                 // Only full documents carry the publish times the age filter needs.
                 let variant = if settings.min_release_age.is_some() { MetadataVariant::Full } else { variant };
-                let loaded = load_metadata(state, repository, settings, package, variant, search_all_variants).await;
-                let loaded = match (loaded, settings.min_release_age) {
-                    (Ok((raw, fresh_for)), Some(min_age)) => {
-                        let now = std::time::SystemTime::now();
-                        // A JSON tree is several times the document: share the preparation limit.
-                        let permit = state.npm_prepare.clone().acquire_owned().await.map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-                        tokio::task::spawn_blocking(move || {
-                            let _permit = permit;
-                            hold_back_recent(&raw, min_age, now).map(|raw| (raw, fresh_for))
-                        })
-                        .await
-                        .unwrap_or(Err(StatusCode::INTERNAL_SERVER_ERROR))
-                    }
-                    (loaded, _) => loaded,
+                let loaded = match load_metadata(state, repository, settings, package, variant, search_all_variants).await {
+                    Ok((raw, fresh_for)) => apply_release_age(state, settings, raw).await.map(|raw| (raw, fresh_for)),
+                    Err(status) => Err(status),
                 };
                 match loaded {
                     Ok((raw, fresh_for)) => documents.push((raw, fresh_for)),
@@ -609,11 +598,27 @@ async fn load_group_metadata(
     merge_metadata(documents)
 }
 
+/// The document with the proxy's `min_release_age` applied, if it has one.
+async fn apply_release_age(state: &AppState, settings: &RepositorySettings, raw: String) -> Result<String, StatusCode> {
+    let Some(min_age) = settings.min_release_age else { return Ok(raw) };
+    let now = std::time::SystemTime::now();
+    // A JSON tree is several times the document: share the preparation limit.
+    let permit = state.npm_prepare.clone().acquire_owned().await.map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        hold_back_recent(&raw, min_age, now)
+    })
+    .await
+    .unwrap_or(Err(StatusCode::INTERNAL_SERVER_ERROR))
+}
+
 /// Removes versions published less than `min_age` before `now` (and versions
 /// without a publish time) from a full package document. A dist-tag left
 /// pointing at a removed version is dropped, except `latest`, which moves to
-/// the most recently published remaining release (a prerelease only if
-/// nothing else is left).
+/// the highest remaining release below it by version, not by date: packages
+/// that keep several lines publish backports (node-fetch 2.6.x after 3.0.0),
+/// and the most recent of those would be a major downgrade. A prerelease
+/// becomes `latest` only if no release is left.
 fn hold_back_recent(raw: &str, min_age: Duration, now: std::time::SystemTime) -> Result<String, StatusCode> {
     let cutoff = iso_utc(now.checked_sub(min_age).unwrap_or(std::time::UNIX_EPOCH));
     let mut document: Value = serde_json::from_str(raw).map_err(|_| StatusCode::BAD_GATEWAY)?;
@@ -624,13 +629,17 @@ fn hold_back_recent(raw: &str, min_age: Duration, now: std::time::SystemTime) ->
     let Some(versions) = document.get_mut("versions").and_then(Value::as_object_mut) else { return Ok(raw.to_owned()) };
     versions.retain(|version, _| old_enough(version));
     let kept: Vec<String> = versions.keys().cloned().collect();
-    let newest = |releases_only: bool| {
+    let ceiling = document.pointer("/dist-tags/latest").and_then(Value::as_str).and_then(release_number);
+    let highest_release = |limit: Option<(u64, u64, u64)>| {
         kept.iter()
-            .filter(|version| !releases_only || !version.contains('-'))
-            .max_by_key(|version| published(version))
-            .cloned()
+            .filter_map(|version| release_number(version).map(|number| (number, version)))
+            .filter(|(number, _)| limit.is_none_or(|limit| *number <= limit))
+            .max()
+            .map(|(_, version)| version.clone())
     };
-    let latest = newest(true).or_else(|| newest(false));
+    let latest = highest_release(ceiling)
+        .or_else(|| highest_release(None))
+        .or_else(|| kept.iter().max_by_key(|version| published(version)).cloned());
     if let Some(tags) = document.get_mut("dist-tags").and_then(Value::as_object_mut) {
         tags.retain(|tag, version| tag == "latest" || version.as_str().is_some_and(|v| kept.iter().any(|k| k == v)));
         let stale_latest = tags.get("latest").and_then(Value::as_str).is_none_or(|v| !kept.iter().any(|k| k == v));
@@ -644,6 +653,15 @@ fn hold_back_recent(raw: &str, min_age: Duration, now: std::time::SystemTime) ->
         time.retain(|key, _| key == "created" || key == "modified" || kept.iter().any(|k| k == key));
     }
     serde_json::to_string(&document).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
+}
+
+/// `major.minor.patch` of a release version (build metadata ignored); `None`
+/// for prereleases and anything that is not semver.
+fn release_number(version: &str) -> Option<(u64, u64, u64)> {
+    let core = version.split('+').next()?;
+    let mut parts = core.split('.').map(|part| part.parse::<u64>().ok());
+    let number = (parts.next()??, parts.next()??, parts.next()??);
+    parts.next().is_none().then_some(number)
 }
 
 /// `time` as `YYYY-MM-DDTHH:MM:SS.mmmZ`, the form npm uses.
@@ -1499,8 +1517,15 @@ async fn serve_tarball(
         return blob_response(file, metadata.size, cached.content_type.as_deref(), method);
     }
 
-    let raw = match load_metadata(state, repo, settings, package, variant, true).await {
-        Ok((value, _)) => value,
+    // A held-back version is not in the filtered document, so its tarball is
+    // not fetched (one already cached is served above, as in Verdaccio).
+    let variant = if settings.min_release_age.is_some() { MetadataVariant::Full } else { variant };
+    let loaded = match load_metadata(state, repo, settings, package, variant, true).await {
+        Ok((value, _)) => apply_release_age(state, settings, value).await,
+        Err(status) => Err(status),
+    };
+    let raw = match loaded {
+        Ok(value) => value,
         Err(status) => return response(status, "unable to load package metadata"),
     };
     let url = match find_tarball_url(&raw, filename) {
@@ -2053,19 +2078,43 @@ mod tests {
         assert_eq!(held["dist-tags"], serde_json::json!({"latest": "1.1.0", "lts": "1.0.0"}), "latest skips the newer prerelease");
         assert!(held["time"].get("2.0.0").is_none() && held["time"]["created"].is_string());
 
+        // A backport published after the newer line must not become latest.
+        let backports = serde_json::json!({
+            "dist-tags": {"latest": "3.1.0"},
+            "versions": {"2.6.4": {}, "3.0.0": {}, "3.1.0": {}, "4.0.0": {}},
+            "time": {
+                "3.0.0": "2026-01-01T00:00:00.000Z", "2.6.4": "2026-06-01T00:00:00.000Z",
+                "3.1.0": "2026-12-30T00:00:00.000Z", "4.0.0": "2026-02-01T00:00:00.000Z"
+            }
+        });
+        let held: Value = serde_json::from_str(&hold_back_recent(&backports.to_string(), Duration::from_secs(7 * 86_400), now).unwrap()).unwrap();
+        assert_eq!(held["dist-tags"]["latest"], "3.0.0", "highest below the old latest, not the newest backport nor 4.0.0 (never latest)");
+        assert_eq!(release_number("1.2.3+build.5"), Some((1, 2, 3)));
+        assert_eq!(release_number("1.2.3-rc.1"), None);
+        assert_eq!(release_number("1.2"), None);
+
         // Through the proxy: the full document is used whatever the client asked for.
         let (_dir, state) = crate::testing::app_state(true).await;
         crate::testing::insert_repository(&state, "p", "npmjs", "npm", "proxy", &serde_json::json!({
             "upstream": {"url": "https://127.0.0.1:1/"}, "min_release_age_days": 7
         })).await;
         let mut document = document;
+        for version in ["2.0.0", "9.9.9"] {
+            document["versions"][version] = serde_json::json!({"dist": {"tarball": format!("https://127.0.0.1:1/demo/-/demo-{version}.tgz")}});
+        }
         document["time"]["9.9.9"] = Value::String(iso_utc(SystemTime::now()));
         document["time"]["2.0.0"] = Value::String("2021-01-01T00:00:00.000Z".to_owned());
         sqlx::query("INSERT INTO npm_package_cache(repository_id, package_name, variant, metadata_json, expires_at) VALUES ('p', 'demo', 'full', $1, strftime('%Y-%m-%dT%H:%M:%fZ','now','+1 hour'))")
             .bind(document.to_string()).execute(&state.db).await.unwrap();
         let request = Request::builder().uri("/npm/npmjs/demo").header(header::ACCEPT, "application/vnd.npm.install-v1+json").body(Body::empty()).unwrap();
-        let answer = tower::ServiceExt::oneshot(router().with_state(state), request).await.unwrap();
+        let app = router().with_state(state);
+        let answer = tower::ServiceExt::oneshot(app.clone(), request).await.unwrap();
         assert_eq!(answer.status(), StatusCode::OK);
+        let tarball = |version: &str| Request::builder().uri(format!("/npm/npmjs/demo/-/demo-{version}.tgz")).body(Body::empty()).unwrap();
+        let held = tower::ServiceExt::oneshot(app.clone(), tarball("9.9.9")).await.unwrap();
+        assert_eq!(held.status(), StatusCode::NOT_FOUND, "a held-back version's tarball is not fetched");
+        let kept = tower::ServiceExt::oneshot(app.clone(), tarball("2.0.0")).await.unwrap();
+        assert_eq!(kept.status(), StatusCode::BAD_GATEWAY, "an old enough version is fetched (the upstream is unreachable here)");
         let body: Value = serde_json::from_slice(&http_body_util::BodyExt::collect(answer.into_body()).await.unwrap().to_bytes()).unwrap();
         assert!(body["versions"].get("9.9.9").is_none() && body["versions"].get("2.0.0").is_some());
         assert_eq!(body["dist-tags"]["latest"], "2.0.0");

@@ -221,8 +221,9 @@ PyPI and Cargo behind one URL per format.
   is forwarded to the (first) proxy's upstream with names published to any
   hosted npm repository and excluded names removed; quick audit answers `404`
 - [x] `min_release_age_days` on npm proxies: versions younger than that are
-  removed from metadata, `latest` moves to the newest remaining release, other
-  tags to removed versions are dropped; full documents are fetched for it
+  removed from metadata and their uncached tarballs answer `404`; `latest`
+  moves to the highest remaining release below it by version, other tags to
+  removed versions are dropped; full documents are fetched for it
 - [x] `VECTRA_REPOSITORIES_FILE`: repositories (group members by name)
   created or updated at startup through the API validation; others kept; an
   invalid file stops startup
@@ -479,7 +480,12 @@ PyPI and Cargo behind one URL per format.
   `next` (directly: `latest: 7.1.2`, `next: 7.2.0-dev.20261217.1`), and
   `npm install typescript` installed 7.0.2. Cold abbreviated `next` metadata
   through it: peak RSS 291 MB against 117 MB through a plain proxy; warm hits
-  come from the prepared cache as before
+  come from the prepared cache as before. After comparing with Verdaccio's
+  `package-filter`: `typescript-7.1.2.tgz` answered `404` and `7.0.2` `200`
+  through the same proxy, and `npm install typescript@7.1.2` failed with
+  `ETARGET`. Choosing `latest` by publish date was replaced by version
+  order: replaying express's and node-fetch's history, the newest release by
+  date was an older major at 68 of 246 and 12 of 72 cutoffs
 - Repositories file (2026-12-19, release build): a file with an npm proxy
   (exclude and release age), a hosted npm repository, a group of both by name,
   and PyPI, Cargo and Go proxies created all six on the first start and

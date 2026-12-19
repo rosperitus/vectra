@@ -575,8 +575,9 @@ keep new versions away from its clients until they have aged:
 - Versions published less than that many days ago (1–365), and versions
   without a publish time in `time`, are removed from the package document. A
   dist-tag pointing at a removed version is dropped, except `latest`, which
-  moves to the most recently published remaining release (to a prerelease
-  only if no release is left). Through a group the filter applies to that
+  moves to the highest remaining release below it by version number (not the
+  most recent one: a backport such as node-fetch 2.6.x published after 3.0.0
+  would be a major downgrade), and to a prerelease only if no release is left. Through a group the filter applies to that
   proxy's versions; hosted packages are never filtered.
 - Only the full document has publish times, so this proxy always fetches and
   caches the full document, whatever the client asks for, and serves it to
@@ -584,8 +585,14 @@ keep new versions away from its clients until they have aged:
   and is filtered as a JSON tree when the prepared document is rebuilt, once
   per TTL: a cold `next` took the server to 291 MB peak memory against 117 MB
   without the filter. Filtering shares the limit on concurrent preparations.
-- Tarballs are not filtered: a lock file that already names a held-back
-  version still installs it.
+- A held-back version's tarball is not fetched (`404`), so a lock file bumped
+  to a fresh release cannot pull it either. A tarball already in the cache is
+  still served.
+- Compared with Verdaccio's `package-filter` (`minAgeDays`): the same removal
+  and tag cleanup, the same tarball rule; but versions without a publish time
+  are hidden here (Verdaccio serves the whole document unfiltered when one is
+  missing), only proxied packages are filtered (hosted ones never are), and
+  there is no `allow` list or `dateThreshold` yet.
 
 ### Cache policy
 
