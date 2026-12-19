@@ -820,6 +820,25 @@ fn validate_config(config: &Value, format: &str, kind: &str, allow_private_upstr
             return Err("min_release_age_days must be an integer from 1 to 365".to_owned());
         }
     }
+    if let Some(allow) = object.get("min_release_age_allow") {
+        if !object.contains_key("min_release_age_days") {
+            return Err("min_release_age_allow needs min_release_age_days".to_owned());
+        }
+        let valid = allow.as_array().is_some_and(|entries| {
+            entries.len() <= MAX_EXCLUDE_PATTERNS
+                && entries.iter().all(|entry| {
+                    entry.as_str().is_some_and(|entry| {
+                        let (name, version) = crate::data_plane::split_allow_entry(entry);
+                        (1..=256).contains(&entry.len()) && !name.is_empty() && version != Some("")
+                    })
+                })
+        });
+        if !valid {
+            return Err(format!(
+                "min_release_age_allow must be an array of at most {MAX_EXCLUDE_PATTERNS} entries: name or name@version patterns"
+            ));
+        }
+    }
     if let Some(exclude) = object.get("exclude") {
         if kind != "proxy" {
             return Err("exclude is only valid for proxy repositories".to_owned());
@@ -1254,6 +1273,8 @@ mod tests {
             (json!({"name": "x", "format": "npm", "kind": "hosted", "config": {"exclude": ["@acme/*"]}}), StatusCode::UNPROCESSABLE_ENTITY),
             (json!({"name": "x", "format": "npm", "kind": "proxy", "config": {"min_release_age_days": 0}}), StatusCode::UNPROCESSABLE_ENTITY),
             (json!({"name": "x", "format": "pypi", "kind": "proxy", "config": {"min_release_age_days": 3}}), StatusCode::UNPROCESSABLE_ENTITY),
+            (json!({"name": "x", "format": "npm", "kind": "proxy", "config": {"min_release_age_allow": ["demo"]}}), StatusCode::UNPROCESSABLE_ENTITY),
+            (json!({"name": "x", "format": "npm", "kind": "proxy", "config": {"min_release_age_days": 3, "min_release_age_allow": ["demo@"]}}), StatusCode::UNPROCESSABLE_ENTITY),
         ];
 
         for (payload, expected) in cases {
@@ -1261,7 +1282,7 @@ mod tests {
             assert_eq!(status, expected, "payload: {payload}, body: {body}");
         }
 
-        let valid = json!({"name": "npmjs", "format": "npm", "kind": "proxy", "config": {"exclude": ["@acme/*"], "min_release_age_days": 3}});
+        let valid = json!({"name": "npmjs", "format": "npm", "kind": "proxy", "config": {"exclude": ["@acme/*"], "min_release_age_days": 3, "min_release_age_allow": ["@acme/*", "esbuild@0.25.*"]}});
         let (status, _) = send(&app, Method::POST, "/repositories", Some(valid.clone())).await;
         assert_eq!(status, StatusCode::CREATED);
         let (status, body) = send(&app, Method::POST, "/repositories", Some(valid)).await;

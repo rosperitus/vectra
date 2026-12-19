@@ -23,6 +23,8 @@ struct RepositoryConfig {
     #[serde(default)]
     cache: CacheConfig,
     min_release_age_days: Option<u64>,
+    #[serde(default)]
+    min_release_age_allow: Vec<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -83,6 +85,8 @@ struct RepositorySettings {
     rules: ProxyRules,
     /// Versions published more recently than this are hidden from metadata.
     min_release_age: Option<Duration>,
+    /// `name` or `name@version` patterns exempt from `min_release_age`.
+    release_age_allow: Vec<String>,
 }
 
 /// What every proxy repository may add to its config, whatever its format.
@@ -580,7 +584,7 @@ async fn load_group_metadata(
                 // Only full documents carry the publish times the age filter needs.
                 let variant = if settings.min_release_age.is_some() { MetadataVariant::Full } else { variant };
                 let loaded = match load_metadata(state, repository, settings, package, variant, search_all_variants).await {
-                    Ok((raw, fresh_for)) => apply_release_age(state, settings, raw).await.map(|raw| (raw, fresh_for)),
+                    Ok((raw, fresh_for)) => apply_release_age(state, settings, package, raw).await.map(|raw| (raw, fresh_for)),
                     Err(status) => Err(status),
                 };
                 match loaded {
@@ -598,15 +602,37 @@ async fn load_group_metadata(
     merge_metadata(documents)
 }
 
+/// An allow entry: `name`, or `name@version` (a scoped name's leading `@`
+/// is part of the name). Both parts may use `*`.
+pub(crate) fn split_allow_entry(entry: &str) -> (&str, Option<&str>) {
+    match entry.rsplit_once('@') {
+        Some((name, version)) if !name.is_empty() => (name, Some(version)),
+        _ => (entry, None),
+    }
+}
+
 /// The document with the proxy's `min_release_age` applied, if it has one.
-async fn apply_release_age(state: &AppState, settings: &RepositorySettings, raw: String) -> Result<String, StatusCode> {
+/// A package named in `min_release_age_allow` is left whole; `name@version`
+/// entries keep just those versions, however recent (an urgent fix).
+async fn apply_release_age(state: &AppState, settings: &RepositorySettings, package: &str, raw: String) -> Result<String, StatusCode> {
     let Some(min_age) = settings.min_release_age else { return Ok(raw) };
+    let package = npm_canonical(package);
+    let mut allowed_versions = Vec::new();
+    for (name, version) in settings.release_age_allow.iter().map(|entry| split_allow_entry(entry)) {
+        if !glob_match(&npm_canonical(name), &package) {
+            continue;
+        }
+        match version {
+            None => return Ok(raw),
+            Some(version) => allowed_versions.push(version.to_owned()),
+        }
+    }
     let now = std::time::SystemTime::now();
     // A JSON tree is several times the document: share the preparation limit.
     let permit = state.npm_prepare.clone().acquire_owned().await.map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     tokio::task::spawn_blocking(move || {
         let _permit = permit;
-        hold_back_recent(&raw, min_age, now)
+        hold_back_recent(&raw, min_age, now, &allowed_versions)
     })
     .await
     .unwrap_or(Err(StatusCode::INTERNAL_SERVER_ERROR))
@@ -619,13 +645,15 @@ async fn apply_release_age(state: &AppState, settings: &RepositorySettings, raw:
 /// that keep several lines publish backports (node-fetch 2.6.x after 3.0.0),
 /// and the most recent of those would be a major downgrade. A prerelease
 /// becomes `latest` only if no release is left.
-fn hold_back_recent(raw: &str, min_age: Duration, now: std::time::SystemTime) -> Result<String, StatusCode> {
+fn hold_back_recent(raw: &str, min_age: Duration, now: std::time::SystemTime, allowed: &[String]) -> Result<String, StatusCode> {
     let cutoff = iso_utc(now.checked_sub(min_age).unwrap_or(std::time::UNIX_EPOCH));
     let mut document: Value = serde_json::from_str(raw).map_err(|_| StatusCode::BAD_GATEWAY)?;
     let times = document.get("time").and_then(Value::as_object).cloned().unwrap_or_default();
     // npm writes UTC times as `2024-01-31T12:00:00.000Z`; the second-precision prefix compares as text.
     let published = |version: &str| times.get(version).and_then(Value::as_str).filter(|t| t.len() >= 19).map(|t| &t[..19]);
-    let old_enough = |version: &str| published(version).is_some_and(|t| t <= &cutoff[..19]);
+    let old_enough = |version: &str| {
+        published(version).is_some_and(|t| t <= &cutoff[..19]) || allowed.iter().any(|pattern| glob_match(pattern, version))
+    };
     let Some(versions) = document.get_mut("versions").and_then(Value::as_object_mut) else { return Ok(raw.to_owned()) };
     versions.retain(|version, _| old_enough(version));
     let kept: Vec<String> = versions.keys().cloned().collect();
@@ -1075,6 +1103,7 @@ fn parse_settings(config: &str, allow_private_upstreams: bool) -> Result<Reposit
         cache: CachePolicy::from_config(&parsed.cache),
         rules: ProxyRules::from_config(config)?,
         min_release_age: parsed.min_release_age_days.filter(|days| *days > 0).map(|days| Duration::from_secs(days * 86_400)),
+        release_age_allow: parsed.min_release_age_allow,
     })
 }
 
@@ -1521,7 +1550,7 @@ async fn serve_tarball(
     // not fetched (one already cached is served above, as in Verdaccio).
     let variant = if settings.min_release_age.is_some() { MetadataVariant::Full } else { variant };
     let loaded = match load_metadata(state, repo, settings, package, variant, true).await {
-        Ok((value, _)) => apply_release_age(state, settings, value).await,
+        Ok((value, _)) => apply_release_age(state, settings, package, value).await,
         Err(status) => Err(status),
     };
     let raw = match loaded {
@@ -2072,7 +2101,7 @@ mod tests {
                 "3.0.0-rc.1": "2026-12-31T00:00:00.000Z"
             }
         });
-        let held: Value = serde_json::from_str(&hold_back_recent(&document.to_string(), Duration::from_secs(7 * 86_400), now).unwrap()).unwrap();
+        let held: Value = serde_json::from_str(&hold_back_recent(&document.to_string(), Duration::from_secs(7 * 86_400), now, &[]).unwrap()).unwrap();
         let versions: Vec<&String> = held["versions"].as_object().unwrap().keys().collect();
         assert_eq!(versions, ["1.0.0", "1.1.0", "1.2.0-beta"], "recent versions and 9.9.9 (no publish time) are hidden");
         assert_eq!(held["dist-tags"], serde_json::json!({"latest": "1.1.0", "lts": "1.0.0"}), "latest skips the newer prerelease");
@@ -2087,7 +2116,7 @@ mod tests {
                 "3.1.0": "2026-12-30T00:00:00.000Z", "4.0.0": "2026-02-01T00:00:00.000Z"
             }
         });
-        let held: Value = serde_json::from_str(&hold_back_recent(&backports.to_string(), Duration::from_secs(7 * 86_400), now).unwrap()).unwrap();
+        let held: Value = serde_json::from_str(&hold_back_recent(&backports.to_string(), Duration::from_secs(7 * 86_400), now, &[]).unwrap()).unwrap();
         assert_eq!(held["dist-tags"]["latest"], "3.0.0", "highest below the old latest, not the newest backport nor 4.0.0 (never latest)");
         assert_eq!(release_number("1.2.3+build.5"), Some((1, 2, 3)));
         assert_eq!(release_number("1.2.3-rc.1"), None);
@@ -2104,8 +2133,15 @@ mod tests {
         }
         document["time"]["9.9.9"] = Value::String(iso_utc(SystemTime::now()));
         document["time"]["2.0.0"] = Value::String("2021-01-01T00:00:00.000Z".to_owned());
-        sqlx::query("INSERT INTO npm_package_cache(repository_id, package_name, variant, metadata_json, expires_at) VALUES ('p', 'demo', 'full', $1, strftime('%Y-%m-%dT%H:%M:%fZ','now','+1 hour'))")
-            .bind(document.to_string()).execute(&state.db).await.unwrap();
+        for (id, name, allow) in [("p", "npmjs", None), ("q", "whole", Some("DEMO")), ("r", "one", Some("demo@9.9.*"))] {
+            if let Some(allow) = allow {
+                crate::testing::insert_repository(&state, id, name, "npm", "proxy", &serde_json::json!({
+                    "upstream": {"url": "https://127.0.0.1:1/"}, "min_release_age_days": 7, "min_release_age_allow": [allow]
+                })).await;
+            }
+            sqlx::query("INSERT INTO npm_package_cache(repository_id, package_name, variant, metadata_json, expires_at) VALUES ($1, 'demo', 'full', $2, strftime('%Y-%m-%dT%H:%M:%fZ','now','+1 hour'))")
+                .bind(id).bind(document.to_string()).execute(&state.db).await.unwrap();
+        }
         let request = Request::builder().uri("/npm/npmjs/demo").header(header::ACCEPT, "application/vnd.npm.install-v1+json").body(Body::empty()).unwrap();
         let app = router().with_state(state);
         let answer = tower::ServiceExt::oneshot(app.clone(), request).await.unwrap();
@@ -2118,6 +2154,21 @@ mod tests {
         let body: Value = serde_json::from_slice(&http_body_util::BodyExt::collect(answer.into_body()).await.unwrap().to_bytes()).unwrap();
         assert!(body["versions"].get("9.9.9").is_none() && body["versions"].get("2.0.0").is_some());
         assert_eq!(body["dist-tags"]["latest"], "2.0.0");
+
+        // Allowed: a whole package, or one version however recent (metadata and tarball).
+        assert_eq!(split_allow_entry("@acme/*"), ("@acme/*", None));
+        assert_eq!(split_allow_entry("@acme/ui@1.*"), ("@acme/ui", Some("1.*")));
+        assert_eq!(split_allow_entry("esbuild@0.25.1"), ("esbuild", Some("0.25.1")));
+        for (name, allow) in [("whole", "DEMO"), ("one", "demo@9.9.*")] {
+            let body: Value = serde_json::from_slice(&http_body_util::BodyExt::collect(
+                tower::ServiceExt::oneshot(app.clone(), Request::builder().uri(format!("/npm/{name}/demo")).body(Body::empty()).unwrap())
+                    .await.unwrap().into_body(),
+            ).await.unwrap().to_bytes()).unwrap();
+            assert!(body["versions"].get("9.9.9").is_some(), "{allow}");
+            assert_eq!(body["versions"].get("3.0.0-rc.1").is_some(), name == "whole", "{allow}: only the named version is exempt");
+            let tarball = Request::builder().uri(format!("/npm/{name}/demo/-/demo-9.9.9.tgz")).body(Body::empty()).unwrap();
+            assert_eq!(tower::ServiceExt::oneshot(app.clone(), tarball).await.unwrap().status(), StatusCode::BAD_GATEWAY, "{allow}");
+        }
     }
 
     #[tokio::test]

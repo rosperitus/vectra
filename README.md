@@ -569,7 +569,7 @@ Most malicious npm releases are found and pulled within days. An npm proxy can
 keep new versions away from its clients until they have aged:
 
 ```json
-{"name": "npmjs", "format": "npm", "kind": "proxy", "config": {"min_release_age_days": 3}}
+{"name": "npmjs", "format": "npm", "kind": "proxy", "config": {"min_release_age_days": 3, "min_release_age_allow": ["@company/*"]}}
 ```
 
 - Versions published less than that many days ago (1–365), and versions
@@ -588,11 +588,18 @@ keep new versions away from its clients until they have aged:
 - A held-back version's tarball is not fetched (`404`), so a lock file bumped
   to a fresh release cannot pull it either. A tarball already in the cache is
   still served.
-- Compared with Verdaccio's `package-filter` (`minAgeDays`): the same removal
-  and tag cleanup, the same tarball rule; but versions without a publish time
-  are hidden here (Verdaccio serves the whole document unfiltered when one is
-  missing), only proxied packages are filtered (hosted ones never are), and
-  there is no `allow` list or `dateThreshold` yet.
+- `min_release_age_allow` exempts packages from the filter: `"@company/*"`
+  or `"esbuild"` keeps every version of matching packages, `"esbuild@0.25.1"`
+  or `"typescript@7.1.*"` keeps just matching versions however recent (an
+  urgent fix). `*` works in both parts and matches prereleases too
+  (`7.1.*` covers `7.1.1-rc`). Up to 256 entries; only with
+  `min_release_age_days`.
+- Compared with Verdaccio's `package-filter` (`minAgeDays`, `allow`): the
+  same removal and tag cleanup, the same tarball rule; but versions without a
+  publish time are hidden here (Verdaccio serves the whole document
+  unfiltered when one is missing), only proxied packages are filtered (hosted
+  ones never are), allow entries take name and version globs rather than
+  semver ranges, and there is no `dateThreshold`.
 
 ### Cache policy
 

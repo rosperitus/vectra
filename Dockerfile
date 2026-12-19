@@ -43,7 +43,9 @@ ENV VECTRA_HOST=0.0.0.0 \
 # VECTRA_ADMIN_TOKEN: set it to turn authentication on (strongly advised).
 # VECTRA_PUBLIC_URL / VECTRA_TRUSTED_PROXIES: behind a reverse proxy.
 # VECTRA_CACHE_MAX_BYTES (e.g. 50GiB) / VECTRA_CACHE_MAX_IDLE_DAYS: cache limits, 0 = none.
+# VECTRA_REPOSITORIES_FILE: JSON file of repositories applied at startup (mount it).
 ENV VECTRA_ADMIN_TOKEN= \
+    VECTRA_REPOSITORIES_FILE= \
     VECTRA_PUBLIC_URL= \
     VECTRA_TRUSTED_PROXIES= \
     VECTRA_CACHE_MAX_BYTES=0 \

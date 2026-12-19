@@ -3,7 +3,8 @@
 Living document: what is implemented, what is verified, and what comes next.
 Update it whenever a milestone lands.
 
-- Last updated: 2026-12-18 (PostgreSQL backend, S3-compatible storage, Go improvements)
+- Last updated: 2026-12-19 (version 0.3.0: proxy exclusion, upstream credentials, npm audit,
+  minimum release age, repositories file)
 - Branch: `main`
 - Recent commits: group repositories, repository detail page in the admin UI,
   and hosted npm publishing (`npm publish`)
@@ -223,7 +224,9 @@ PyPI and Cargo behind one URL per format.
 - [x] `min_release_age_days` on npm proxies: versions younger than that are
   removed from metadata and their uncached tarballs answer `404`; `latest`
   moves to the highest remaining release below it by version, other tags to
-  removed versions are dropped; full documents are fetched for it
+  removed versions are dropped; full documents are fetched for it;
+  `min_release_age_allow` exempts packages (`name`) or versions
+  (`name@version`), both with `*`
 - [x] `VECTRA_REPOSITORIES_FILE`: repositories (group members by name)
   created or updated at startup through the API validation; others kept; an
   invalid file stops startup
@@ -485,7 +488,10 @@ PyPI and Cargo behind one URL per format.
   through the same proxy, and `npm install typescript@7.1.2` failed with
   `ETARGET`. Choosing `latest` by publish date was replaced by version
   order: replaying express's and node-fetch's history, the newest release by
-  date was an older major at 68 of 246 and 12 of 72 cutoffs
+  date was an older major at 68 of 246 and 12 of 72 cutoffs. With
+  `min_release_age_allow: ["typescript@7.1.*"]` the same proxy served
+  `latest: 7.1.2` and `rc: 7.1.1-rc` and their tarballs, while
+  `7.2.0-dev.20261217.1` still answered `404`
 - Repositories file (2026-12-19, release build): a file with an npm proxy
   (exclude and release age), a hosted npm repository, a group of both by name,
   and PyPI, Cargo and Go proxies created all six on the first start and
