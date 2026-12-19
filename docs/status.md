@@ -223,6 +223,9 @@ PyPI and Cargo behind one URL per format.
 - [x] `min_release_age_days` on npm proxies: versions younger than that are
   removed from metadata, `latest` moves to the newest remaining release, other
   tags to removed versions are dropped; full documents are fetched for it
+- [x] `VECTRA_REPOSITORIES_FILE`: repositories (group members by name)
+  created or updated at startup through the API validation; others kept; an
+  invalid file stops startup
 
 ### Reverse proxy deployment
 - [x] `VECTRA_PUBLIC_URL`: one origin for every link (npm, PyPI, Cargo), path
@@ -248,13 +251,13 @@ PyPI and Cargo behind one URL per format.
   `VECTRA_STALE_ON_ERROR`; `VECTRA_PREPARED_CACHE_BYTES` for prepared npm metadata
 
 ### Verification performed
-- `cargo build`, `cargo check`, `cargo test` pass; 125 unit tests green,
+- `cargo build`, `cargo check`, `cargo test` pass; 126 unit tests green,
   on SQLite and on PostgreSQL (`VECTRA_TEST_POSTGRES_URL`), with blobs on the
   filesystem and in S3 (`VECTRA_TEST_S3_BUCKET`)
   (1 database connection settings, 1 S3 storage, 12 storage, GC, eviction and repair, 3 backup, 2 configuration, 7 upstream
   resilience, 22 npm adapter, group resolution, proxy exclusion, upstream credentials, audit and release age, 4 hosted npm publishing/group,
   9 PyPI adapter, 3 hosted PyPI, 6 Cargo adapter, 3 hosted Cargo, 4 Go adapter and group, 1 hosted Go,
-  3 cache policy, 4 upstream network policy, 10 authentication, 12 repository,
+  3 cache policy, 4 upstream network policy, 10 authentication, 13 repository,
   token and maintenance API, 1 observability, 9 admin UI) plus one gated npm CLI
   end-to-end test
 - Real upstream `registry.npmjs.org`: metadata 200, `If-None-Match` 304,
@@ -477,6 +480,13 @@ PyPI and Cargo behind one URL per format.
   `npm install typescript` installed 7.0.2. Cold abbreviated `next` metadata
   through it: peak RSS 291 MB against 117 MB through a plain proxy; warm hits
   come from the prepared cache as before
+- Repositories file (2026-12-19, release build): a file with an npm proxy
+  (exclude and release age), a hosted npm repository, a group of both by name,
+  and PyPI, Cargo and Go proxies created all six on the first start and
+  changed nothing on the second (startup log). `npm install is-number`
+  (including its audit) through the group and `uv pip install six` through the
+  PyPI proxy worked. A file whose group names a missing member stopped the
+  server with exit code 1 and the entry in the message
 - Go improvements (2026-12-18, go 1.25.5, release build, SQLite): 120 unit
   tests pass on SQLite, PostgreSQL and with blobs in S3. Live, with a proxy
   `gopub`, a hosted `gopriv` and a group `goall` (proxy first in the member

@@ -278,6 +278,76 @@ pub(crate) async fn insert_repository(
     Ok(into_response(row))
 }
 
+/// Repositories declared in a JSON file, applied at startup
+/// (`VECTRA_REPOSITORIES_FILE`): `{"repositories": [{name, format, kind,
+/// config}]}`, with group members listed by name. A missing repository is
+/// created and one that differs is updated, through the same validation as
+/// the API; repositories absent from the file are left alone. Returns what
+/// changed, as `created <name>` / `updated <name>`.
+pub(crate) async fn provision_repositories(state: &AppState, path: &str) -> Result<Vec<String>, String> {
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct RepositoriesFile {
+        repositories: Vec<CreateRepository>,
+    }
+    let text = std::fs::read_to_string(path).map_err(|error| format!("{path}: {error}"))?;
+    let file: RepositoriesFile = serde_json::from_str(&text).map_err(|error| format!("{path}: {error}"))?;
+    let mut names = std::collections::HashSet::new();
+    if let Some(repeated) = file.repositories.iter().find(|r| !names.insert(r.name.trim())) {
+        return Err(format!("{path}: repository {} is listed twice", repeated.name));
+    }
+    // Groups last, so their members exist when they are resolved.
+    let (groups, others): (Vec<_>, Vec<_>) = file.repositories.into_iter().partition(|r| r.kind == "group");
+    let mut changes = Vec::new();
+    for mut wanted in others.into_iter().chain(groups) {
+        let name = wanted.name.trim().to_owned();
+        let failed = |message: String| format!("{path}: repository {name}: {message}");
+        if wanted.kind == "group" {
+            let Some(Value::Array(members)) = wanted.config.get("members") else {
+                return Err(failed("groups need config.members: an array of repository names".to_owned()));
+            };
+            let mut ids = Vec::with_capacity(members.len());
+            for member in members {
+                let member = member.as_str().ok_or_else(|| failed("config.members must list repository names".to_owned()))?;
+                let id: Option<String> = sqlx::query_scalar("SELECT id FROM repositories WHERE name = $1 AND format = $2")
+                    .bind(member).bind(&wanted.format)
+                    .fetch_optional(&state.db).await
+                    .map_err(|error| failed(error.to_string()))?;
+                ids.push(Value::String(id.ok_or_else(|| failed(format!("no {} repository named {member}", wanted.format)))?));
+            }
+            wanted.config["members"] = Value::Array(ids);
+        }
+        let existing = sqlx::query_as::<_, RepositoryRow>(
+            "SELECT id, name, format, kind, config, created_at FROM repositories WHERE name = $1",
+        )
+        .bind(&name)
+        .fetch_optional(&state.db)
+        .await
+        .map_err(|error| failed(error.to_string()))?;
+        match existing {
+            None => {
+                insert_repository(state, wanted).await.map_err(|error| failed(error.message))?;
+                changes.push(format!("created {name}"));
+            }
+            Some(row) => {
+                let current: Value = serde_json::from_str(&row.config).unwrap_or_else(|_| empty_config());
+                if row.format == wanted.format && row.kind == wanted.kind && current == wanted.config {
+                    continue;
+                }
+                let update = UpdateRepository {
+                    name: None,
+                    format: Some(wanted.format),
+                    kind: Some(wanted.kind),
+                    config: Some(wanted.config),
+                };
+                apply_update(state, &row.id, update).await.map_err(|error| failed(error.message))?;
+                changes.push(format!("updated {name}"));
+            }
+        }
+    }
+    Ok(changes)
+}
+
 async fn get_repository(
     State(state): State<AppState>,
     Path(id): Path<String>,
@@ -1092,6 +1162,43 @@ mod tests {
         assert_eq!(status, StatusCode::NOT_FOUND);
         let (status, _) = send(&app, Method::DELETE, &format!("/repositories/{id}"), None).await;
         assert_eq!(status, StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn repositories_file_creates_updates_and_resolves_group_members_by_name() {
+        let (dir, state, app) = test_app().await;
+        let path = dir.path().join("repositories.json");
+        let write = |value: Value| std::fs::write(&path, value.to_string()).unwrap();
+        let path = path.to_str().unwrap().to_owned();
+        let declared = json!({"repositories": [
+            {"name": "npm", "format": "npm", "kind": "group", "config": {"members": ["internal", "npmjs"]}},
+            {"name": "npmjs", "format": "npm", "kind": "proxy", "config": {"exclude": ["@acme/*"]}},
+            {"name": "internal", "format": "npm", "kind": "hosted"}
+        ]});
+        write(declared.clone());
+        let changes = provision_repositories(&state, &path).await.unwrap();
+        assert_eq!(changes, ["created npmjs", "created internal", "created npm"]);
+        let (_, listed) = send(&app, Method::GET, "/repositories", None).await;
+        let id = |name: &str| listed["items"].as_array().unwrap().iter().find(|r| r["name"] == name).unwrap()["id"].clone();
+        let group = listed["items"].as_array().unwrap().iter().find(|r| r["name"] == "npm").unwrap();
+        assert_eq!(group["config"]["members"], json!([id("internal"), id("npmjs")]));
+
+        assert!(provision_repositories(&state, &path).await.unwrap().is_empty(), "an unchanged file changes nothing");
+        let mut changed = declared.clone();
+        changed["repositories"][1]["config"] = json!({"min_release_age_days": 3});
+        write(changed);
+        assert_eq!(provision_repositories(&state, &path).await.unwrap(), ["updated npmjs"]);
+
+        for (bad, expected) in [
+            (json!({"repositories": [{"name": "g", "format": "npm", "kind": "group", "config": {"members": ["missing"]}}]}), "no npm repository named missing"),
+            (json!({"repositories": [{"name": "x", "format": "npm", "kind": "proxy", "config": {"exclude": "nope"}}]}), "repository x: exclude"),
+            (json!({"repositories": [{"name": "x", "format": "npm", "kind": "proxy"}, {"name": "x", "format": "npm", "kind": "hosted"}]}), "listed twice"),
+            (json!({"repos": []}), "unknown field"),
+        ] {
+            write(bad);
+            let error = provision_repositories(&state, &path).await.unwrap_err();
+            assert!(error.contains(expected), "{error}");
+        }
     }
 
     #[tokio::test]

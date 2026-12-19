@@ -70,6 +70,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     cache::CachePolicy::set_defaults(config.cache_defaults);
 
     let state = state::AppState::new(config.clone()).await?;
+    // Read here rather than in `Config`: only startup needs it.
+    if let Ok(path) = std::env::var("VECTRA_REPOSITORIES_FILE") && !path.trim().is_empty() {
+        let changes = api::provision_repositories(&state, path.trim()).await.map_err(|error| format!("repositories file: {error}"))?;
+        info!(file = path.trim(), changed = changes.len(), ?changes, "repositories file applied");
+    }
     if config.gc_enabled {
         tokio::spawn(maintenance::worker(state.clone()));
     }

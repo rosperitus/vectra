@@ -25,6 +25,9 @@ Initial Rust service scaffold for the Vectra package and artifact registry.
   database, and hosted repositories with zip uploads
 - Group repositories for npm, PyPI, Cargo and Go: one URL per format, host-first
   resolution and merged package metadata
+- Proxy controls: excluded name patterns, credentials for private upstreams,
+  `npm audit` without private names, a minimum release age for npm versions
+- Repositories declared in a JSON file applied at startup
 - Dockerfile and Docker Compose deployment with persistent `/data` volume
 
 **Important:** npm, PyPI, Cargo and Go proxies are not production-complete.
@@ -92,6 +95,33 @@ Duplicate names return `409`. A group needs `config.members` (see below).
 substring of the name), `limit` and `offset`. Without `limit` every match is
 returned; `total` is always the number of matches across all pages. Deleting a repository cascades to its npm cache
 rows and API tokens; orphaned blobs are left for the future garbage collector.
+
+### Repositories from a file
+
+`VECTRA_REPOSITORIES_FILE` names a JSON file applied at every startup, so a
+deployment can keep its repositories in version control instead of scripting
+the API:
+
+```json
+{"repositories": [
+  {"name": "npmjs", "format": "npm", "kind": "proxy", "config": {"exclude": ["@company/*"]}},
+  {"name": "internal", "format": "npm", "kind": "hosted"},
+  {"name": "npm", "format": "npm", "kind": "group", "config": {"members": ["internal", "npmjs"]}}
+]}
+```
+
+- Each entry has the fields of `POST /api/v1/repositories` and goes through the
+  same validation. Group members are repository names of the group's format,
+  not ids; groups are applied after the other entries.
+- A repository is matched by name: a missing one is created, one whose format,
+  kind or config differs is updated, an identical one is left alone. The
+  startup log lists what changed.
+- Repositories absent from the file are kept, and changes made through the API
+  or admin UI stay until the next startup overwrites them for repositories the
+  file lists.
+- An unreadable file or an invalid entry stops startup with a message naming
+  the entry. Entries are applied in order, so those before a failing one are
+  already applied.
 
 ### Hosted npm
 
@@ -453,6 +483,8 @@ the workflow keeps the archive as a workflow artifact instead. `vectra
 | `VECTRA_DATABASE_URL` | unset | `postgres://user:password@host:5432/db` to use PostgreSQL instead of SQLite |
 | `VECTRA_ALLOW_PRIVATE_UPSTREAMS` | unset | Allow upstreams on private/loopback addresses (internal registries only) |
 | `VECTRA_ADMIN_TOKEN` | unset | Bootstrap admin bearer token; enables authentication when set |
+| `VECTRA_REPOSITORIES_FILE` | unset | JSON file of repositories created or updated at startup; see [Repositories from a file](#repositories-from-a-file) |
+| `VECTRA_UPSTREAM_*` | unset | Upstream credentials named by `upstream.auth.env`; see [Upstreams that need credentials](#upstreams-that-need-credentials) |
 | `VECTRA_GC_ENABLED` | `true` | Run the background garbage-collection worker |
 | `VECTRA_GC_GRACE_SECONDS` | `3600` | Age before an unreferenced object may be deleted |
 | `VECTRA_GC_INTERVAL_SECONDS` | `3600` | Delay between background maintenance passes (eviction, then collection) |

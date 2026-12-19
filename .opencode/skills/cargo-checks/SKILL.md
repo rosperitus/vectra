@@ -31,7 +31,7 @@ SQLx. All commands run from the repository root.
 
 - `cargo fmt --check` is **not** a gate: the existing codebase is intentionally
   compact and not rustfmt-normalized.
-- `cargo test` should report 125 unit tests on the current tree: one SQLite
+- `cargo test` should report 126 unit tests on the current tree: one SQLite
   connection-settings test, one S3 storage test (returns early without
   `VECTRA_TEST_S3_BUCKET`), fourteen storage,
   garbage-collection, eviction and repair tests, three backup snapshot and hold
@@ -47,7 +47,7 @@ SQLx. All commands run from the repository root.
   rejection, group read/refuse publish, dist-tags/deprecate/unpublish refused,
   configured publish size limit, owner enforcement),
   three cache policy tests, four
-  upstream-address policy tests, ten authentication tests, twelve repository,
+  upstream-address policy tests, ten authentication tests, thirteen repository,
   token and maintenance API tests (including group validation), one
   observability metrics test and nine admin UI tests (one covering group member
   forms).
