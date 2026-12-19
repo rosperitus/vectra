@@ -492,6 +492,10 @@ PyPI and Cargo behind one URL per format.
   `min_release_age_allow: ["typescript@7.1.*"]` the same proxy served
   `latest: 7.1.2` and `rc: 7.1.1-rc` and their tarballs, while
   `7.2.0-dev.20261217.1` still answered `404`
+- PostgreSQL 17 (2026-12-19, local `postgres:17-alpine` container): the
+  126 unit tests, including those for exclusion, credentials, audit, release
+  age and the repositories file, pass with `VECTRA_TEST_POSTGRES_URL`
+  (62 test schemas created)
 - Repositories file (2026-12-19, release build): a file with an npm proxy
   (exclude and release age), a hosted npm repository, a group of both by name,
   and PyPI, Cargo and Go proxies created all six on the first start and
@@ -664,12 +668,11 @@ PyPI and Cargo behind one URL per format.
 
 | Area | Gap |
 |---|---|
-| Database | SQLite only; the specification targets PostgreSQL for clustered deployments |
-| Auth | Bearer tokens only: no user accounts, RBAC, OIDC, token expiry or rotation; repository tokens read and publish tokens also publish, each for one repository |
+| Auth | Bearer tokens only: no user accounts, RBAC or OIDC; repository tokens read and publish tokens also publish, each for one repository |
 | Cache | Preparing a large npm document holds the document, its rewrite and gzip (two at once at most); proxy files evicted by size (LRU) and idle age; index documents only by idle age, not by size; access times are rounded to the maintenance interval; no shared cache engine across nodes |
 | SSRF | IP-based egress filtering only: no allowlist per upstream, no proxy/egress firewall, and the private-address check can be disabled process-wide |
 | Resilience | Retries, circuits and concurrency limits are per process and keyed by `host:port`; no cross-node coordination, health checks or request hedging |
-| npm | The unnamed `/npm/...` route needs exactly one npm proxy (zero or several yield 503); use `/npm/<repository>/...` for several proxies or a group. npm has no hosted kind |
+| npm | The unnamed `/npm/...` route needs exactly one npm proxy (zero or several yield 503); use `/npm/<repository>/...` for several proxies or a group. `npm audit` offers only the bulk endpoint; `min_release_age_days` exists for npm only |
 | Deletion | Repository deletion cascades metadata; blob bytes become collectable only after the grace period, and generic owner types other than `npm_tarball`, `pypi_file`, `cargo_crate` and `go_file` are never reference-pruned |
 | Integrity | Audit/repair cannot restore missing or corrupt bytes: referenced breakage is reported as unrepaired and left in place, and repair has to re-hash every catalogued object |
 | Backup | The collection hold lives in the running process, so a restart clears it; snapshots are never pruned automatically, and blob bytes are copied by the operator; snapshots are SQLite-only (PostgreSQL: `pg_dump`) |
@@ -680,7 +683,8 @@ PyPI and Cargo behind one URL per format.
 | UI | No user accounts or CSRF tokens; the session cookie carries the admin token and HTMX is not used yet |
 | Auth limit | Keyed by the TCP peer or, behind `VECTRA_TRUSTED_PROXIES`, the `X-Forwarded-For` client (RFC 7239 `Forwarded` is not read); kept per process, so a restart resets the counters |
 | Tests | npm CLI e2e requires network and runs in CI; the load generator is run by hand, not in CI; no crash-recovery suite |
-| Ops | No retention policy or OpenTelemetry |
+| Upstreams | HTTPS with a certificate from a public CA only (no custom CA); credentials are `bearer` or `basic` from `VECTRA_UPSTREAM_*` variables, no custom headers |
+| Ops | No retention policy or OpenTelemetry; the repositories file does not declare tokens and is applied without a transaction |
 
 ## Next steps
 
