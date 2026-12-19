@@ -375,6 +375,7 @@ async fn load_crate_index(
         key_column: "name",
         repository_id: repo.id.clone(),
         key: name.to_owned(),
+        auth: settings.rules.credentials(&settings.index, &url),
         url,
         accept: None,
         policy: settings.cache,
@@ -424,7 +425,7 @@ async fn serve_crate(
         return response(StatusCode::BAD_GATEWAY, "upstream download host is not allowed");
     }
 
-    let blob = match fetch_to_blob(state, &target, Some(&checksum)).await {
+    let blob = match fetch_to_blob(state, &target, Some(&checksum), settings.rules.credentials(&settings.index, &target)).await {
         Ok((blob, _)) => blob,
         Err(response) => return response,
     };

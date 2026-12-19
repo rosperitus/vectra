@@ -214,6 +214,9 @@ PyPI and Cargo behind one URL per format.
   pattern answer `404` without an upstream request or a cached copy, so a
   private scope cannot be filled from a public registry before its first
   hosted publish; Go checksum lookups for such modules are refused too
+- [x] `upstream.auth` on proxies of every format: `bearer` or `basic`
+  credentials from a `VECTRA_UPSTREAM_*` variable, sent only to the upstream's
+  own origin (index, metadata and same-origin downloads)
 
 ### Reverse proxy deployment
 - [x] `VECTRA_PUBLIC_URL`: one origin for every link (npm, PyPI, Cargo), path
@@ -239,11 +242,11 @@ PyPI and Cargo behind one URL per format.
   `VECTRA_STALE_ON_ERROR`; `VECTRA_PREPARED_CACHE_BYTES` for prepared npm metadata
 
 ### Verification performed
-- `cargo build`, `cargo check`, `cargo test` pass; 122 unit tests green,
+- `cargo build`, `cargo check`, `cargo test` pass; 123 unit tests green,
   on SQLite and on PostgreSQL (`VECTRA_TEST_POSTGRES_URL`), with blobs on the
   filesystem and in S3 (`VECTRA_TEST_S3_BUCKET`)
   (1 database connection settings, 1 S3 storage, 12 storage, GC, eviction and repair, 3 backup, 2 configuration, 7 upstream
-  resilience, 19 npm adapter, group resolution and proxy exclusion, 4 hosted npm publishing/group,
+  resilience, 20 npm adapter, group resolution, proxy exclusion and upstream credentials, 4 hosted npm publishing/group,
   9 PyPI adapter, 3 hosted PyPI, 6 Cargo adapter, 3 hosted Cargo, 4 Go adapter and group, 1 hosted Go,
   3 cache policy, 4 upstream network policy, 10 authentication, 12 repository,
   token and maintenance API, 1 observability, 9 admin UI) plus one gated npm CLI
@@ -447,6 +450,13 @@ PyPI and Cargo behind one URL per format.
   `E404`. A unit test covers all four formats (npm metadata and tarball, PyPI
   page and file, Cargo index and download, Go list, zip and checksum lookup)
   with no connection reaching the upstream, cached documents included
+- Upstream credentials (2026-12-19, release build): an npm proxy on
+  `https://httpbin.org/` with `auth: {type: bearer, env:
+  VECTRA_UPSTREAM_HTTPBIN}` served `/bearer` as `200` with
+  `"authenticated": true` and the token; the same proxy without `auth` got
+  httpbin's `401` and answered `502`. Creating a proxy whose `auth.env` is
+  `AWS_SECRET_ACCESS_KEY` was refused with `422`. A unit test checks the
+  header on index documents and downloads and its absence on other origins
 - Go improvements (2026-12-18, go 1.25.5, release build, SQLite): 120 unit
   tests pass on SQLite, PostgreSQL and with blobs in S3. Live, with a proxy
   `gopub`, a hosted `gopriv` and a group `goall` (proxy first in the member

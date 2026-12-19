@@ -180,6 +180,31 @@ private name exists in a hosted member. Until the first publish, a request for
 - Only proxy repositories accept `exclude`: up to 256 patterns of 1–256
   characters.
 
+### Upstreams that need credentials
+
+A proxy can front a private registry (GitHub Packages, GitLab, Artifactory,
+another Vectra). The credentials stay in the environment; the repository names
+the variable:
+
+```json
+{"name": "github", "format": "npm", "kind": "proxy",
+ "config": {"upstream": {"url": "https://npm.pkg.github.com/", "auth": {"type": "bearer", "env": "VECTRA_UPSTREAM_GITHUB"}}}}
+```
+
+- `type` is `bearer` (`Authorization: Bearer <value>`) or `basic` (the variable
+  holds `user:password`).
+- The variable name must start with `VECTRA_UPSTREAM_`, so an admin token
+  cannot be used to send other secrets of the process to a server of its
+  holder's choosing. It must be set when the repository is created or changed,
+  and is read again on each request (a missing one answers `502`).
+- The header goes only to the upstream's own origin (scheme, host and port):
+  metadata, index files and downloads on that origin get it; files on another
+  host (`files.pythonhosted.org`, a Cargo `download_url` elsewhere, the Go
+  checksum database) do not.
+- A private upstream on an internal address also needs
+  `VECTRA_ALLOW_PRIVATE_UPSTREAMS=true`. Upstreams must use HTTPS with a
+  certificate from a public CA (the bundled roots).
+
 ## Authentication and API tokens
 
 Authentication is disabled until a credential exists: when

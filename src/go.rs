@@ -211,8 +211,10 @@ async fn serve_proxy(
         return response(StatusCode::BAD_REQUEST, "invalid module path");
     };
     let mutable = matches!(route, Route::List(_) | Route::Latest(_) | Route::Query(..) | Route::Sumdb(_, true));
+    // The checksum database is on its own host: no credentials go there.
+    let auth = settings.rules.credentials(&settings.upstream, &url);
     if !mutable {
-        return serve_file(state, repository, url, &path, content_type, method).await;
+        return serve_file(state, repository, url, auth, &path, content_type, method).await;
     }
     let cache = IndexCache {
         format: "go",
@@ -223,6 +225,7 @@ async fn serve_proxy(
         url,
         accept: None,
         policy: settings.cache,
+        auth,
     };
     let accept_body = move |body: &[u8]| {
         let text = std::str::from_utf8(body).ok()?;
@@ -328,8 +331,8 @@ async fn serve_member(
 }
 
 async fn serve_file(
-    state: &AppState, repo: &RepositoryRecord, target: reqwest::Url, path: &str, content_type: &'static str,
-    method: &Method,
+    state: &AppState, repo: &RepositoryRecord, target: reqwest::Url, auth: Option<axum::http::HeaderValue>, path: &str,
+    content_type: &'static str, method: &Method,
 ) -> Response<Body> {
     let lock = state.cache_lock(&format!("go:file:{}:{path}", repo.id));
     let _guard = lock.lock().await;
@@ -343,7 +346,7 @@ async fn serve_file(
         return blob_response(file, metadata.size, Some(content_type), method);
     }
 
-    let blob = match fetch_to_blob(state, &target, None).await {
+    let blob = match fetch_to_blob(state, &target, None, auth).await {
         Ok((blob, _)) => blob,
         Err(response) => return response,
     };

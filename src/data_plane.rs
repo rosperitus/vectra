@@ -86,20 +86,71 @@ struct RepositorySettings {
 /// `exclude` lists name patterns that are never asked upstream: the proxy
 /// answers `404` for them, so a private scope or prefix cannot be filled from a
 /// public registry before its first hosted publish (dependency confusion).
+/// `upstream.auth` names the environment variable holding the upstream's
+/// credentials; they are sent only to the upstream's own origin.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct ProxyRules {
     exclude: Vec<String>,
+    auth: Option<HeaderValue>,
+}
+
+/// Credentials come only from variables with this prefix: anyone holding an
+/// admin token could otherwise point an upstream at their own server and have
+/// any secret of the process (`AWS_SECRET_ACCESS_KEY`...) sent to it.
+pub(crate) const UPSTREAM_SECRET_PREFIX: &str = "VECTRA_UPSTREAM_";
+
+#[derive(Debug, Deserialize)]
+pub(crate) struct UpstreamAuth {
+    #[serde(rename = "type")]
+    kind: String,
+    env: String,
+}
+
+impl UpstreamAuth {
+    /// The `Authorization` value: `Bearer <token>`, or for `basic` the variable
+    /// holds `user:password`.
+    pub(crate) fn header(&self) -> Result<HeaderValue, String> {
+        use base64::Engine;
+        if !self.env.starts_with(UPSTREAM_SECRET_PREFIX) || self.env.len() == UPSTREAM_SECRET_PREFIX.len() {
+            return Err(format!("upstream.auth.env must name a variable starting with {UPSTREAM_SECRET_PREFIX}"));
+        }
+        let secret = std::env::var(&self.env).map_err(|_| format!("environment variable {} is not set", self.env))?;
+        let value = match self.kind.as_str() {
+            "bearer" => format!("Bearer {secret}"),
+            "basic" if secret.contains(':') => format!("Basic {}", base64::engine::general_purpose::STANDARD.encode(secret)),
+            "basic" => return Err(format!("{} must hold user:password for basic authentication", self.env)),
+            _ => return Err("upstream.auth.type must be bearer or basic".to_owned()),
+        };
+        let mut value = HeaderValue::from_str(&value).map_err(|_| format!("{} holds characters not allowed in a header", self.env))?;
+        value.set_sensitive(true);
+        Ok(value)
+    }
 }
 
 impl ProxyRules {
     pub(crate) fn from_config(config: &str) -> Result<Self, String> {
         #[derive(Deserialize)]
+        struct Upstream {
+            auth: Option<UpstreamAuth>,
+        }
+        #[derive(Deserialize)]
         struct Raw {
             #[serde(default)]
             exclude: Vec<String>,
+            upstream: Option<Upstream>,
         }
         let raw: Raw = serde_json::from_str(config).map_err(|error| error.to_string())?;
-        Ok(Self { exclude: raw.exclude })
+        let auth = raw.upstream.and_then(|upstream| upstream.auth).map(|auth| auth.header()).transpose()?;
+        Ok(Self { exclude: raw.exclude, auth })
+    }
+
+    /// The `Authorization` header for a request to `target`, when it is on the
+    /// same origin (scheme, host and port) as the configured `upstream`.
+    pub(crate) fn credentials(&self, upstream: &reqwest::Url, target: &reqwest::Url) -> Option<HeaderValue> {
+        let same_origin = target.scheme() == upstream.scheme()
+            && target.host_str() == upstream.host_str()
+            && target.port_or_known_default() == upstream.port_or_known_default();
+        self.auth.clone().filter(|_| same_origin)
     }
 
     /// Whether `name` matches an `exclude` pattern once both are in the
@@ -862,8 +913,12 @@ async fn revalidate_metadata(
     let accept = variant.upstream_accept();
     let etag = cached.as_ref().and_then(|value| value.etag.clone());
     let last_modified = cached.as_ref().and_then(|value| value.last_modified.clone());
+    let auth = settings.rules.credentials(upstream, &url);
     let build = || {
         let mut request = state.http.get(url.clone());
+        if let Some(auth) = &auth {
+            request = request.header(header::AUTHORIZATION, auth.clone());
+        }
         if let Some(accept) = accept {
             request = request.header(header::ACCEPT, accept);
         }
@@ -950,6 +1005,8 @@ pub(crate) struct IndexCache {
     pub(crate) url: reqwest::Url,
     pub(crate) accept: Option<&'static str>,
     pub(crate) policy: CachePolicy,
+    /// Sent as `Authorization` (see [`ProxyRules::credentials`]).
+    pub(crate) auth: Option<HeaderValue>,
 }
 
 #[derive(FromRow)]
@@ -1040,7 +1097,7 @@ async fn revalidate_index(
     cache: &IndexCache,
     accept_body: impl Fn(&[u8]) -> Option<String>,
 ) -> Result<(String, Duration), StatusCode> {
-    let IndexCache { format, table, key_column, ref repository_id, ref key, ref url, accept, policy } = *cache;
+    let IndexCache { format, table, key_column, ref repository_id, ref key, ref url, accept, policy, ref auth } = *cache;
     let lock = state.cache_lock(&format!("{format}:index:{repository_id}:{key}"));
     let _guard = lock.lock().await;
     let cached = read_index_row(state, cache).await?;
@@ -1052,7 +1109,7 @@ async fn revalidate_index(
     let etag = cached.as_ref().and_then(|cached| cached.etag.clone());
     let last_modified = cached.as_ref().and_then(|cached| cached.last_modified.clone());
     let build = || {
-        let mut request = state.http.get(url.clone());
+        let mut request = with_auth(state.http.get(url.clone()), auth.as_ref());
         if let Some(accept) = accept {
             request = request.header(header::ACCEPT, accept);
         }
@@ -1133,8 +1190,9 @@ pub(crate) async fn fetch_to_blob(
     state: &AppState,
     target: &reqwest::Url,
     expected_sha256: Option<&str>,
+    auth: Option<HeaderValue>,
 ) -> Result<(crate::storage::BlobMetadata, Option<String>), Response<Body>> {
-    let upstream = match state.upstream.execute(target, || state.http.get(target.clone())).await {
+    let upstream = match state.upstream.execute(target, || with_auth(state.http.get(target.clone()), auth.as_ref())).await {
         Ok(upstream) => upstream,
         Err(UpstreamError::CircuitOpen) => {
             return Err(response(StatusCode::SERVICE_UNAVAILABLE, "upstream temporarily unavailable"));
@@ -1166,6 +1224,13 @@ pub(crate) async fn fetch_to_blob(
         return Err(response(StatusCode::BAD_GATEWAY, "upstream download does not match the published checksum"));
     }
     Ok((blob, content_type))
+}
+
+fn with_auth(request: reqwest::RequestBuilder, auth: Option<&HeaderValue>) -> reqwest::RequestBuilder {
+    match auth {
+        Some(auth) => request.header(header::AUTHORIZATION, auth.clone()),
+        None => request,
+    }
 }
 
 /// The origin clients should use in the links Vectra hands out (tarballs,
@@ -1228,9 +1293,10 @@ async fn serve_tarball(
     if !tarball_url_allowed(&settings.upstream, &target) {
         return response(StatusCode::BAD_GATEWAY, "upstream tarball host is not allowed");
     }
+    let auth = settings.rules.credentials(&settings.upstream, &target);
     let upstream_response = match state
         .upstream
-        .execute(&target, || state.http.get(target.clone()))
+        .execute(&target, || with_auth(state.http.get(target.clone()), auth.as_ref()))
         .await
     {
         Ok(value) => value,
@@ -1694,6 +1760,53 @@ mod tests {
         assert!(!glob_match("@company/*", "@company"));
         assert!(!glob_match("acme", "acme-extra"), "a pattern without * is an exact name");
         assert!(!glob_match("*-sdk", "acme-sdk-v2"));
+    }
+
+    #[tokio::test]
+    async fn upstream_credentials_come_from_prefixed_variables_and_stay_on_the_upstream_origin() {
+        // SAFETY: names unique to this test; nothing else reads them.
+        unsafe {
+            std::env::set_var("VECTRA_UPSTREAM_TEST_TOKEN", "s3cret");
+            std::env::set_var("VECTRA_UPSTREAM_TEST_BASIC", "ci:pa55");
+        }
+        let rules = |auth: serde_json::Value| ProxyRules::from_config(&serde_json::json!({"upstream": {"url": "https://x", "auth": auth}}).to_string());
+        assert!(rules(serde_json::json!({"type": "bearer", "env": "AWS_SECRET_ACCESS_KEY"})).unwrap_err().contains("VECTRA_UPSTREAM_"));
+        assert!(rules(serde_json::json!({"type": "bearer", "env": "VECTRA_UPSTREAM_MISSING"})).unwrap_err().contains("not set"));
+        assert!(rules(serde_json::json!({"type": "digest", "env": "VECTRA_UPSTREAM_TEST_TOKEN"})).is_err());
+        assert!(rules(serde_json::json!({"type": "basic", "env": "VECTRA_UPSTREAM_TEST_TOKEN"})).is_err(), "basic needs user:password");
+        let basic = rules(serde_json::json!({"type": "basic", "env": "VECTRA_UPSTREAM_TEST_BASIC"})).unwrap();
+        let upstream = reqwest::Url::parse("https://registry.example/npm/").unwrap();
+        let url = |raw: &str| reqwest::Url::parse(raw).unwrap();
+        assert_eq!(basic.credentials(&upstream, &url("https://registry.example/other")).unwrap(), "Basic Y2k6cGE1NQ==");
+        for elsewhere in ["https://files.example/x", "http://registry.example/x", "https://registry.example:8443/x"] {
+            assert!(basic.credentials(&upstream, &url(elsewhere)).is_none(), "{elsewhere}");
+        }
+
+        // Index documents and downloads both carry the header.
+        let seen = Arc::new(StdMutex::new(Vec::<String>::new()));
+        let record = seen.clone();
+        let app = axum::Router::new().fallback(move |headers: HeaderMap| {
+            let record = record.clone();
+            async move {
+                record.lock().unwrap().push(headers.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok()).unwrap_or("none").to_owned());
+                "{}"
+            }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = format!("http://{}/", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let (_dir, state) = crate::testing::app_state(true).await;
+        let bearer = ProxyRules::from_config(r#"{"upstream": {"url": "https://x", "auth": {"type": "bearer", "env": "VECTRA_UPSTREAM_TEST_TOKEN"}}}"#).unwrap();
+        let base = url(&origin);
+        let cache = IndexCache {
+            format: "go", table: "go_index_cache", key_column: "path", repository_id: "r".to_owned(), key: "k".to_owned(),
+            url: base.join("index").unwrap(), accept: None, policy: CachePolicy::default(),
+            auth: bearer.credentials(&base, &base.join("index").unwrap()),
+        };
+        crate::testing::insert_repository(&state, "r", "go", "go", "proxy", &serde_json::json!({})).await;
+        load_index(&state, &cache, |body| Some(String::from_utf8_lossy(body).into_owned())).await.unwrap();
+        fetch_to_blob(&state, &base.join("file").unwrap(), None, bearer.credentials(&base, &base.join("file").unwrap())).await.unwrap();
+        assert_eq!(*seen.lock().unwrap(), ["Bearer s3cret", "Bearer s3cret"]);
     }
 
     #[tokio::test]

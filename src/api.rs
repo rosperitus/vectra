@@ -772,6 +772,12 @@ fn validate_config(config: &Value, kind: &str, allow_private_upstreams: bool) ->
             // Markers such as `{crate}` only appear after the origin.
             validate_upstream_url(download.split('{').next().unwrap_or_default(), allow_private_upstreams)?;
         }
+        if let Some(auth) = upstream.get("auth") {
+            let auth: crate::data_plane::UpstreamAuth = serde_json::from_value(auth.clone())
+                .map_err(|_| "upstream.auth must be {\"type\": \"bearer\" or \"basic\", \"env\": \"VECTRA_UPSTREAM_...\"}".to_owned())?;
+            // Also checks that the variable is set, so a typo fails here and not on the first request.
+            auth.header()?;
+        }
         if let Some(hosts) = upstream.get("file_hosts") {
             let Value::Array(hosts) = hosts else {
                 return Err("upstream.file_hosts must be an array of host names".to_owned());

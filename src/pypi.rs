@@ -291,7 +291,7 @@ async fn serve_file(
         return response(StatusCode::BAD_GATEWAY, "upstream file host is not allowed");
     }
 
-    let (blob, content_type) = match fetch_to_blob(state, &target, expected_sha256.as_deref()).await {
+    let (blob, content_type) = match fetch_to_blob(state, &target, expected_sha256.as_deref(), settings.rules.credentials(&settings.index, &target)).await {
         Ok(fetched) => fetched,
         Err(response) => return response,
     };
@@ -475,6 +475,7 @@ async fn load_project(
         key_column: "project",
         repository_id: repo.id.clone(),
         key: project.to_owned(),
+        auth: settings.rules.credentials(&settings.index, &url),
         url,
         accept: Some(JSON_TYPE),
         policy: settings.cache,
