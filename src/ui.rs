@@ -34,6 +34,7 @@ pub fn router(state: &AppState) -> Router<AppState> {
         .route("/admin/repositories/{id}", get(repository_page))
         .route("/admin/repositories/{id}/delete", post(delete_repository_form))
         .route("/admin/repositories/{id}/members", post(update_group_members_form))
+        .route("/admin/repositories/{id}/config", post(update_config_form))
         .route("/admin/tokens", get(tokens_page).post(create_token_form))
         .route("/admin/tokens/{id}/delete", post(delete_token_form))
         .route("/admin/tokens/{id}/rotate", post(rotate_token_form))
@@ -260,12 +261,14 @@ async fn update_group_members_form(
     Path(id): Path<String>,
     Form(form): Form<MembersForm>,
 ) -> Response {
-    let repository = sqlx::query_as::<_, (String, String)>("SELECT format, kind FROM repositories WHERE id = $1")
-        .bind(&id)
-        .fetch_optional(&state.db)
-        .await;
-    let (format, kind) = match repository {
-        Ok(Some((format, kind))) => (format, kind),
+    let repository = sqlx::query_as::<_, (String, String, String)>(
+        "SELECT format, kind, config FROM repositories WHERE id = $1",
+    )
+    .bind(&id)
+    .fetch_optional(&state.db)
+    .await;
+    let (format, kind, config) = match repository {
+        Ok(Some(row)) => row,
         Ok(None) => {
             return render_repositories(&state, StatusCode::NOT_FOUND, Some(("error", "repository not found".to_owned())), "", 0)
                 .await;
@@ -299,7 +302,13 @@ async fn update_group_members_form(
                 .await;
         }
     };
-    match api::set_group_members(&state, &id, members).await {
+    // Only the member list changes; the rest of the group's config is kept.
+    let mut config: serde_json::Value = serde_json::from_str(&config)
+        .ok()
+        .filter(serde_json::Value::is_object)
+        .unwrap_or_else(|| json!({}));
+    config["members"] = json!(members);
+    match api::set_config(&state, &id, config).await {
         Ok(()) => redirect("/admin/repositories", &[]),
         Err(error) => {
             render_repositories(&state, error.status, Some(("error", error.message)), "", 0).await
@@ -398,11 +407,22 @@ async fn render_repositories(
                 escape(&listed)
             )
         } else {
-            repository.config["upstream"]["url"]
-                .as_str()
-                .or_else(|| repository.config["upstream_url"].as_str())
-                .map(escape)
-                .unwrap_or_default()
+            let config = &repository.config;
+            let mut flags = Vec::new();
+            if config["exclude"].as_array().is_some_and(|items| !items.is_empty()) {
+                flags.push("exclude".to_owned());
+            }
+            if config["upstream"]["auth"].is_object() {
+                flags.push("auth".to_owned());
+            }
+            if let Some(days) = config["min_release_age_days"].as_u64() {
+                flags.push(format!("min age {days}d"));
+            }
+            let flags = flags
+                .iter()
+                .map(|flag| format!(r#" <span class="tag">{}</span>"#, escape(flag)))
+                .collect::<String>();
+            format!("{}{flags}", upstream_of(repository).map(|url| escape(&url)).unwrap_or_default())
         };
         rows.push_str(&format!(
             r#"<tr><td><strong><a href="/admin/repositories/{id}">{}</a></strong></td><td>{}</td><td>{}</td><td>{}</td><td class="muted">{}</td>
@@ -438,21 +458,63 @@ onsubmit="return confirm('Delete repository {}?')"><button class="danger">Delete
 async fn repository_page(
     State(state): State<AppState>,
     Path(id): Path<String>,
+    headers: HeaderMap,
     Query(query): Query<api::ListQuery>,
 ) -> Response {
-    let repository = match api::load_repository(&state, &id).await {
+    render_repository(&state, &headers, &id, &query, StatusCode::OK, None, None).await
+}
+
+#[derive(Deserialize)]
+struct ConfigForm {
+    config: String,
+}
+
+async fn update_config_form(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+    Form(form): Form<ConfigForm>,
+) -> Response {
+    let query = api::ListQuery::default();
+    let error = match serde_json::from_str::<serde_json::Value>(&form.config) {
+        Ok(config) => match api::set_config(&state, &id, config).await {
+            Ok(()) => {
+                return with_cookies(
+                    (StatusCode::SEE_OTHER, [(header::LOCATION, format!("/admin/repositories/{id}"))])
+                        .into_response(),
+                    &[],
+                );
+            }
+            Err(error) => (error.status, error.message),
+        },
+        Err(error) => (StatusCode::UNPROCESSABLE_ENTITY, format!("config is not valid JSON: {error}")),
+    };
+    // The rejected text stays in the editor so a typo costs one fix, not a retype.
+    render_repository(&state, &headers, &id, &query, error.0, Some(("error", error.1)), Some(&form.config)).await
+}
+
+async fn render_repository(
+    state: &AppState,
+    headers: &HeaderMap,
+    id: &str,
+    query: &api::ListQuery,
+    status: StatusCode,
+    notice: Option<(&'static str, String)>,
+    draft: Option<&str>,
+) -> Response {
+    let repository = match api::load_repository(state, id).await {
         Ok(Some(repository)) => repository,
-        Ok(None) => return message_page(&state, "Repository", StatusCode::NOT_FOUND, "repository not found"),
-        Err(error) => return message_page(&state, "Repository", error.status, &error.message),
+        Ok(None) => return message_page(state, "Repository", StatusCode::NOT_FOUND, "repository not found"),
+        Err(error) => return message_page(state, "Repository", error.status, &error.message),
     };
 
     let page = page_query(&query.q, query.offset);
-    let content = match repository_content(&state, &repository, &page).await {
+    let content = match repository_content(state, &repository, &page).await {
         Ok(content) => content,
-        Err(error) => return database_page(&state, &repository.name, error),
+        Err(error) => return database_page(state, &repository.name, error),
     };
 
-    let mut body = String::new();
+    let mut body = notice_html(notice);
     body.push_str(&format!(
         r#"<p class="muted"><a href="/admin/repositories">← Back to repositories</a></p>
 <div class="cards">
@@ -460,16 +522,25 @@ async fn repository_page(
 <div class="card"><strong>{}</strong><span>kind</span></div>
 <div class="card"><strong>{}</strong><span>items</span></div>
 </div>
-<p class="muted">ID: <code>{}</code> · created {}</p>"#,
+<p class="muted">ID: <code>{}</code> · created {}{}</p>"#,
         escape(&repository.format),
         escape(&repository.kind),
         content.total,
         escape(&repository.id),
         escape(&repository.created_at),
+        upstream_of(&repository)
+            .map(|url| format!(" · upstream <code>{}</code>", escape(&url)))
+            .unwrap_or_default(),
+    ));
+
+    let base = crate::data_plane::request_base(state, headers);
+    body.push_str(&format!(
+        r#"<h2>Client setup</h2><pre>{}</pre>"#,
+        escape(&client_setup(&repository, &base, auth::enabled(state)))
     ));
 
     if repository.kind == "group" {
-        let names = name_map(&state).await;
+        let names = name_map(state).await;
         let listed = repository
             .config
             .get("members")
@@ -484,23 +555,11 @@ async fn repository_page(
             })
             .unwrap_or_default();
         body.push_str(&format!(
-            r#"<h2>Members</h2>
-<form method="post" action="/admin/repositories/{}/members" class="search">
-<input name="members" value="{}" placeholder="member names or ids, in order" required>
-<button>Save</button></form>"#,
+            r#"<form method="post" action="/admin/repositories/{}/members" class="search">
+<input name="members" value="{}" placeholder="member names or ids, in order" aria-label="members" required>
+<button>Save members</button></form>"#,
             escape(&repository.id),
             escape(&listed)
-        ));
-    } else if let Some(url) = repository
-        .config
-        .get("upstream")
-        .and_then(|u| u.get("url"))
-        .and_then(|u| u.as_str())
-        .or_else(|| repository.config.get("upstream_url").and_then(|u| u.as_str()))
-    {
-        body.push_str(&format!(
-            r#"<p class="muted">Upstream: <code>{}</code></p>"#,
-            escape(url)
         ));
     }
 
@@ -513,7 +572,113 @@ async fn repository_page(
     ));
     body.push_str(&content.table);
 
-    html_response(StatusCode::OK, layout(&state, &repository.name, body), &[])
+    let config = draft.map(str::to_owned).unwrap_or_else(|| {
+        serde_json::to_string_pretty(&repository.config).unwrap_or_default()
+    });
+    body.push_str(&format!(
+        r#"<h2>Configuration</h2>
+<form method="post" action="/admin/repositories/{}/config">
+<textarea name="config" rows="{}" spellcheck="false" aria-label="configuration JSON">{}</textarea>
+<p><button>Save configuration</button></p></form>
+<p class="muted">The JSON body of <code>config</code> in the API, checked the same way. The README lists every key:
+<code>upstream</code>, <code>exclude</code>, <code>upstream.auth</code>, <code>min_release_age_days</code>, <code>cache</code> and the rest.</p>"#,
+        escape(&repository.id),
+        config.lines().count().clamp(4, 30),
+        escape(&config),
+    ));
+
+    html_response(status, layout(state, &repository.name, body), &[])
+}
+
+/// The upstream a proxy actually fetches from, its default included.
+fn upstream_of(repository: &api::RepositoryResponse) -> Option<String> {
+    if repository.kind != "proxy" {
+        return None;
+    }
+    let configured = repository.config["upstream"]["url"]
+        .as_str()
+        .or_else(|| repository.config["upstream_url"].as_str());
+    let default = match repository.format.as_str() {
+        "npm" => "https://registry.npmjs.org",
+        "pypi" => "https://pypi.org/simple/",
+        "go" => "https://proxy.golang.org/",
+        "cargo" => "https://index.crates.io/",
+        _ => return configured.map(str::to_owned),
+    };
+    Some(configured.unwrap_or(default).to_owned())
+}
+
+/// Ready-to-paste client configuration for one repository, as in the README.
+fn client_setup(repository: &api::RepositoryResponse, base: &str, auth: bool) -> String {
+    let name = &repository.name;
+    let host = base.split_once("://").map_or(base, |(_, host)| host);
+    let scheme = base.split_once("://").map_or("http", |(scheme, _)| scheme);
+    let hosted = repository.kind == "hosted";
+    match repository.format.as_str() {
+        "npm" => {
+            let mut out = format!("# .npmrc\nregistry={base}/npm/{name}/\n");
+            if auth {
+                out.push_str(&format!("//{host}/npm/{name}/:_authToken=vct_...\n"));
+            }
+            if hosted {
+                out.push_str("\n# publish (needs a publish or admin token)\nnpm publish\n");
+            }
+            out
+        }
+        "pypi" => {
+            let index = if auth {
+                format!("{scheme}://__token__:vct_...@{host}/pypi/{name}/simple/")
+            } else {
+                format!("{base}/pypi/{name}/simple/")
+            };
+            let mut out = format!("pip install --index-url {index} <package>\nuv pip install --index-url {index} <package>\n");
+            if hosted {
+                out.push_str(&format!(
+                    "\n# publish\ntwine upload --repository-url {base}/pypi/{name}/ -u __token__ -p vct_... dist/*\n"
+                ));
+            }
+            out
+        }
+        "go" => {
+            let proxy = if auth {
+                format!("{scheme}://x:vct_...@{host}/go/{name}/")
+            } else {
+                format!("{base}/go/{name}/")
+            };
+            let mut out = format!("GOPROXY={proxy} go build ./...\n");
+            if auth && scheme == "http" {
+                out.push_str("# go refuses credentials over http: serve Vectra over https (VECTRA_PUBLIC_URL)\n");
+            }
+            out
+        }
+        "cargo" => {
+            let index = format!("sparse+{base}/cargo/{name}/index/");
+            let mut out = String::from("# ~/.cargo/config.toml\n");
+            if auth {
+                out.push_str("[registry]\nglobal-credential-providers = [\"cargo:token\"]\n\n");
+            }
+            if hosted || auth {
+                // A token needs a [registries] entry; crates.io can be replaced by one.
+                if !hosted {
+                    out.push_str(&format!("[source.crates-io]\nreplace-with = \"{name}\"\n\n"));
+                }
+                out.push_str(&format!("[registries.{name}]\nindex = \"{index}\"\n"));
+            } else {
+                out.push_str(&format!(
+                    "[source.crates-io]\nreplace-with = \"{name}\"\n\n[source.{name}]\nregistry = \"{index}\"\n"
+                ));
+            }
+            let variable = name.to_uppercase().replace('-', "_");
+            if auth {
+                out.push_str(&format!("\nCARGO_REGISTRIES_{variable}_TOKEN=\"Bearer vct_...\" cargo fetch\n"));
+            }
+            if hosted {
+                out.push_str(&format!("\ncargo publish --registry {name}\n"));
+            }
+            out
+        }
+        _ => String::new(),
+    }
 }
 
 #[derive(Serialize)]
@@ -997,8 +1162,8 @@ onsubmit="return confirm('Delete token {}?')"><button class="danger">Delete</but
 <h2>Create token</h2>
 <form method="post" action="/admin/tokens" class="grid">
 <input name="name" placeholder="name" maxlength="128" required>
-<select name="scope"><option>admin</option><option>repository</option><option>publish</option></select>
-<select name="repository_id"><option value="">(repository scope only)</option>{options}</select>
+<select name="scope" aria-label="scope"><option>repository</option><option>publish</option><option>admin</option></select>
+<select name="repository_id" aria-label="repository"><option value="">repository (not for admin)</option>{options}</select>
 <input name="expires_at" placeholder="expires (YYYY-MM-DD or RFC3339 UTC, optional)">
 <button>Create</button></form>
 <p class="muted">Admin tokens manage the control plane and the admin UI. Repository tokens only read
@@ -1260,6 +1425,8 @@ pre.token{font-size:15px;word-break:break-all}
 .search{display:flex;gap:12px;margin:8px 0}
 .search input{flex:1}
 .pager a{margin-left:16px}
+.tag{font-size:13px;padding:1px 6px;border:1px solid #356089;border-radius:6px;color:#9eafc4}
+textarea{width:100%;box-sizing:border-box;font:14px ui-monospace,monospace;padding:10px;border-radius:8px;border:1px solid #2b3a4d;background:#10151d;color:inherit}
 "#;
 
 fn html_response(status: StatusCode, body: String, cookies: &[String]) -> Response {
@@ -1668,6 +1835,42 @@ mod tests {
         assert!(!encoded.contains(';'));
         assert!(!encoded.contains(' '));
         assert_eq!(decode_uri_component(&encoded), value);
+    }
+
+    #[tokio::test]
+    async fn repository_config_is_edited_as_json_and_the_page_shows_client_setup() {
+        let (_dir, state, app) = test_app(None).await;
+        let response = send(&app, post_form("/admin/repositories", "name=npmjs&format=npm&kind=proxy&upstream=", None)).await;
+        assert_eq!(response.status(), StatusCode::SEE_OTHER);
+        let id: String = sqlx::query_scalar("SELECT id FROM repositories WHERE name = 'npmjs'")
+            .fetch_one(&state.db).await.expect("id");
+        let page = format!("/admin/repositories/{id}");
+
+        let html = body(send(&app, get(&page, None)).await).await;
+        assert!(html.contains("registry=http://localhost:0/npm/npmjs/"), "{html}");
+        assert!(html.contains("https://registry.npmjs.org"), "the default upstream is shown: {html}");
+
+        let config = r#"{"exclude":["@corp/*"],"min_release_age_days":7}"#;
+        let form = format!("config={}", encode_uri_component(config));
+        let response = send(&app, post_form(&format!("{page}/config"), &form, None)).await;
+        assert_eq!(response.status(), StatusCode::SEE_OTHER);
+        let stored: String = sqlx::query_scalar("SELECT config FROM repositories WHERE id = $1")
+            .bind(&id).fetch_one(&state.db).await.expect("config");
+        assert_eq!(serde_json::from_str::<serde_json::Value>(&stored).unwrap(), serde_json::from_str::<serde_json::Value>(config).unwrap());
+        let list = body(send(&app, get("/admin/repositories", None)).await).await;
+        assert!(list.contains(">exclude<") && list.contains(">min age 7d<"), "{list}");
+
+        for (bad, message) in [("{\"min_release_age_days\":0}", "min_release_age_days"), ("{oops", "not valid JSON")] {
+            let form = format!("config={}", encode_uri_component(bad));
+            let response = send(&app, post_form(&format!("{page}/config"), &form, None)).await;
+            assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY, "{bad}");
+            let html = body(response).await;
+            assert!(html.contains(message), "{html}");
+            assert!(html.contains(&escape(bad)), "the rejected text stays in the editor: {html}");
+        }
+        let unchanged: String = sqlx::query_scalar("SELECT config FROM repositories WHERE id = $1")
+            .bind(&id).fetch_one(&state.db).await.expect("config");
+        assert_eq!(unchanged, stored);
     }
 
     #[tokio::test]

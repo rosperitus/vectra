@@ -366,18 +366,9 @@ pub(crate) async fn update_repository(
     apply_update(&state, &id, input).await.map(Json)
 }
 
-/// Replaces a group's member list; used by the admin UI member form.
-pub(crate) async fn set_group_members(
-    state: &AppState,
-    id: &str,
-    members: Vec<String>,
-) -> Result<(), ApiError> {
-    let input = UpdateRepository {
-        name: None,
-        format: None,
-        kind: None,
-        config: Some(serde_json::json!({ "members": members })),
-    };
+/// Replaces a repository's whole config; used by the admin UI forms.
+pub(crate) async fn set_config(state: &AppState, id: &str, config: Value) -> Result<(), ApiError> {
+    let input = UpdateRepository { name: None, format: None, kind: None, config: Some(config) };
     apply_update(state, id, input).await.map(|_| ())
 }
 

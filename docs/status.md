@@ -3,7 +3,8 @@
 Living document: what is implemented, what is verified, and what comes next.
 Update it whenever a milestone lands.
 
-- Last updated: 2026-12-19 (version 0.3.0: proxy exclusion, upstream credentials, npm audit,
+- Last updated: 2026-12-19 (admin UI: config editor and client setup on the
+  repository page; version 0.3.0: proxy exclusion, upstream credentials, npm audit,
   minimum release age, repositories file)
 - Branch: `main`
 - Recent commits: group repositories, repository detail page in the admin UI,
@@ -216,6 +217,10 @@ PyPI and Cargo behind one URL per format.
 - [x] Writes on a group return `405`; a group token reads through the group
 - [x] Admin UI creates a group from member names and edits the member list;
   the list shows member names instead of ids
+- [x] Admin UI repository page: effective upstream, client setup per format and
+  an editor for the whole `config` JSON, validated like the API; the list tags
+  `exclude`, upstream `auth` and minimum release age; editing members keeps the
+  rest of a group's config; new tokens default to the `repository` scope
 - [x] `config.exclude` on proxies of every format: names matching a `*`
   pattern answer `404` without an upstream request or a cached copy, so a
   private scope cannot be filled from a public registry before its first
@@ -260,14 +265,14 @@ PyPI and Cargo behind one URL per format.
   `VECTRA_STALE_ON_ERROR`; `VECTRA_PREPARED_CACHE_BYTES` for prepared npm metadata
 
 ### Verification performed
-- `cargo build`, `cargo check`, `cargo test` pass; 128 unit tests green,
+- `cargo build`, `cargo check`, `cargo test` pass; 129 unit tests green,
   on SQLite and on PostgreSQL (`VECTRA_TEST_POSTGRES_URL`), with blobs on the
   filesystem and in S3 (`VECTRA_TEST_S3_BUCKET`)
   (1 database connection settings, 1 S3 storage, 12 storage, GC, eviction and repair, 3 backup, 2 configuration, 7 upstream
   resilience, 23 npm adapter, group resolution, proxy exclusion, upstream credentials, audit, release age and download redirects, 4 hosted npm publishing/group,
   9 PyPI adapter, 3 hosted PyPI, 7 Cargo adapter, 3 hosted Cargo, 4 Go adapter and group, 1 hosted Go,
   3 cache policy, 4 upstream network policy, 10 authentication, 13 repository,
-  token and maintenance API, 1 observability, 9 admin UI) plus one gated npm CLI
+  token and maintenance API, 1 observability, 10 admin UI) plus one gated npm CLI
   end-to-end test
 - Real upstream `registry.npmjs.org`: metadata 200, `If-None-Match` 304,
   unknown package 404, `POST` 405, `../etc/passwd` 400, scoped package 200
@@ -637,6 +642,12 @@ PyPI and Cargo behind one URL per format.
   signs the browser in; without the cookie pages redirect to `/admin/login`;
   a repository token gets 403; repository create/delete and maintenance forms
   work; token plaintext is shown once and never listed again
+- Admin UI config editor, live on a release build: `min_release_age_days: 999`
+  is refused with the API message and the text kept, `14` saves and the list
+  tags the proxy. The client setup shown on the pages, with a repository token
+  pasted in, worked as given for `npm install` (`.npmrc`), `uv pip install`
+  and `cargo fetch`; `go` refuses credentials over plain `http`, which the page
+  now says, and needs Vectra behind https
 - The upstream retry test checks that every attempt lands in the latency
   histogram (two `5xx`, one `2xx`); the observability test checks the cache
   counter and histogram are exported

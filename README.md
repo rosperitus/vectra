@@ -291,9 +291,20 @@ hosted npm/PyPI packages and Cargo versions, or cached proxy files, crates,
 tarballs and module paths, with search and pagination. Group repositories show
 their members (editable) and have no stored contents of their own.
 
+The detail page also shows the upstream a proxy fetches from (the default
+included), ready-to-paste client setup for the repository (`.npmrc`, `pip`/`uv`
+index URL, `GOPROXY`, `~/.cargo/config.toml`; with `vct_...` in place of a
+token when authentication is on), and the repository `config` as JSON in an
+editor. Saving it goes through the same validation as
+`PATCH /api/v1/repositories/{id}`; a rejected config stays in the editor with
+the error. The repository list marks proxies that use `exclude`, upstream
+`auth` or a minimum release age. A repositories file still wins at the next
+startup for the repositories it lists.
+
 When authentication is enabled, `/admin/login` exchanges an admin token for an
 HttpOnly, `SameSite=Strict` cookie scoped to `/admin` and valid for 12 hours.
-`Authorization: Bearer` still works for scripts. Creating an admin token from
+`Authorization: Bearer` still works for scripts. The token form defaults to the
+`repository` scope. Creating an admin token from
 the UI signs the browser in automatically; repository-scoped tokens get `403`.
 The cookie is marked `Secure` when Vectra is reached over HTTPS: `VECTRA_PUBLIC_URL` starts with `https://`, or `X-Forwarded-Proto: https` is present.
 
