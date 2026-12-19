@@ -531,6 +531,30 @@ endpoint (which sends the whole dependency tree) answers `404`, as does a
 repository with no proxy behind it. The request may be up to 16 MiB after gzip
 decoding.
 
+### Minimum release age
+
+Most malicious npm releases are found and pulled within days. An npm proxy can
+keep new versions away from its clients until they have aged:
+
+```json
+{"name": "npmjs", "format": "npm", "kind": "proxy", "config": {"min_release_age_days": 3}}
+```
+
+- Versions published less than that many days ago (1–365), and versions
+  without a publish time in `time`, are removed from the package document. A
+  dist-tag pointing at a removed version is dropped, except `latest`, which
+  moves to the most recently published remaining release (to a prerelease
+  only if no release is left). Through a group the filter applies to that
+  proxy's versions; hosted packages are never filtered.
+- Only the full document has publish times, so this proxy always fetches and
+  caches the full document, whatever the client asks for, and serves it to
+  abbreviated requests too. It is larger (`next`: 31.7 MB instead of 26 MB)
+  and is filtered as a JSON tree when the prepared document is rebuilt, once
+  per TTL: a cold `next` took the server to 291 MB peak memory against 117 MB
+  without the filter. Filtering shares the limit on concurrent preparations.
+- Tarballs are not filtered: a lock file that already names a held-back
+  version still installs it.
+
 ### Cache policy
 
 The repository `config.cache` object tunes the metadata cache. Each field it

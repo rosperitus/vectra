@@ -22,6 +22,7 @@ struct RepositoryConfig {
     upstream_url: Option<String>,
     #[serde(default)]
     cache: CacheConfig,
+    min_release_age_days: Option<u64>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -80,6 +81,8 @@ struct RepositorySettings {
     upstream: reqwest::Url,
     cache: CachePolicy,
     rules: ProxyRules,
+    /// Versions published more recently than this are hidden from metadata.
+    min_release_age: Option<Duration>,
 }
 
 /// What every proxy repository may add to its config, whatever its format.
@@ -574,7 +577,24 @@ async fn load_group_metadata(
             },
             "proxy" => {
                 let Some((repository, settings)) = proxies.iter().find(|(r, _)| r.id == source.id) else { continue; };
-                match load_metadata(state, repository, settings, package, variant, search_all_variants).await {
+                // Only full documents carry the publish times the age filter needs.
+                let variant = if settings.min_release_age.is_some() { MetadataVariant::Full } else { variant };
+                let loaded = load_metadata(state, repository, settings, package, variant, search_all_variants).await;
+                let loaded = match (loaded, settings.min_release_age) {
+                    (Ok((raw, fresh_for)), Some(min_age)) => {
+                        let now = std::time::SystemTime::now();
+                        // A JSON tree is several times the document: share the preparation limit.
+                        let permit = state.npm_prepare.clone().acquire_owned().await.map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+                        tokio::task::spawn_blocking(move || {
+                            let _permit = permit;
+                            hold_back_recent(&raw, min_age, now).map(|raw| (raw, fresh_for))
+                        })
+                        .await
+                        .unwrap_or(Err(StatusCode::INTERNAL_SERVER_ERROR))
+                    }
+                    (loaded, _) => loaded,
+                };
+                match loaded {
                     Ok((raw, fresh_for)) => documents.push((raw, fresh_for)),
                     Err(StatusCode::NOT_FOUND) => {}
                     Err(status) => { first_error.get_or_insert(status); }
@@ -587,6 +607,63 @@ async fn load_group_metadata(
         return Err(first_error.unwrap_or(StatusCode::NOT_FOUND));
     }
     merge_metadata(documents)
+}
+
+/// Removes versions published less than `min_age` before `now` (and versions
+/// without a publish time) from a full package document. A dist-tag left
+/// pointing at a removed version is dropped, except `latest`, which moves to
+/// the most recently published remaining release (a prerelease only if
+/// nothing else is left).
+fn hold_back_recent(raw: &str, min_age: Duration, now: std::time::SystemTime) -> Result<String, StatusCode> {
+    let cutoff = iso_utc(now.checked_sub(min_age).unwrap_or(std::time::UNIX_EPOCH));
+    let mut document: Value = serde_json::from_str(raw).map_err(|_| StatusCode::BAD_GATEWAY)?;
+    let times = document.get("time").and_then(Value::as_object).cloned().unwrap_or_default();
+    // npm writes UTC times as `2024-01-31T12:00:00.000Z`; the second-precision prefix compares as text.
+    let published = |version: &str| times.get(version).and_then(Value::as_str).filter(|t| t.len() >= 19).map(|t| &t[..19]);
+    let old_enough = |version: &str| published(version).is_some_and(|t| t <= &cutoff[..19]);
+    let Some(versions) = document.get_mut("versions").and_then(Value::as_object_mut) else { return Ok(raw.to_owned()) };
+    versions.retain(|version, _| old_enough(version));
+    let kept: Vec<String> = versions.keys().cloned().collect();
+    let newest = |releases_only: bool| {
+        kept.iter()
+            .filter(|version| !releases_only || !version.contains('-'))
+            .max_by_key(|version| published(version))
+            .cloned()
+    };
+    let latest = newest(true).or_else(|| newest(false));
+    if let Some(tags) = document.get_mut("dist-tags").and_then(Value::as_object_mut) {
+        tags.retain(|tag, version| tag == "latest" || version.as_str().is_some_and(|v| kept.iter().any(|k| k == v)));
+        let stale_latest = tags.get("latest").and_then(Value::as_str).is_none_or(|v| !kept.iter().any(|k| k == v));
+        match (stale_latest, latest) {
+            (true, Some(latest)) => { tags.insert("latest".to_owned(), Value::String(latest)); }
+            (true, None) => { tags.remove("latest"); }
+            (false, _) => {}
+        }
+    }
+    if let Some(time) = document.get_mut("time").and_then(Value::as_object_mut) {
+        time.retain(|key, _| key == "created" || key == "modified" || kept.iter().any(|k| k == key));
+    }
+    serde_json::to_string(&document).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
+}
+
+/// `time` as `YYYY-MM-DDTHH:MM:SS.mmmZ`, the form npm uses.
+fn iso_utc(time: std::time::SystemTime) -> String {
+    let since = time.duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
+    let (days, seconds) = ((since.as_secs() / 86_400) as i64, since.as_secs() % 86_400);
+    // Civil date from days since 1970-01-01 (Howard Hinnant's algorithm).
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + i64::from(month <= 2);
+    format!(
+        "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}.{:03}Z",
+        seconds / 3600, seconds % 3600 / 60, seconds % 60, since.subsec_millis()
+    )
 }
 
 fn merge_metadata(documents: Vec<(String, Duration)>) -> Result<(String, Duration), StatusCode> {
@@ -975,7 +1052,12 @@ fn parse_settings(config: &str, allow_private_upstreams: bool) -> Result<Reposit
     }
     let host = url.host_str().ok_or_else(|| "upstream must include a host".to_owned())?;
     ensure_allowed_host(host, allow_private_upstreams)?;
-    Ok(RepositorySettings { upstream: url, cache: CachePolicy::from_config(&parsed.cache), rules: ProxyRules::from_config(config)? })
+    Ok(RepositorySettings {
+        upstream: url,
+        cache: CachePolicy::from_config(&parsed.cache),
+        rules: ProxyRules::from_config(config)?,
+        min_release_age: parsed.min_release_age_days.filter(|days| *days > 0).map(|days| Duration::from_secs(days * 86_400)),
+    })
 }
 
 async fn load_metadata(
@@ -1944,6 +2026,49 @@ mod tests {
         load_index(&state, &cache, |body| Some(String::from_utf8_lossy(body).into_owned())).await.unwrap();
         fetch_to_blob(&state, &base.join("file").unwrap(), None, bearer.credentials(&base, &base.join("file").unwrap())).await.unwrap();
         assert_eq!(*seen.lock().unwrap(), ["Bearer s3cret", "Bearer s3cret"]);
+    }
+
+    #[tokio::test]
+    async fn recent_versions_are_held_back_and_latest_moves_to_an_older_release() {
+        use std::time::{SystemTime, UNIX_EPOCH};
+        assert_eq!(iso_utc(UNIX_EPOCH), "1970-01-01T00:00:00.000Z");
+        assert_eq!(iso_utc(UNIX_EPOCH + Duration::from_millis(951_782_400_250)), "2000-02-29T00:00:00.250Z");
+        assert_eq!(iso_utc(UNIX_EPOCH + Duration::from_secs(1_798_761_599)), "2026-12-31T23:59:59.000Z");
+
+        let now = UNIX_EPOCH + Duration::from_secs(1_798_761_599); // 2026-12-31T23:59:59Z
+        let document = serde_json::json!({
+            "name": "demo",
+            "dist-tags": {"latest": "2.0.0", "next": "3.0.0-rc.1", "lts": "1.0.0"},
+            "versions": {"1.0.0": {}, "1.1.0": {}, "1.2.0-beta": {}, "2.0.0": {}, "3.0.0-rc.1": {}, "9.9.9": {}},
+            "time": {
+                "created": "2020-01-01T00:00:00.000Z", "modified": "2026-12-31T00:00:00.000Z",
+                "1.0.0": "2020-01-01T00:00:00.000Z", "1.1.0": "2026-12-01T00:00:00.000Z",
+                "1.2.0-beta": "2026-12-20T00:00:00.000Z", "2.0.0": "2026-12-30T00:00:00.000Z",
+                "3.0.0-rc.1": "2026-12-31T00:00:00.000Z"
+            }
+        });
+        let held: Value = serde_json::from_str(&hold_back_recent(&document.to_string(), Duration::from_secs(7 * 86_400), now).unwrap()).unwrap();
+        let versions: Vec<&String> = held["versions"].as_object().unwrap().keys().collect();
+        assert_eq!(versions, ["1.0.0", "1.1.0", "1.2.0-beta"], "recent versions and 9.9.9 (no publish time) are hidden");
+        assert_eq!(held["dist-tags"], serde_json::json!({"latest": "1.1.0", "lts": "1.0.0"}), "latest skips the newer prerelease");
+        assert!(held["time"].get("2.0.0").is_none() && held["time"]["created"].is_string());
+
+        // Through the proxy: the full document is used whatever the client asked for.
+        let (_dir, state) = crate::testing::app_state(true).await;
+        crate::testing::insert_repository(&state, "p", "npmjs", "npm", "proxy", &serde_json::json!({
+            "upstream": {"url": "https://127.0.0.1:1/"}, "min_release_age_days": 7
+        })).await;
+        let mut document = document;
+        document["time"]["9.9.9"] = Value::String(iso_utc(SystemTime::now()));
+        document["time"]["2.0.0"] = Value::String("2021-01-01T00:00:00.000Z".to_owned());
+        sqlx::query("INSERT INTO npm_package_cache(repository_id, package_name, variant, metadata_json, expires_at) VALUES ('p', 'demo', 'full', $1, strftime('%Y-%m-%dT%H:%M:%fZ','now','+1 hour'))")
+            .bind(document.to_string()).execute(&state.db).await.unwrap();
+        let request = Request::builder().uri("/npm/npmjs/demo").header(header::ACCEPT, "application/vnd.npm.install-v1+json").body(Body::empty()).unwrap();
+        let answer = tower::ServiceExt::oneshot(router().with_state(state), request).await.unwrap();
+        assert_eq!(answer.status(), StatusCode::OK);
+        let body: Value = serde_json::from_slice(&http_body_util::BodyExt::collect(answer.into_body()).await.unwrap().to_bytes()).unwrap();
+        assert!(body["versions"].get("9.9.9").is_none() && body["versions"].get("2.0.0").is_some());
+        assert_eq!(body["dist-tags"]["latest"], "2.0.0");
     }
 
     #[tokio::test]

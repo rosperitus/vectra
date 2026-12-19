@@ -246,7 +246,7 @@ pub(crate) async fn insert_repository(
     validate_format(&input.format)?;
     validate_reserved(name, &input.format)?;
     validate_kind(&input.kind)?;
-    validate_config(&input.config, &input.kind, state.config.allow_private_upstreams).map_err(unprocessable)?;
+    validate_config(&input.config, &input.format, &input.kind, state.config.allow_private_upstreams).map_err(unprocessable)?;
     validate_group(state, None, &input.format, &input.kind, &input.config).await?;
 
     let id = uuid::Uuid::new_v4().to_string();
@@ -335,7 +335,7 @@ async fn apply_update(
         Some(value) => value,
         None => serde_json::from_str(&existing.config).unwrap_or_else(|_| empty_config()),
     };
-    validate_config(&config, &kind, state.config.allow_private_upstreams).map_err(unprocessable)?;
+    validate_config(&config, &format, &kind, state.config.allow_private_upstreams).map_err(unprocessable)?;
     validate_group(state, Some(&existing.id), &format, &kind, &config).await?;
     let config = serde_json::to_string(&config)
         .map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "config serialization failed"))?;
@@ -738,10 +738,18 @@ fn validate_kind(kind: &str) -> Result<(), ApiError> {
     )))
 }
 
-fn validate_config(config: &Value, kind: &str, allow_private_upstreams: bool) -> Result<(), String> {
+fn validate_config(config: &Value, format: &str, kind: &str, allow_private_upstreams: bool) -> Result<(), String> {
     let Value::Object(object) = config else {
         return Err("config must be a JSON object".to_owned());
     };
+    if let Some(days) = object.get("min_release_age_days") {
+        if format != "npm" || kind != "proxy" {
+            return Err("min_release_age_days is only valid for npm proxy repositories".to_owned());
+        }
+        if !days.as_u64().is_some_and(|days| (1..=365).contains(&days)) {
+            return Err("min_release_age_days must be an integer from 1 to 365".to_owned());
+        }
+    }
     if let Some(exclude) = object.get("exclude") {
         if kind != "proxy" {
             return Err("exclude is only valid for proxy repositories".to_owned());
@@ -1137,6 +1145,8 @@ mod tests {
             (json!({"name": "x", "format": "npm", "kind": "proxy", "config": {"exclude": "@acme/*"}}), StatusCode::UNPROCESSABLE_ENTITY),
             (json!({"name": "x", "format": "npm", "kind": "proxy", "config": {"exclude": [""]}}), StatusCode::UNPROCESSABLE_ENTITY),
             (json!({"name": "x", "format": "npm", "kind": "hosted", "config": {"exclude": ["@acme/*"]}}), StatusCode::UNPROCESSABLE_ENTITY),
+            (json!({"name": "x", "format": "npm", "kind": "proxy", "config": {"min_release_age_days": 0}}), StatusCode::UNPROCESSABLE_ENTITY),
+            (json!({"name": "x", "format": "pypi", "kind": "proxy", "config": {"min_release_age_days": 3}}), StatusCode::UNPROCESSABLE_ENTITY),
         ];
 
         for (payload, expected) in cases {
@@ -1144,7 +1154,7 @@ mod tests {
             assert_eq!(status, expected, "payload: {payload}, body: {body}");
         }
 
-        let valid = json!({"name": "npmjs", "format": "npm", "kind": "proxy", "config": {"exclude": ["@acme/*"]}});
+        let valid = json!({"name": "npmjs", "format": "npm", "kind": "proxy", "config": {"exclude": ["@acme/*"], "min_release_age_days": 3}});
         let (status, _) = send(&app, Method::POST, "/repositories", Some(valid.clone())).await;
         assert_eq!(status, StatusCode::CREATED);
         let (status, body) = send(&app, Method::POST, "/repositories", Some(valid)).await;
