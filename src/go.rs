@@ -32,7 +32,7 @@ use crate::{
     cache::{CacheConfig, CachePolicy},
     data_plane::{
         blob_response, document_response, fetch_to_blob, find_named, find_single_proxy, load_index, read_sources,
-        response, IndexCache, RepositoryRecord,
+        response, IndexCache, ProxyRules, RepositoryRecord,
     },
     net::ensure_allowed_host,
     observability::{record_cache, CacheResult},
@@ -64,6 +64,7 @@ struct UpstreamConfig {
 struct Settings {
     upstream: reqwest::Url,
     cache: CachePolicy,
+    rules: ProxyRules,
 }
 
 #[derive(FromRow)]
@@ -187,6 +188,16 @@ async fn serve_proxy(
             return response(StatusCode::BAD_GATEWAY, "invalid Go repository configuration");
         }
     };
+    // A checksum lookup names the module too; tiles do not.
+    let module = route.module().or_else(|| match route {
+        Route::Sumdb(path, _) => path.split_once("/lookup/").and_then(|(_, rest)| rest.rsplit_once('@')).map(|(module, _)| module),
+        _ => None,
+    });
+    if let Some(module) = module.and_then(unescape)
+        && settings.rules.excludes(&module, |name| name.to_ascii_lowercase())
+    {
+        return response(StatusCode::NOT_FOUND, "not found");
+    }
     let (path, content_type) = (route.path(), route.content_type());
     if path.ends_with("/supported") {
         // A question to the proxy, not the checksum database: yes.
@@ -439,7 +450,7 @@ fn parse_settings(config: &str, allow_private_upstreams: bool) -> Result<Setting
         let path = format!("{}/", upstream.path());
         upstream.set_path(&path);
     }
-    Ok(Settings { upstream, cache: CachePolicy::from_config(&parsed.cache) })
+    Ok(Settings { upstream, cache: CachePolicy::from_config(&parsed.cache), rules: ProxyRules::from_config(config)? })
 }
 
 /// An escaped module path: lowercase letters only (uppercase is `!x`), and no

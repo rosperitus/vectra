@@ -25,7 +25,7 @@ use crate::{
     cache::{CacheConfig, CachePolicy},
     data_plane::{
         blob_response, document_response, fetch_to_blob, find_named, find_single_proxy, load_index, read_sources,
-        request_base, response, IndexCache, RepositoryRecord,
+        request_base, response, IndexCache, ProxyRules, RepositoryRecord,
     },
     net::ensure_allowed_host,
     observability::{record_cache, CacheResult},
@@ -55,6 +55,7 @@ struct Settings {
     /// Upstream `dl` template, with or without `{crate}`-style markers.
     download: String,
     cache: CachePolicy,
+    rules: ProxyRules,
 }
 
 #[derive(FromRow)]
@@ -364,6 +365,9 @@ async fn group_download(
 async fn load_crate_index(
     state: &AppState, repo: &RepositoryRecord, settings: &Settings, name: &str,
 ) -> Result<String, StatusCode> {
+    if settings.rules.excludes(name, cargo_canonical) {
+        return Err(StatusCode::NOT_FOUND);
+    }
     let url = settings.index.join(&index_path(name)).map_err(|_| StatusCode::BAD_REQUEST)?;
     let cache = IndexCache {
         format: "cargo",
@@ -389,6 +393,9 @@ async fn load_crate_index(
 async fn serve_crate(
     state: &AppState, repo: &RepositoryRecord, settings: &Settings, name: &str, version: &str, method: &Method,
 ) -> Response<Body> {
+    if settings.rules.excludes(name, cargo_canonical) {
+        return response(StatusCode::NOT_FOUND, "crate not found");
+    }
     let lock = state.cache_lock(&format!("cargo:crate:{}:{name}:{version}", repo.id));
     let _guard = lock.lock().await;
     let cached = sqlx::query_as::<_, CachedCrate>(
@@ -460,7 +467,7 @@ fn parse_settings(config: &str, allow_private_upstreams: bool) -> Result<Setting
         None => return Err("upstream.download_url is required for registries other than crates.io".into()),
     };
     https_url(template_origin(&download), allow_private_upstreams)?;
-    Ok(Settings { index, download, cache: CachePolicy::from_config(&parsed.cache) })
+    Ok(Settings { index, download, cache: CachePolicy::from_config(&parsed.cache), rules: ProxyRules::from_config(config)? })
 }
 
 fn https_url(raw: &str, allow_private_upstreams: bool) -> Result<reqwest::Url, String> {
@@ -534,6 +541,12 @@ pub(crate) fn valid_crate_name(name: &str) -> bool {
     (1..=64).contains(&name.len())
         && name.starts_with(|c: char| c.is_ascii_alphabetic())
         && name.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+}
+
+/// Crate names compare case-insensitively with `-` and `_` the same, as
+/// crates.io treats them.
+fn cargo_canonical(name: &str) -> String {
+    name.to_ascii_lowercase().replace('_', "-")
 }
 
 pub(crate) fn valid_version(version: &str) -> bool {

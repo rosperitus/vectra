@@ -23,7 +23,7 @@ use crate::{
     cache::{CacheConfig, CachePolicy},
     data_plane::{
         blob_response, document_response, fetch_to_blob, find_named, find_single_proxy, read_sources,
-        request_base, response, IndexCache, RepositoryRecord,
+        request_base, response, IndexCache, ProxyRules, RepositoryRecord,
     },
     net::ensure_allowed_host,
     observability::{record_cache, CacheResult},
@@ -58,6 +58,7 @@ struct Settings {
     /// Extra hosts files may be downloaded from, besides the index host.
     file_hosts: Vec<String>,
     cache: CachePolicy,
+    rules: ProxyRules,
 }
 
 #[derive(FromRow)]
@@ -256,6 +257,9 @@ async fn serve_file(
     state: &AppState, repo: &RepositoryRecord, settings: &Settings, project: &str, filename: &str,
     method: &Method,
 ) -> Response<Body> {
+    if settings.rules.excludes(project, normalize) {
+        return response(StatusCode::NOT_FOUND, "file not found");
+    }
     let lock = state.cache_lock(&format!("pypi:file:{}:{project}:{filename}", repo.id));
     let _guard = lock.lock().await;
     let cached = sqlx::query_as::<_, CachedFile>(
@@ -461,6 +465,9 @@ fn database_failure(error: sqlx::Error) -> Response<Body> {
 async fn load_project(
     state: &AppState, repo: &RepositoryRecord, settings: &Settings, project: &str,
 ) -> Result<(String, std::time::Duration), StatusCode> {
+    if settings.rules.excludes(project, normalize) {
+        return Err(StatusCode::NOT_FOUND);
+    }
     let url = settings.index.join(&format!("{project}/")).map_err(|_| StatusCode::BAD_REQUEST)?;
     let cache = IndexCache {
         format: "pypi",
@@ -502,7 +509,7 @@ fn parse_settings(config: &str, allow_private_upstreams: bool) -> Result<Setting
     for file_host in &file_hosts {
         ensure_allowed_host(file_host, allow_private_upstreams)?;
     }
-    Ok(Settings { index, file_hosts, cache: CachePolicy::from_config(&parsed.cache) })
+    Ok(Settings { index, file_hosts, cache: CachePolicy::from_config(&parsed.cache), rules: ProxyRules::from_config(config)? })
 }
 
 /// Files may come from the index host and port, or from a listed file host

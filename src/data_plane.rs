@@ -79,6 +79,65 @@ impl MetadataVariant {
 struct RepositorySettings {
     upstream: reqwest::Url,
     cache: CachePolicy,
+    rules: ProxyRules,
+}
+
+/// What every proxy repository may add to its config, whatever its format.
+/// `exclude` lists name patterns that are never asked upstream: the proxy
+/// answers `404` for them, so a private scope or prefix cannot be filled from a
+/// public registry before its first hosted publish (dependency confusion).
+#[derive(Clone, Debug, Default)]
+pub(crate) struct ProxyRules {
+    exclude: Vec<String>,
+}
+
+impl ProxyRules {
+    pub(crate) fn from_config(config: &str) -> Result<Self, String> {
+        #[derive(Deserialize)]
+        struct Raw {
+            #[serde(default)]
+            exclude: Vec<String>,
+        }
+        let raw: Raw = serde_json::from_str(config).map_err(|error| error.to_string())?;
+        Ok(Self { exclude: raw.exclude })
+    }
+
+    /// Whether `name` matches an `exclude` pattern once both are in the
+    /// format's `canonical` spelling (which must leave `*` alone).
+    pub(crate) fn excludes(&self, name: &str, canonical: fn(&str) -> String) -> bool {
+        let name = canonical(name);
+        self.exclude.iter().any(|pattern| glob_match(&canonical(pattern), &name))
+    }
+}
+
+/// `*` matches any run of characters, `/` included; everything else matches
+/// itself.
+pub(crate) fn glob_match(pattern: &str, text: &str) -> bool {
+    let (pattern, text) = (pattern.as_bytes(), text.as_bytes());
+    let (mut p, mut t) = (0, 0);
+    // Where the last `*` was and the text position it currently covers up to.
+    let mut star: Option<(usize, usize)> = None;
+    while t < text.len() {
+        if p < pattern.len() && pattern[p] == b'*' {
+            star = Some((p, t));
+            p += 1;
+        } else if p < pattern.len() && pattern[p] == text[t] {
+            p += 1;
+            t += 1;
+        } else if let Some((star_p, star_t)) = star {
+            p = star_p + 1;
+            t = star_t + 1;
+            star = Some((star_p, star_t + 1));
+        } else {
+            return false;
+        }
+    }
+    pattern[p..].iter().all(|&b| b == b'*')
+}
+
+/// npm names compare case-insensitively (old packages have uppercase letters).
+fn npm_canonical(name: &str) -> String {
+    name.to_ascii_lowercase()
 }
 
 #[derive(Clone, Debug, FromRow)]
@@ -254,6 +313,15 @@ async fn npm_dispatch(
                 return response(StatusCode::BAD_GATEWAY, "invalid npm repository configuration");
             }
         }
+    }
+    // A proxy that excludes the name acts as if it did not have the package.
+    proxies.retain(|(_, settings)| !settings.rules.excludes(&package_name, npm_canonical));
+    let sources: Vec<RepositoryRecord> = sources
+        .into_iter()
+        .filter(|source| source.kind != "proxy" || proxies.iter().any(|(kept, _)| kept.id == source.id))
+        .collect();
+    if sources.is_empty() {
+        return response(StatusCode::NOT_FOUND, "package not found");
     }
 
     if let Some(tarball_tail) = tail.strip_prefix("/-/") {
@@ -719,7 +787,7 @@ fn parse_settings(config: &str, allow_private_upstreams: bool) -> Result<Reposit
     }
     let host = url.host_str().ok_or_else(|| "upstream must include a host".to_owned())?;
     ensure_allowed_host(host, allow_private_upstreams)?;
-    Ok(RepositorySettings { upstream: url, cache: CachePolicy::from_config(&parsed.cache) })
+    Ok(RepositorySettings { upstream: url, cache: CachePolicy::from_config(&parsed.cache), rules: ProxyRules::from_config(config)? })
 }
 
 async fn load_metadata(
@@ -1614,6 +1682,58 @@ mod tests {
             let body = response.into_body().collect().await.unwrap().to_bytes();
             assert_eq!(&body[..], expected, "{name}");
         }
+    }
+
+    #[test]
+    fn glob_patterns_match_whole_names() {
+        assert!(glob_match("@company/*", "@company/ui"));
+        assert!(glob_match("*", ""));
+        assert!(glob_match("acme-*-sdk", "acme-pay-sdk"));
+        assert!(glob_match("github.com/acme/*", "github.com/acme/tools/cmd"));
+        assert!(glob_match("a*b*c", "aXbYbZc"));
+        assert!(!glob_match("@company/*", "@company"));
+        assert!(!glob_match("acme", "acme-extra"), "a pattern without * is an exact name");
+        assert!(!glob_match("*-sdk", "acme-sdk-v2"));
+    }
+
+    #[tokio::test]
+    async fn excluded_names_are_never_asked_upstream_in_any_format() {
+        use std::sync::atomic::Ordering;
+        use tower::ServiceExt;
+        let (port, connections) = crate::testing::counting_upstream(Duration::ZERO);
+        let (_dir, state) = crate::testing::app_state(true).await;
+        let upstream = format!("https://127.0.0.1:{port}/");
+        for (id, format, exclude) in [
+            ("n", "npm", serde_json::json!(["@Acme/*"])),
+            ("p", "pypi", serde_json::json!(["acme_*"])),
+            ("c", "cargo", serde_json::json!(["acme_*"])),
+            ("g", "go", serde_json::json!(["github.com/acme/*"])),
+        ] {
+            let config = serde_json::json!({"upstream": {"url": upstream, "download_url": upstream}, "exclude": exclude});
+            crate::testing::insert_repository(&state, id, &format!("{format}-proxy"), format, "proxy", &config).await;
+        }
+        // A cached document must not leak either: the check comes before the cache.
+        sqlx::query("INSERT INTO npm_package_cache(repository_id, package_name, variant, metadata_json, expires_at) VALUES ('n', $1, 'default', '{}', strftime('%Y-%m-%dT%H:%M:%fZ','now','+1 hour'))")
+            .bind("@acme/ui").execute(&state.db).await.unwrap();
+        sqlx::query("INSERT INTO npm_package_cache(repository_id, package_name, variant, metadata_json, expires_at) VALUES ('n', 'left-pad', 'default', '{\"name\":\"left-pad\"}', strftime('%Y-%m-%dT%H:%M:%fZ','now','+1 hour'))")
+            .execute(&state.db).await.unwrap();
+        let app = router().with_state(state.clone());
+        let get = |uri: &str| Request::builder().uri(uri).body(Body::empty()).unwrap();
+        for uri in [
+            "/npm/npm-proxy/@acme%2fui",
+            "/npm/npm-proxy/@acme%2fui/-/ui-1.0.0.tgz",
+            "/pypi/pypi-proxy/simple/acme-tools/",
+            "/pypi/pypi-proxy/files/acme-tools/acme_tools-1.0-py3-none-any.whl",
+            "/cargo/cargo-proxy/index/ac/me/acme-core",
+            "/cargo/cargo-proxy/api/v1/crates/Acme-Core/1.0.0/download",
+            "/go/go-proxy/github.com/acme/tools/@v/list",
+            "/go/go-proxy/github.com/!acme/tools/@v/v1.0.0.zip",
+            "/go/go-proxy/sumdb/sum.golang.org/lookup/github.com/acme/tools@v1.0.0",
+        ] {
+            assert_eq!(app.clone().oneshot(get(uri)).await.unwrap().status(), StatusCode::NOT_FOUND, "{uri}");
+        }
+        assert_eq!(connections.load(Ordering::SeqCst), 0, "an excluded name was asked upstream");
+        assert_eq!(app.oneshot(get("/npm/npm-proxy/left-pad")).await.unwrap().status(), StatusCode::OK, "other names still pass");
     }
 
     #[tokio::test]

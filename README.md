@@ -158,6 +158,28 @@ Address a group by name, exactly like any other repository:
 `/go/<group>/...`.
 Tarball, file, `dl` and `api` links stay below that prefix.
 
+### Names a proxy never fetches
+
+A group stops a public package from shadowing a private one only once the
+private name exists in a hosted member. Until the first publish, a request for
+`@company/ui` would go to the public registry, where anyone can register it
+(dependency confusion). `config.exclude` on a proxy closes that gap:
+
+```json
+{"name": "npmjs", "format": "npm", "kind": "proxy", "config": {"exclude": ["@company/*", "company-*"]}}
+```
+
+- A name matching a pattern is answered `404` by that proxy without asking the
+  upstream or serving what it cached earlier; a group passes over it and serves
+  hosted members only.
+- `*` matches any run of characters, `/` included; any other character matches
+  itself. Matching ignores ASCII case. PyPI names are compared in normalized
+  form (`acme_tools` and `acme-tools` are the same), Cargo names treat `-` and
+  `_` alike, Go module paths are compared unescaped (`github.com/company/*`),
+  and Go checksum lookups for those modules are refused too.
+- Only proxy repositories accept `exclude`: up to 256 patterns of 1–256
+  characters.
+
 ## Authentication and API tokens
 
 Authentication is disabled until a credential exists: when

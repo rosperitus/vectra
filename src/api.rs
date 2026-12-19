@@ -15,6 +15,8 @@ const REPOSITORY_KINDS: [&str; 3] = ["proxy", "hosted", "group"];
 /// A group fans a read out to its members; more would make one request fan out
 /// unboundedly.
 const MAX_GROUP_MEMBERS: usize = 32;
+/// Every proxied name is matched against each pattern.
+const MAX_EXCLUDE_PATTERNS: usize = 256;
 
 #[derive(Serialize)]
 pub struct HealthResponse {
@@ -244,7 +246,7 @@ pub(crate) async fn insert_repository(
     validate_format(&input.format)?;
     validate_reserved(name, &input.format)?;
     validate_kind(&input.kind)?;
-    validate_config(&input.config, state.config.allow_private_upstreams).map_err(unprocessable)?;
+    validate_config(&input.config, &input.kind, state.config.allow_private_upstreams).map_err(unprocessable)?;
     validate_group(state, None, &input.format, &input.kind, &input.config).await?;
 
     let id = uuid::Uuid::new_v4().to_string();
@@ -333,7 +335,7 @@ async fn apply_update(
         Some(value) => value,
         None => serde_json::from_str(&existing.config).unwrap_or_else(|_| empty_config()),
     };
-    validate_config(&config, state.config.allow_private_upstreams).map_err(unprocessable)?;
+    validate_config(&config, &kind, state.config.allow_private_upstreams).map_err(unprocessable)?;
     validate_group(state, Some(&existing.id), &format, &kind, &config).await?;
     let config = serde_json::to_string(&config)
         .map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "config serialization failed"))?;
@@ -736,10 +738,24 @@ fn validate_kind(kind: &str) -> Result<(), ApiError> {
     )))
 }
 
-fn validate_config(config: &Value, allow_private_upstreams: bool) -> Result<(), String> {
+fn validate_config(config: &Value, kind: &str, allow_private_upstreams: bool) -> Result<(), String> {
     let Value::Object(object) = config else {
         return Err("config must be a JSON object".to_owned());
     };
+    if let Some(exclude) = object.get("exclude") {
+        if kind != "proxy" {
+            return Err("exclude is only valid for proxy repositories".to_owned());
+        }
+        let Value::Array(patterns) = exclude else {
+            return Err("exclude must be an array of name patterns".to_owned());
+        };
+        if patterns.len() > MAX_EXCLUDE_PATTERNS {
+            return Err(format!("exclude may list at most {MAX_EXCLUDE_PATTERNS} patterns"));
+        }
+        if !patterns.iter().all(|p| p.as_str().is_some_and(|p| (1..=256).contains(&p.len()))) {
+            return Err("exclude entries must be name patterns of 1 to 256 characters".to_owned());
+        }
+    }
     if let Some(upstream) = object.get("upstream") {
         let Value::Object(upstream) = upstream else {
             return Err("upstream must be a JSON object".to_owned());
@@ -1112,6 +1128,9 @@ mod tests {
                        "config": {"cache": {"stale_on_error": "yes"}}}),
                 StatusCode::UNPROCESSABLE_ENTITY,
             ),
+            (json!({"name": "x", "format": "npm", "kind": "proxy", "config": {"exclude": "@acme/*"}}), StatusCode::UNPROCESSABLE_ENTITY),
+            (json!({"name": "x", "format": "npm", "kind": "proxy", "config": {"exclude": [""]}}), StatusCode::UNPROCESSABLE_ENTITY),
+            (json!({"name": "x", "format": "npm", "kind": "hosted", "config": {"exclude": ["@acme/*"]}}), StatusCode::UNPROCESSABLE_ENTITY),
         ];
 
         for (payload, expected) in cases {
@@ -1119,7 +1138,7 @@ mod tests {
             assert_eq!(status, expected, "payload: {payload}, body: {body}");
         }
 
-        let valid = json!({"name": "npmjs", "format": "npm", "kind": "proxy"});
+        let valid = json!({"name": "npmjs", "format": "npm", "kind": "proxy", "config": {"exclude": ["@acme/*"]}});
         let (status, _) = send(&app, Method::POST, "/repositories", Some(valid.clone())).await;
         assert_eq!(status, StatusCode::CREATED);
         let (status, body) = send(&app, Method::POST, "/repositories", Some(valid)).await;
