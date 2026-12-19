@@ -52,8 +52,9 @@ struct UpstreamConfig {
 #[derive(Debug)]
 struct Settings {
     index: reqwest::Url,
-    /// Upstream `dl` template, with or without `{crate}`-style markers.
-    download: String,
+    /// Upstream `dl` template, with or without `{crate}`-style markers;
+    /// `None` reads it from the upstream `config.json`.
+    download: Option<String>,
     cache: CachePolicy,
     rules: ProxyRules,
 }
@@ -391,6 +392,36 @@ async fn load_crate_index(
     .await
 }
 
+/// The `dl` template from the upstream's own `config.json`, cached like an
+/// index file (crate names cannot contain `.`, so the key cannot collide). It
+/// must be an HTTPS URL on an allowed host; credentials still go only to the
+/// index origin.
+async fn upstream_download_template(
+    state: &AppState, repo: &RepositoryRecord, settings: &Settings,
+) -> Result<String, StatusCode> {
+    let url = settings.index.join("config.json").map_err(|_| StatusCode::BAD_GATEWAY)?;
+    let cache = IndexCache {
+        format: "cargo",
+        table: "cargo_index_cache",
+        key_column: "name",
+        repository_id: repo.id.clone(),
+        key: "config.json".to_owned(),
+        auth: settings.rules.credentials(&settings.index, &url),
+        url,
+        accept: None,
+        policy: settings.cache,
+    };
+    let allow_private = state.config.allow_private_upstreams;
+    let config = load_index(state, &cache, move |body| {
+        let config: Value = serde_json::from_slice(body).ok()?;
+        let dl = config["dl"].as_str()?;
+        https_url(template_origin(dl), allow_private).ok()?;
+        Some(dl.to_owned())
+    })
+    .await?;
+    Ok(config)
+}
+
 async fn serve_crate(
     state: &AppState, repo: &RepositoryRecord, settings: &Settings, name: &str, version: &str, method: &Method,
 ) -> Response<Body> {
@@ -418,10 +449,17 @@ async fn serve_crate(
     let Some((published_name, checksum)) = find_version(&index, version) else {
         return response(StatusCode::NOT_FOUND, "version not found in the crate index");
     };
-    let Some(target) = download_url(&settings.download, &published_name, version, &checksum) else {
+    let template = match &settings.download {
+        Some(template) => template.clone(),
+        None => match upstream_download_template(state, repo, settings).await {
+            Ok(template) => template,
+            Err(status) => return response(status, "the upstream config.json has no usable dl"),
+        },
+    };
+    let Some(target) = download_url(&template, &published_name, version, &checksum) else {
         return response(StatusCode::BAD_GATEWAY, "invalid upstream download URL");
     };
-    if !download_allowed(&settings.download, &target) {
+    if !download_allowed(&template, &target) {
         return response(StatusCode::BAD_GATEWAY, "upstream download host is not allowed");
     }
 
@@ -461,13 +499,14 @@ fn parse_settings(config: &str, allow_private_upstreams: bool) -> Result<Setting
         let path = format!("{}/", index.path());
         index.set_path(&path);
     }
-    // ponytail: the upstream `config.json` is not read; registries other than crates.io must set download_url.
     let download = match download {
-        Some(download) => download,
-        None if index.host_str() == Some("index.crates.io") => CRATES_IO_DOWNLOADS.to_owned(),
-        None => return Err("upstream.download_url is required for registries other than crates.io".into()),
+        Some(download) => Some(download),
+        None if index.host_str() == Some("index.crates.io") => Some(CRATES_IO_DOWNLOADS.to_owned()),
+        None => None,
     };
-    https_url(template_origin(&download), allow_private_upstreams)?;
+    if let Some(download) = &download {
+        https_url(template_origin(download), allow_private_upstreams)?;
+    }
     Ok(Settings { index, download, cache: CachePolicy::from_config(&parsed.cache), rules: ProxyRules::from_config(config)? })
 }
 
@@ -611,10 +650,10 @@ mod tests {
     }
 
     #[test]
-    fn settings_default_to_crates_io_and_require_a_download_url_elsewhere() {
+    fn settings_default_to_crates_io_and_read_dl_from_other_registries() {
         let settings = parse_settings("{}", false).unwrap();
         assert_eq!(settings.index.as_str(), DEFAULT_INDEX);
-        assert_eq!(settings.download, CRATES_IO_DOWNLOADS);
+        assert_eq!(settings.download.as_deref(), Some(CRATES_IO_DOWNLOADS));
 
         let mirror = parse_settings(
             r#"{"upstream":{"url":"sparse+https://cargo.example/index","download_url":"https://cargo.example/dl"}}"#,
@@ -622,8 +661,35 @@ mod tests {
         )
         .unwrap();
         assert_eq!(mirror.index.as_str(), "https://cargo.example/index/");
-        assert!(parse_settings(r#"{"upstream":{"url":"https://cargo.example/index/"}}"#, false).is_err());
+        let read_from_upstream = parse_settings(r#"{"upstream":{"url":"https://cargo.example/index/"}}"#, false).unwrap();
+        assert!(read_from_upstream.download.is_none(), "other registries without download_url use their config.json");
         assert!(parse_settings(r#"{"upstream":{"url":"http://index.crates.io/"}}"#, false).is_err());
+    }
+
+    #[tokio::test]
+    async fn downloads_follow_the_dl_of_the_upstream_config() {
+        use axum::{body::Body, http::Request};
+        use std::sync::atomic::Ordering;
+        use tower::ServiceExt;
+        let (index_port, index_connections) = crate::testing::counting_upstream(std::time::Duration::ZERO);
+        let (dl_port, dl_connections) = crate::testing::counting_upstream(std::time::Duration::ZERO);
+        let (_dir, state) = crate::testing::app_state(true).await;
+        crate::testing::insert_repository(
+            &state, "c", "other", "cargo", "proxy", &json!({"upstream": {"url": format!("https://127.0.0.1:{index_port}/index/")}}),
+        ).await;
+        let entry = json!({"name": "demo", "vers": "1.0.0", "deps": [], "cksum": "00".repeat(32), "features": {}, "yanked": false});
+        for (key, document) in [
+            ("config.json", format!("https://127.0.0.1:{dl_port}/crates/{{crate}}/{{version}}")),
+            ("demo", entry.to_string()),
+        ] {
+            sqlx::query("INSERT INTO cargo_index_cache (repository_id, name, document_json, expires_at) VALUES ('c', $1, $2, strftime('%Y-%m-%dT%H:%M:%fZ','now','+1 hour'))")
+                .bind(key).bind(document).execute(&state.db).await.unwrap();
+        }
+        let app = crate::data_plane::router().with_state(state);
+        let request = Request::builder().uri("/cargo/other/api/v1/crates/demo/1.0.0/download").body(Body::empty()).unwrap();
+        assert_eq!(app.oneshot(request).await.unwrap().status(), StatusCode::BAD_GATEWAY, "the dl host hangs up here");
+        assert!(dl_connections.load(Ordering::SeqCst) > 0, "the download went to the dl of config.json");
+        assert_eq!(index_connections.load(Ordering::SeqCst), 0, "config.json and the index came from the cache");
     }
 
     #[test]

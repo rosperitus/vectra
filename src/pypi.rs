@@ -33,10 +33,7 @@ use crate::{
 const JSON_TYPE: &str = "application/vnd.pypi.simple.v1+json";
 const HTML_TYPE: &str = "application/vnd.pypi.simple.v1+html";
 const DEFAULT_INDEX: &str = "https://pypi.org/simple/";
-/// Keys that send clients to PEP 658 metadata files. Those files are not
-/// proxied, so the keys are dropped and clients read metadata from the
-/// distribution itself.
-// ponytail: no PEP 658 proxying; serve `<file>.metadata` when resolver speed on large graphs matters.
+/// Names a file's PEP 658 metadata declaration has had (PEP 714 renamed it).
 const METADATA_KEYS: [&str; 3] = ["core-metadata", "dist-info-metadata", "data-dist-info-metadata"];
 
 #[derive(Debug, Deserialize)]
@@ -528,14 +525,36 @@ fn file_url_allowed(settings: &Settings, target: &reqwest::Url) -> bool {
 
 /// Upstream URL (resolved against the project page, as PEP 691 allows relative
 /// URLs) and published SHA-256 of `filename`.
+/// The upstream URL and SHA-256 of `filename`. `<file>.metadata` is the PEP
+/// 658 metadata of a listed file that declares one, next to it upstream.
 fn find_file(document: &Value, page: &reqwest::Url, filename: &str) -> Option<(reqwest::Url, Option<String>)> {
-    let file = document["files"]
-        .as_array()?
-        .iter()
-        .find(|file| file["filename"].as_str() == Some(filename))?;
-    let url = page.join(file["url"].as_str()?).ok()?;
-    let sha256 = file["hashes"]["sha256"].as_str().map(str::to_owned);
-    Some((url, sha256))
+    let files = document["files"].as_array()?;
+    let listed = |name: &str| files.iter().find(|file| file["filename"].as_str() == Some(name));
+    if let Some(file) = listed(filename) {
+        let url = page.join(file["url"].as_str()?).ok()?;
+        return Some((url, file["hashes"]["sha256"].as_str().map(str::to_owned)));
+    }
+    let file = listed(filename.strip_suffix(".metadata")?)?;
+    let declared = core_metadata(file)?;
+    let mut url = page.join(file["url"].as_str()?).ok()?;
+    url.set_fragment(None);
+    let path = format!("{}.metadata", url.path());
+    url.set_path(&path);
+    Some((url, declared["sha256"].as_str().map(str::to_owned)))
+}
+
+/// A file's PEP 658 metadata declaration under any of its names (PEP 714
+/// renamed it): `true` or `{"sha256": ...}`; `None` when absent or `false`.
+fn core_metadata(file: &Value) -> Option<Value> {
+    let declared = METADATA_KEYS.iter().find_map(|key| file.get(*key))?;
+    match declared {
+        Value::Bool(true) => Some(Value::Bool(true)),
+        Value::Object(hashes) => {
+            let sha256 = hashes.get("sha256").and_then(Value::as_str).filter(|h| h.len() == 64 && h.bytes().all(|b| b.is_ascii_hexdigit()));
+            Some(sha256.map_or(Value::Bool(true), |sha256| serde_json::json!({"sha256": sha256})))
+        }
+        _ => None,
+    }
 }
 
 /// The document's file entries as clients should see them: URLs point at
@@ -546,9 +565,15 @@ fn client_files(document: &Value, project: &str, files_url: &str) -> Vec<Value> 
         .iter()
         .filter_map(|file| {
             let filename = file["filename"].as_str().filter(|name| valid_filename(name))?;
+            let declared = core_metadata(&Value::Object(file.as_object()?.clone()));
             let mut file = file.as_object()?.clone();
             for key in METADATA_KEYS {
                 file.remove(key);
+            }
+            // Both names, as PEP 714 asks of servers while older pip reads the old one.
+            if let Some(declared) = declared {
+                file.insert("core-metadata".to_owned(), declared.clone());
+                file.insert("dist-info-metadata".to_owned(), declared);
             }
             file.insert("url".to_owned(), Value::String(format!("{files_url}/files/{project}/{filename}")));
             Some(Value::Object(file))
@@ -574,6 +599,16 @@ fn render_html(project: &str, files: &[Value]) -> String {
         let mut attributes = String::new();
         if let Some(requires) = file["requires-python"].as_str() {
             attributes.push_str(&format!(" data-requires-python=\"{}\"", escape(requires)));
+        }
+        match &file["core-metadata"] {
+            Value::Bool(true) => attributes.push_str(" data-core-metadata=\"true\" data-dist-info-metadata=\"true\""),
+            Value::Object(hashes) => {
+                if let Some(sha256) = hashes.get("sha256").and_then(Value::as_str) {
+                    let value = format!("sha256={}", escape(sha256));
+                    attributes.push_str(&format!(" data-core-metadata=\"{value}\" data-dist-info-metadata=\"{value}\""));
+                }
+            }
+            _ => {}
         }
         match &file["yanked"] {
             Value::Bool(true) => attributes.push_str(" data-yanked=\"\""),
@@ -700,7 +735,7 @@ mod tests {
             "name": "demo",
             "files": [
                 {"filename": "demo-1.0-py3-none-any.whl", "url": "../../packages/demo-1.0-py3-none-any.whl",
-                 "hashes": {"sha256": "ab12"}, "requires-python": ">=3.8", "core-metadata": {"sha256": "cd"},
+                 "hashes": {"sha256": "ab12"}, "requires-python": ">=3.8", "data-dist-info-metadata": {"sha256": "cd".repeat(32)},
                  "yanked": "broken build"},
                 {"filename": "demo-0.9.tar.gz", "url": "https://files.pythonhosted.org/demo-0.9.tar.gz",
                  "hashes": {}, "yanked": false},
@@ -710,12 +745,16 @@ mod tests {
         let files = client_files(&document, "demo", "http://vectra:8080/pypi");
         assert_eq!(files.len(), 2, "unsafe filenames are dropped");
         assert_eq!(files[0]["url"], "http://vectra:8080/pypi/files/demo/demo-1.0-py3-none-any.whl");
-        assert!(files[0].get("core-metadata").is_none());
+        let declared = json!({"sha256": "cd".repeat(32)});
+        assert_eq!(files[0]["core-metadata"], declared, "the PEP 658 declaration is kept under its current name");
+        assert_eq!(files[0]["dist-info-metadata"], declared, "and its old one");
+        assert!(files[0].get("data-dist-info-metadata").is_none() && files[1].get("core-metadata").is_none());
 
         let html = render_html("demo", &files);
-        assert!(html.contains(
-            r#"<a href="http://vectra:8080/pypi/files/demo/demo-1.0-py3-none-any.whl#sha256=ab12" data-requires-python="&gt;=3.8" data-yanked="broken build">"#
-        ), "{html}");
+        let digest = "cd".repeat(32);
+        assert!(html.contains(&format!(
+            r#"<a href="http://vectra:8080/pypi/files/demo/demo-1.0-py3-none-any.whl#sha256=ab12" data-requires-python="&gt;=3.8" data-core-metadata="sha256={digest}" data-dist-info-metadata="sha256={digest}" data-yanked="broken build">"#
+        )), "{html}");
         assert!(html.contains(r#"demo-0.9.tar.gz">demo-0.9.tar.gz</a>"#), "{html}");
 
         let page = reqwest::Url::parse("https://pypi.org/simple/demo/").unwrap();
@@ -723,6 +762,10 @@ mod tests {
         assert_eq!(url.as_str(), "https://pypi.org/packages/demo-1.0-py3-none-any.whl");
         assert_eq!(sha256.as_deref(), Some("ab12"));
         assert!(find_file(&document, &page, "missing.whl").is_none());
+        let (url, sha256) = find_file(&document, &page, "demo-1.0-py3-none-any.whl.metadata").unwrap();
+        assert_eq!(url.as_str(), "https://pypi.org/packages/demo-1.0-py3-none-any.whl.metadata");
+        assert_eq!(sha256, Some("cd".repeat(32)));
+        assert!(find_file(&document, &page, "demo-0.9.tar.gz.metadata").is_none(), "no declaration, no metadata file");
     }
 
     #[test]

@@ -1447,6 +1447,9 @@ async fn revalidate_index(
     Ok((document, fresh_for))
 }
 
+/// Registry APIs answer a download with one redirect to their CDN.
+const MAX_DOWNLOAD_REDIRECTS: usize = 3;
+
 /// Downloads `target` through the resilience layer into blob storage and
 /// returns the blob with the upstream `Content-Type`. With `expected_sha256`
 /// a download whose digest differs is refused; its blob stays unreferenced,
@@ -1458,15 +1461,41 @@ pub(crate) async fn fetch_to_blob(
     expected_sha256: Option<&str>,
     auth: Option<HeaderValue>,
 ) -> Result<(crate::storage::BlobMetadata, Option<String>), Response<Body>> {
-    let upstream = match state.upstream.execute(target, || with_auth(state.http.get(target.clone()), auth.as_ref())).await {
-        Ok(upstream) => upstream,
-        Err(UpstreamError::CircuitOpen) => {
-            return Err(response(StatusCode::SERVICE_UNAVAILABLE, "upstream temporarily unavailable"));
+    // Redirects are followed only for downloads checked against a published
+    // digest (a registry API that sends to its CDN): what arrives is verified,
+    // every hop is HTTPS through the same address policy, and credentials do
+    // not follow to another origin.
+    let (mut url, mut auth) = (target.clone(), auth);
+    let mut hops = 0;
+    let upstream = loop {
+        let upstream = match state.upstream.execute(&url, || with_auth(state.http.get(url.clone()), auth.as_ref())).await {
+            Ok(upstream) => upstream,
+            Err(UpstreamError::CircuitOpen) => {
+                return Err(response(StatusCode::SERVICE_UNAVAILABLE, "upstream temporarily unavailable"));
+            }
+            Err(error) => {
+                tracing::warn!(%error, %url, "upstream download failed");
+                return Err(response(StatusCode::BAD_GATEWAY, "upstream unavailable"));
+            }
+        };
+        if !upstream.status().is_redirection() || expected_sha256.is_none() || hops == MAX_DOWNLOAD_REDIRECTS {
+            break upstream;
         }
-        Err(error) => {
-            tracing::warn!(%error, url = %target, "upstream download failed");
-            return Err(response(StatusCode::BAD_GATEWAY, "upstream unavailable"));
+        let next = upstream
+            .headers()
+            .get(header::LOCATION)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|location| url.join(location).ok())
+            .filter(|next| next.scheme() == "https" && next.username().is_empty() && next.password().is_none());
+        let Some(next) = next else {
+            tracing::warn!(%url, "upstream redirect without an HTTPS location");
+            return Err(response(StatusCode::BAD_GATEWAY, "upstream redirect is not allowed"));
+        };
+        if next.origin() != url.origin() {
+            auth = None;
         }
+        url = next;
+        hops += 1;
     };
     match upstream.status() {
         StatusCode::NOT_FOUND | StatusCode::GONE => return Err(response(StatusCode::NOT_FOUND, "not found upstream")),
@@ -2169,6 +2198,29 @@ mod tests {
             let tarball = Request::builder().uri(format!("/npm/{name}/demo/-/demo-9.9.9.tgz")).body(Body::empty()).unwrap();
             assert_eq!(tower::ServiceExt::oneshot(app.clone(), tarball).await.unwrap().status(), StatusCode::BAD_GATEWAY, "{allow}");
         }
+    }
+
+    #[tokio::test]
+    async fn download_redirects_need_a_digest_and_an_https_location() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let hits = Arc::new(AtomicUsize::new(0));
+        let counter = hits.clone();
+        let app = axum::Router::new().fallback(move || {
+            counter.fetch_add(1, Ordering::SeqCst);
+            async { (StatusCode::TEMPORARY_REDIRECT, [(header::LOCATION, "http://127.0.0.1:1/plain")]) }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = reqwest::Url::parse(&format!("http://{}/crate", listener.local_addr().unwrap())).unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let (_dir, state) = crate::testing::app_state(true).await;
+        let digest = "00".repeat(32);
+        let error = fetch_to_blob(&state, &url, Some(&digest), None).await.unwrap_err();
+        let body = http_body_util::BodyExt::collect(error.into_body()).await.unwrap().to_bytes();
+        assert!(String::from_utf8_lossy(&body).contains("redirect is not allowed"), "a checked download refuses a plain-HTTP hop");
+        let error = fetch_to_blob(&state, &url, None, None).await.unwrap_err();
+        let body = http_body_util::BodyExt::collect(error.into_body()).await.unwrap().to_bytes();
+        assert!(String::from_utf8_lossy(&body).contains("returned an error"), "an unchecked download does not follow at all");
+        assert_eq!(hits.load(Ordering::SeqCst), 2);
     }
 
     #[tokio::test]

@@ -140,6 +140,9 @@ PyPI and Cargo behind one URL per format.
 - [x] File host policy: index host and port, or `upstream.file_hosts` on 443
   (default `files.pythonhosted.org` for `pypi.org`); HTTPS, no credentials
 - [x] Files are GC owners through `pypi_file_cache` and `pypi_file` references
+- [x] PEP 658/714 metadata files: declarations kept under both names (JSON
+  keys, HTML attributes), `<file>.metadata` fetched next to the file,
+  checked against the declared SHA-256 and cached
 
 ### PyPI Hosted (upload)
 - [x] PyPI repositories addressable by name at `/pypi/<repository>/`
@@ -166,8 +169,10 @@ PyPI and Cargo behind one URL per format.
 - [x] Index files cached as sent, with TTL, ETag / Last-Modified revalidation
   and stale-on-error, through the index cache shared with PyPI
 - [x] `.crate` downloads cached only when the SHA-256 matches the index `cksum`
-- [x] Upstream defaults to crates.io; other registries set `download_url`
-  (cargo `dl` template) and downloads stay on its host and port
+- [x] Upstream defaults to crates.io; for other registries the `dl` template
+  comes from their `config.json` (cached) or `download_url`; downloads start
+  on its host and port and follow up to three HTTPS redirects (checked
+  against `cksum`)
 
 ### Go modules (proxy, hosted, group)
 - [x] `@v/list`, `@latest`, `.info`, `.mod`, `.zip` forwarded with the go
@@ -255,12 +260,12 @@ PyPI and Cargo behind one URL per format.
   `VECTRA_STALE_ON_ERROR`; `VECTRA_PREPARED_CACHE_BYTES` for prepared npm metadata
 
 ### Verification performed
-- `cargo build`, `cargo check`, `cargo test` pass; 126 unit tests green,
+- `cargo build`, `cargo check`, `cargo test` pass; 128 unit tests green,
   on SQLite and on PostgreSQL (`VECTRA_TEST_POSTGRES_URL`), with blobs on the
   filesystem and in S3 (`VECTRA_TEST_S3_BUCKET`)
   (1 database connection settings, 1 S3 storage, 12 storage, GC, eviction and repair, 3 backup, 2 configuration, 7 upstream
-  resilience, 22 npm adapter, group resolution, proxy exclusion, upstream credentials, audit and release age, 4 hosted npm publishing/group,
-  9 PyPI adapter, 3 hosted PyPI, 6 Cargo adapter, 3 hosted Cargo, 4 Go adapter and group, 1 hosted Go,
+  resilience, 23 npm adapter, group resolution, proxy exclusion, upstream credentials, audit, release age and download redirects, 4 hosted npm publishing/group,
+  9 PyPI adapter, 3 hosted PyPI, 7 Cargo adapter, 3 hosted Cargo, 4 Go adapter and group, 1 hosted Go,
   3 cache policy, 4 upstream network policy, 10 authentication, 13 repository,
   token and maintenance API, 1 observability, 9 admin UI) plus one gated npm CLI
   end-to-end test
@@ -496,6 +501,17 @@ PyPI and Cargo behind one URL per format.
   126 unit tests, including those for exclusion, credentials, audit, release
   age and the repositories file, pass with `VECTRA_TEST_POSTGRES_URL`
   (62 test schemas created)
+- PEP 658 and Cargo `config.json` (2026-12-19, release build, uv 0.9 and
+  cargo against pypi.org and rsproxy.cn): `uv pip compile` of `requests==2.32.3`
+  and `flask` through a cold PyPI proxy resolved 12 packages and cached 12
+  `.metadata` files and no distribution; the JSON page carried
+  `core-metadata` with the SHA-256 and the HTML page `data-core-metadata`;
+  `uv pip install` of the result then worked. A Cargo proxy on
+  `https://rsproxy.cn/index/` without `download_url` read `dl` from its
+  `config.json`; downloads first failed because rsproxy answers `307` to its
+  CDN and Vectra followed no redirects, so checked downloads now follow up to
+  three HTTPS hops: `cargo run` of a crate using `itoa` and `cfg-if` then
+  built and ran, both crates cached after the `cksum` check
 - Repositories file (2026-12-19, release build): a file with an npm proxy
   (exclude and release age), a hosted npm repository, a group of both by name,
   and PyPI, Cargo and Go proxies created all six on the first start and
@@ -678,7 +694,7 @@ PyPI and Cargo behind one URL per format.
 | Backup | The collection hold lives in the running process, so a restart clears it; snapshots are never pruned automatically, and blob bytes are copied by the operator; snapshots are SQLite-only (PostgreSQL: `pg_dump`) |
 | S3 storage | Audit downloads every object; GC and audit keep the bucket listing in memory; no move of existing local blobs into a bucket; redirect mode needs clients that can reach the bucket (and, for npm with auth, a bucket host name other than Vectra's); go not checked with authentication |
 | PostgreSQL | One node per database: per-key locks, the collection hold, limiters and background workers are per process; no SQLite-to-PostgreSQL data migration; list ordering follows the database collation |
-| Protocols | Go hosted has no delete, retraction or `@latest` and checks zips less strictly than the go command, only sum.golang.org is proxied, and authenticated go clients need HTTPS; Cargo hosted has publish and yank but no owners or search API and does not inspect `.crate` contents; the Cargo proxy does not read the upstream `config.json`;  PyPI hosted supports upload, yank/unyank (with an optional reason), and admin delete but does not inspect uploaded metadata; the PyPI proxy has no PEP 658 metadata files or root project list, and the upstream must support PEP 691 JSON |
+| Protocols | Go hosted has no delete, retraction or `@latest` and checks zips less strictly than the go command, only sum.golang.org is proxied, and authenticated go clients need HTTPS; Cargo hosted has publish and yank but no owners or search API and does not inspect `.crate` contents; PyPI hosted supports upload, yank/unyank (with an optional reason), and admin delete but does not inspect uploaded metadata; the PyPI proxy has no root project list, and the upstream must support PEP 691 JSON |
 | Groups | A cold group read queries every proxy member that is not shadowed by a hosted member, and the merged npm/PyPI/Cargo answer is not cached as one row; a package name in a hosted member hides the same name from proxies for every version; deleting a member leaves its id in the config, skipped at read time |
 | UI | No user accounts or CSRF tokens; the session cookie carries the admin token and HTMX is not used yet |
 | Auth limit | Keyed by the TCP peer or, behind `VECTRA_TRUSTED_PROXIES`, the `X-Forwarded-For` client (RFC 7239 `Forwarded` is not read); kept per process, so a restart resets the counters |

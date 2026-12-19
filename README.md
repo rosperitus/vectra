@@ -659,8 +659,15 @@ and `config.cache` settings as npm apply.
 - File URLs point at Vectra. A file is cached only when its SHA-256 matches
   the hash on the project page; a mismatch returns `502` and the bytes are
   left for garbage collection.
-- PEP 658 metadata keys are removed, so installers read metadata from the
-  distribution itself. There is no root `/pypi/simple/` listing.
+- PEP 658 metadata files are proxied: a file whose upstream entry declares
+  its metadata (`core-metadata`, or the older `dist-info-metadata`) is listed
+  with both keys in JSON and `data-core-metadata` / `data-dist-info-metadata`
+  in HTML, and `<file>.metadata` is fetched from next to the file upstream,
+  checked against the declared SHA-256 and cached like a file. Resolvers then
+  read dependencies without downloading wheels: `uv pip compile` of
+  `requests` and `flask` through a cold proxy fetched 12 metadata files and no
+  wheel. Hosted files declare no metadata. There is no root `/pypi/simple/`
+  listing.
 - Every PyPI repository is also reachable by name at `/pypi/<repository>/simple/`;
   the names `simple` and `files` are reserved.
 
@@ -721,11 +728,17 @@ CARGO_REGISTRIES_VECTRA_TOKEN="Bearer vct_..." cargo fetch
 ```
 
 - Without configuration the upstream is `https://index.crates.io/` with
-  downloads from `https://static.crates.io/crates`. Other registries need
-  `{"upstream":{"url":"https://cargo.example/index/","download_url":"https://cargo.example/dl"}}`;
-  `download_url` is a cargo `dl` template (`{crate}`, `{version}`, `{prefix}`,
-  `{lowerprefix}`, `{sha256-checksum}`) and downloads must stay on its HTTPS
-  host and port. The upstream `config.json` is not read.
+  downloads from `https://static.crates.io/crates`. Another sparse registry
+  needs only `{"upstream":{"url":"https://cargo.example/index/"}}`: its own
+  `config.json` is read (and cached like an index file) for the `dl`
+  template. `download_url` overrides it with a cargo `dl` template
+  (`{crate}`, `{version}`, `{prefix}`, `{lowerprefix}`, `{sha256-checksum}`).
+  Downloads must start on the template's HTTPS host and port.
+- Downloads checked against a published digest (`.crate` files, PyPI files
+  and metadata) follow up to three HTTPS redirects, as registry APIs send
+  downloads to their CDN (rsproxy.cn answers `307`); credentials are dropped
+  when the origin changes, and every hop goes through the same address
+  policy. Other upstream requests never follow redirects.
 - Index files are cached as the upstream sent them, with TTL and
   `ETag` / `Last-Modified` revalidation, and served with an `ETag` for cargo's
   conditional requests. Paths must match the sparse layout for the lowercase
