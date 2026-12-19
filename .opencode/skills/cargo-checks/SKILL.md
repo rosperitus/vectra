@@ -31,7 +31,7 @@ SQLx. All commands run from the repository root.
 
 - `cargo fmt --check` is **not** a gate: the existing codebase is intentionally
   compact and not rustfmt-normalized.
-- `cargo test` should report 123 unit tests on the current tree: one SQLite
+- `cargo test` should report 124 unit tests on the current tree: one SQLite
   connection-settings test, one S3 storage test (returns early without
   `VECTRA_TEST_S3_BUCKET`), fourteen storage,
   garbage-collection, eviction and repair tests, three backup snapshot and hold
@@ -39,7 +39,7 @@ SQLx. All commands run from the repository root.
   adapter tests (two of them group merge and hosted shadowing), four hosted PyPI
   tests, six Cargo adapter tests (one merged index, one group), three hosted
   Cargo tests, four Go adapter tests (routes, versions, settings, hosted
-  upload with group shadowing), one hosted Go zip-check test, twenty-one npm adapter tests (two for proxy exclusion, one for upstream credentials) including
+  upload with group shadowing), one hosted Go zip-check test, twenty-two npm adapter tests (two for proxy exclusion, one for upstream credentials, one for audit) including
   named routes and hosted-first group resolution (decoding, traversal
   rejection, tarball URL rewrite, invalid-JSON rejection, `Accept` variants, cache policy parsing,
   insecure upstream rejection, tarball host/port policy, first-member merge),

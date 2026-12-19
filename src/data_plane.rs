@@ -252,6 +252,9 @@ async fn npm_dispatch(
         return response(StatusCode::BAD_REQUEST, "invalid npm registry path");
     }
 
+    if let Some((named, endpoint)) = audit_route(raw_path) {
+        return npm_audit(&state, named, endpoint, &method, &headers, body).await;
+    }
     // Dist-tag commands are registry-level paths: /-/package/<name>/dist-tags[/<tag>]
     // They appear both unnamed (`/-/package/...`) and named (`/<repo>/-/package/...`).
     if let Some(rest) = raw_path.strip_prefix("-/package/") {
@@ -390,6 +393,140 @@ async fn npm_dispatch(
         Ok(document) => prepared_response(&headers, &method, variant.content_type(), &document, max_age),
         Err(status) => response(status, "npm upstream request failed"),
     }
+}
+
+/// `-/npm/v1/security/<endpoint>`, unnamed or below a repository name.
+fn audit_route(raw: &str) -> Option<(Option<&str>, &str)> {
+    const PREFIX: &str = "-/npm/v1/security/";
+    if let Some(endpoint) = raw.strip_prefix(PREFIX) {
+        return Some((None, endpoint));
+    }
+    let (name, rest) = raw.split_once('/')?;
+    rest.strip_prefix(PREFIX).filter(|_| !name.starts_with('@')).map(|endpoint| (Some(name), endpoint))
+}
+
+/// Largest audit request accepted, after gzip decoding: `{name: [versions]}`
+/// for every installed package, a few hundred KiB for a large lock file.
+const AUDIT_MAX_BYTES: usize = 16 * 1024 * 1024;
+
+/// `npm audit` and the audit `npm install` runs: the bulk advisory endpoint is
+/// forwarded to the upstream of the repository's (or group's first) proxy.
+/// Names published to any hosted npm repository or excluded by that proxy are
+/// removed first, so private package names never reach the public registry.
+/// The older quick-audit endpoint carries the whole dependency tree and is not
+/// offered (`404`); npm only falls back to it when the bulk request fails.
+async fn npm_audit(
+    state: &AppState, named: Option<&str>, endpoint: &str, method: &Method, headers: &HeaderMap, body: Body,
+) -> Response<Body> {
+    if endpoint != "advisories/bulk" {
+        return response(StatusCode::NOT_FOUND, "only the bulk advisory endpoint is supported");
+    }
+    if *method != Method::POST {
+        return response(StatusCode::METHOD_NOT_ALLOWED, "use POST");
+    }
+    let lookup = match named {
+        Some(name) => find_named(state, "npm", name).await,
+        None => find_single_proxy(state, "npm").await,
+    };
+    let repository = match lookup {
+        Ok(Some(repository)) => repository,
+        Ok(None) => return response(StatusCode::NOT_FOUND, "no npm repository by that name"),
+        Err(error) => {
+            tracing::error!(%error, "failed to resolve npm repository");
+            return response(StatusCode::INTERNAL_SERVER_ERROR, "repository lookup failed");
+        }
+    };
+    if let Err(error) = crate::auth::guard_repository(state, headers, &repository.id).await {
+        return error;
+    }
+    let proxy = match read_sources(state, &repository, "npm").await {
+        Ok(sources) => sources.into_iter().find(|source| source.kind == "proxy"),
+        Err(status) => return response(status, "repository lookup failed"),
+    };
+    let Some(proxy) = proxy else {
+        return response(StatusCode::NOT_FOUND, "no proxy to ask for advisories");
+    };
+    let settings = match parse_settings(&proxy.config, state.config.allow_private_upstreams) {
+        Ok(settings) => settings,
+        Err(error) => {
+            tracing::error!(%error, repository_id = %proxy.id, "invalid npm repository configuration");
+            return response(StatusCode::BAD_GATEWAY, "invalid npm repository configuration");
+        }
+    };
+
+    let Ok(raw) = axum::body::to_bytes(body, AUDIT_MAX_BYTES).await else {
+        return response(StatusCode::PAYLOAD_TOO_LARGE, "audit request too large");
+    };
+    let gzipped = headers
+        .get(header::CONTENT_ENCODING)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.trim().eq_ignore_ascii_case("gzip"));
+    let decoded = if gzipped {
+        use std::io::Read;
+        let mut decoded = Vec::new();
+        let read = flate2::read::GzDecoder::new(&raw[..]).take(AUDIT_MAX_BYTES as u64 + 1).read_to_end(&mut decoded);
+        if read.is_err() {
+            return response(StatusCode::BAD_REQUEST, "invalid gzip body");
+        }
+        if decoded.len() > AUDIT_MAX_BYTES {
+            return response(StatusCode::PAYLOAD_TOO_LARGE, "audit request too large");
+        }
+        decoded
+    } else {
+        raw.to_vec()
+    };
+    let Ok(mut packages) = serde_json::from_slice::<serde_json::Map<String, Value>>(&decoded) else {
+        return response(StatusCode::BAD_REQUEST, "expected a JSON object of package names");
+    };
+    let hosted: Vec<String> = match sqlx::query_scalar("SELECT DISTINCT package_name FROM npm_hosted_versions")
+        .fetch_all(&state.db)
+        .await
+    {
+        Ok(names) => names,
+        Err(error) => {
+            tracing::error!(%error, "failed to list hosted npm packages");
+            return response(StatusCode::INTERNAL_SERVER_ERROR, "database operation failed");
+        }
+    };
+    let hosted: std::collections::HashSet<String> = hosted.into_iter().collect();
+    packages.retain(|name, _| !hosted.contains(name) && !settings.rules.excludes(name, npm_canonical));
+    if packages.is_empty() {
+        return Response::builder()
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from("{}"))
+            .unwrap_or_else(|_| response(StatusCode::INTERNAL_SERVER_ERROR, "response build failed"));
+    }
+
+    let Ok(url) = settings.upstream.join("-/npm/v1/security/advisories/bulk") else {
+        return response(StatusCode::BAD_GATEWAY, "invalid upstream URL");
+    };
+    let payload = Bytes::from(Value::Object(packages).to_string());
+    let auth = settings.rules.credentials(&settings.upstream, &url);
+    let build = || {
+        with_auth(state.http.post(url.clone()), auth.as_ref())
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(payload.clone())
+    };
+    let upstream = match state.upstream.execute(&url, build).await {
+        Ok(upstream) => upstream,
+        Err(error) => {
+            tracing::warn!(%error, "npm audit upstream request failed");
+            return response(StatusCode::BAD_GATEWAY, "audit upstream unavailable");
+        }
+    };
+    let status = upstream.status();
+    if status.is_server_error() {
+        return response(StatusCode::BAD_GATEWAY, "audit upstream returned an error");
+    }
+    let body = match read_capped(upstream, AUDIT_MAX_BYTES).await {
+        Ok(body) => body,
+        Err(status) => return response(status, "audit upstream answer could not be read"),
+    };
+    Response::builder()
+        .status(status)
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(body))
+        .unwrap_or_else(|_| response(StatusCode::INTERNAL_SERVER_ERROR, "response build failed"))
 }
 
 /// Splits an npm path into an optional repository name and the package path.
@@ -1807,6 +1944,49 @@ mod tests {
         load_index(&state, &cache, |body| Some(String::from_utf8_lossy(body).into_owned())).await.unwrap();
         fetch_to_blob(&state, &base.join("file").unwrap(), None, bearer.credentials(&base, &base.join("file").unwrap())).await.unwrap();
         assert_eq!(*seen.lock().unwrap(), ["Bearer s3cret", "Bearer s3cret"]);
+    }
+
+    #[tokio::test]
+    async fn audit_requests_drop_private_names_before_going_upstream() {
+        use std::{io::Write, sync::atomic::Ordering};
+        use tower::ServiceExt;
+        let (port, connections) = crate::testing::counting_upstream(Duration::ZERO);
+        let (_dir, state) = crate::testing::app_state(true).await;
+        crate::testing::insert_repository(&state, "p", "npmjs", "npm", "proxy", &serde_json::json!({
+            "upstream": {"url": format!("https://127.0.0.1:{port}/")}, "exclude": ["@acme/*"]
+        })).await;
+        crate::testing::insert_repository(&state, "h", "internal", "npm", "hosted", &serde_json::json!({})).await;
+        let blob = state.storage.put(&b"tarball"[..], None).await.unwrap();
+        sqlx::query("INSERT INTO npm_hosted_versions (repository_id, package_name, version, manifest_json, digest, filename) VALUES ('h', 'private-pkg', '1.0.0', '{}', $1, 'private-pkg-1.0.0.tgz')")
+            .bind(&blob.digest).execute(&state.db).await.unwrap();
+        let app = router().with_state(state.clone());
+        let gzip = |body: &str| {
+            let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+            encoder.write_all(body.as_bytes()).unwrap();
+            encoder.finish().unwrap()
+        };
+        let post = |uri: &str, body: Vec<u8>| Request::builder().method(Method::POST).uri(uri)
+            .header(header::CONTENT_ENCODING, "gzip").body(Body::from(body)).unwrap();
+
+        // Only private names: answered here, nothing sent.
+        let private = gzip(r#"{"@acme/ui":["1.0.0"],"private-pkg":["1.0.0"]}"#);
+        for uri in ["/npm/-/npm/v1/security/advisories/bulk", "/npm/npmjs/-/npm/v1/security/advisories/bulk"] {
+            let answer = app.clone().oneshot(post(uri, private.clone())).await.unwrap();
+            assert_eq!(answer.status(), StatusCode::OK, "{uri}");
+            assert_eq!(http_body_util::BodyExt::collect(answer.into_body()).await.unwrap().to_bytes(), "{}");
+        }
+        assert_eq!(connections.load(Ordering::SeqCst), 0, "private names went upstream");
+        // A public name goes upstream (which hangs up here).
+        let public = app.clone().oneshot(post("/npm/npmjs/-/npm/v1/security/advisories/bulk", gzip(r#"{"left-pad":["1.3.0"]}"#))).await.unwrap();
+        assert_eq!(public.status(), StatusCode::BAD_GATEWAY);
+        assert!(connections.load(Ordering::SeqCst) > 0);
+
+        let quick = app.clone().oneshot(post("/npm/npmjs/-/npm/v1/security/audits/quick", gzip("{}"))).await.unwrap();
+        assert_eq!(quick.status(), StatusCode::NOT_FOUND);
+        let get = Request::builder().uri("/npm/npmjs/-/npm/v1/security/advisories/bulk").body(Body::empty()).unwrap();
+        assert_eq!(app.clone().oneshot(get).await.unwrap().status(), StatusCode::METHOD_NOT_ALLOWED);
+        let hosted_only = app.oneshot(post("/npm/internal/-/npm/v1/security/advisories/bulk", private)).await.unwrap();
+        assert_eq!(hosted_only.status(), StatusCode::NOT_FOUND);
     }
 
     #[tokio::test]

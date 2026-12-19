@@ -520,6 +520,17 @@ Every outbound request (metadata and tarball) is wrapped by the resilience layer
 
 Tarball URLs in metadata are rewritten to absolute URLs pointing at Vectra. The origin is `VECTRA_PUBLIC_URL` when set, otherwise taken from `X-Forwarded-Proto` (default `http`) and `X-Forwarded-Host` or `Host`; see [Behind a reverse proxy](#behind-a-reverse-proxy).
 
+`npm audit`, and the audit `npm install` runs by default, work through any npm
+proxy or group: `POST .../-/npm/v1/security/advisories/bulk` is forwarded,
+uncached, to the upstream of the repository (for a group, its first proxy
+member), with that proxy's credentials. Before it leaves, every name published
+to any hosted npm repository of this Vectra and every name the proxy excludes
+is removed, so private package names do not reach the public registry; a
+request with only such names is answered `{}` locally. The legacy quick-audit
+endpoint (which sends the whole dependency tree) answers `404`, as does a
+repository with no proxy behind it. The request may be up to 16 MiB after gzip
+decoding.
+
 ### Cache policy
 
 The repository `config.cache` object tunes the metadata cache. Each field it
