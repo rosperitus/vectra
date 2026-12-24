@@ -90,6 +90,8 @@ PyPI and Cargo behind one URL per format.
 - [x] Per-key request coalescing for concurrent metadata and tarball misses
 - [x] Scoped package names (`@scope%2Fname`)
 - [x] Tarball streaming into the blob store, cached and reused afterwards
+- [x] Cold tarballs fetched at their standard URL, without the package document
+  (loaded on a miss there, or for `min_release_age_days`)
 - [x] Absolute tarball URLs from `VECTRA_PUBLIC_URL`, or `X-Forwarded-Proto`,
   `X-Forwarded-Host` and `Host`
 - [x] Path traversal rejection, configurable metadata byte cap, redirects disabled
@@ -265,11 +267,11 @@ PyPI and Cargo behind one URL per format.
   `VECTRA_STALE_ON_ERROR`; `VECTRA_PREPARED_CACHE_BYTES` for prepared npm metadata
 
 ### Verification performed
-- `cargo build`, `cargo check`, `cargo test` pass; 129 unit tests green,
+- `cargo build`, `cargo check`, `cargo test` pass; 130 unit tests green,
   on SQLite and on PostgreSQL (`VECTRA_TEST_POSTGRES_URL`), with blobs on the
   filesystem and in S3 (`VECTRA_TEST_S3_BUCKET`)
   (1 database connection settings, 1 S3 storage, 12 storage, GC, eviction and repair, 3 backup, 2 configuration, 7 upstream
-  resilience, 23 npm adapter, group resolution, proxy exclusion, upstream credentials, audit, release age and download redirects, 4 hosted npm publishing/group,
+  resilience, 24 npm adapter, cold tarballs, group resolution, proxy exclusion, upstream credentials, audit, release age and download redirects, 4 hosted npm publishing/group,
   9 PyPI adapter, 3 hosted PyPI, 7 Cargo adapter, 3 hosted Cargo, 4 Go adapter and group, 1 hosted Go,
   3 cache policy, 4 upstream network policy, 10 authentication, 13 repository,
   token and maintenance API, 1 observability, 10 admin UI) plus one gated npm CLI
@@ -427,6 +429,12 @@ PyPI and Cargo behind one URL per format.
   made a cold install take 36–38 s. Serving prepared, gzip-compressed metadata
   then cut a warm `next` metadata hit from ~0.25 s and 26 MB to ~1 ms and
   2.1 MB, and `npm install` without a lock file to 4.2–4.3 s
+- Cold tarballs without the package document (2026-12-24, release build, npm
+  11.8.0, `npm ci` of `next` + `react` + `react-dom` with `--ignore-scripts`,
+  32 tarballs, 144 MB, empty Vectra and npm caches, three alternating runs):
+  10.7-11.5 s -> 10.0-10.2 s (one direct run from registry.npmjs.org: 9.8 s),
+  package documents loaded 33 (84 MB decoded) -> 1 (2.5 MB), peak RSS
+  199-219 MB -> 30 MB
 - Real `npm install left-pad` and `npm install @isaacs/string-locale-compare`
   succeed through the proxy; second requests are served from the cache
 - Real `npm publish` of a scoped package (`@vectra-test/hello`) to a hosted npm

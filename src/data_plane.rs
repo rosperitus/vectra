@@ -1575,39 +1575,52 @@ async fn serve_tarball(
         return blob_response(file, metadata.size, cached.content_type.as_deref(), method);
     }
 
-    // A held-back version is not in the filtered document, so its tarball is
-    // not fetched (one already cached is served above, as in Verdaccio).
-    let variant = if settings.min_release_age.is_some() { MetadataVariant::Full } else { variant };
-    let loaded = match load_metadata(state, repo, settings, package, variant, true).await {
-        Ok((value, _)) => apply_release_age(state, settings, package, value).await,
-        Err(status) => Err(status),
-    };
-    let raw = match loaded {
-        Ok(value) => value,
-        Err(status) => return response(status, "unable to load package metadata"),
-    };
-    let url = match find_tarball_url(&raw, filename) {
-        Ok(Some(url)) => url,
-        Ok(None) => return response(StatusCode::NOT_FOUND, "tarball not found in package metadata"),
-        Err(_) => return response(StatusCode::BAD_GATEWAY, "invalid package metadata"),
-    };
-    let target = match reqwest::Url::parse(&url) { Ok(v) => v, Err(_) => return response(StatusCode::BAD_GATEWAY, "invalid upstream tarball URL") };
-    if !tarball_url_allowed(&settings.upstream, &target) {
-        return response(StatusCode::BAD_GATEWAY, "upstream tarball host is not allowed");
-    }
-    let auth = settings.rules.credentials(&settings.upstream, &target);
-    let upstream_response = match state
-        .upstream
-        .execute(&target, || with_auth(state.http.get(target.clone()), auth.as_ref()))
-        .await
-    {
-        Ok(value) => value,
-        Err(UpstreamError::CircuitOpen) => {
-            return response(StatusCode::SERVICE_UNAVAILABLE, "tarball upstream temporarily unavailable");
-        }
-        Err(error) => {
+    let failed = |error: UpstreamError| match error {
+        UpstreamError::CircuitOpen => response(StatusCode::SERVICE_UNAVAILABLE, "tarball upstream temporarily unavailable"),
+        error => {
             tracing::warn!(%error, "npm tarball upstream request failed");
-            return response(StatusCode::BAD_GATEWAY, "tarball upstream unavailable");
+            response(StatusCode::BAD_GATEWAY, "tarball upstream unavailable")
+        }
+    };
+    // `npm ci` asks for tarballs only: loading the package document (`next`: 32 MB)
+    // just to learn a URL that nearly always has the standard form is the slow part.
+    // A release age needs the document, which says whether the version is held back.
+    let direct = if settings.min_release_age.is_none() {
+        match fetch_standard_tarball(state, settings, package, filename).await {
+            Ok(found) => found,
+            Err(error) => return failed(error),
+        }
+    } else {
+        None
+    };
+    let (target, upstream_response) = match direct {
+        Some(found) => found,
+        None => {
+            // A held-back version is not in the filtered document, so its tarball is
+            // not fetched (one already cached is served above, as in Verdaccio).
+            let variant = if settings.min_release_age.is_some() { MetadataVariant::Full } else { variant };
+            let loaded = match load_metadata(state, repo, settings, package, variant, true).await {
+                Ok((value, _)) => apply_release_age(state, settings, package, value).await,
+                Err(status) => Err(status),
+            };
+            let raw = match loaded {
+                Ok(value) => value,
+                Err(status) => return response(status, "unable to load package metadata"),
+            };
+            let url = match find_tarball_url(&raw, filename) {
+                Ok(Some(url)) => url,
+                Ok(None) => return response(StatusCode::NOT_FOUND, "tarball not found in package metadata"),
+                Err(_) => return response(StatusCode::BAD_GATEWAY, "invalid package metadata"),
+            };
+            let target = match reqwest::Url::parse(&url) { Ok(v) => v, Err(_) => return response(StatusCode::BAD_GATEWAY, "invalid upstream tarball URL") };
+            if !tarball_url_allowed(&settings.upstream, &target) {
+                return response(StatusCode::BAD_GATEWAY, "upstream tarball host is not allowed");
+            }
+            let auth = settings.rules.credentials(&settings.upstream, &target);
+            match state.upstream.execute(&target, || with_auth(state.http.get(target.clone()), auth.as_ref())).await {
+                Ok(value) => (target, value),
+                Err(error) => return failed(error),
+            }
         }
     };
     if !upstream_response.status().is_success() { return response(StatusCode::BAD_GATEWAY, "tarball upstream returned an error"); }
@@ -1683,6 +1696,31 @@ async fn serve_tarball(
         builder = builder.header(header::CONTENT_TYPE, value);
     }
     builder.body(body).unwrap_or_else(|_| response(StatusCode::INTERNAL_SERVER_ERROR, "response build failed"))
+}
+
+/// Where npm registries keep `filename`: `<upstream>/<package>/-/<filename>`.
+/// `None` for names the standard form does not cover. Only plain characters
+/// pass, so an escaped `../` cannot reach another (perhaps excluded) package.
+fn standard_tarball_url(upstream: &reqwest::Url, package: &str, filename: &str) -> Option<reqwest::Url> {
+    let leaf = package.rsplit('/').next()?;
+    filename.strip_prefix(leaf)?.strip_prefix('-')?.strip_suffix(".tgz")?;
+    let plain = |text: &str, extra: &str| text.chars().all(|c| c.is_ascii_alphanumeric() || extra.contains(c));
+    if !plain(package, "@/._-~") || !plain(filename, "._-~+") {
+        return None;
+    }
+    upstream.join(&format!("{package}/-/{filename}")).ok().filter(|url| url.origin() == upstream.origin())
+}
+
+/// Requests the tarball at its standard URL. `None` when the upstream does not
+/// have it there (or answers a web page), so the package document decides.
+async fn fetch_standard_tarball(
+    state: &AppState, settings: &RepositorySettings, package: &str, filename: &str,
+) -> Result<Option<(reqwest::Url, reqwest::Response)>, UpstreamError> {
+    let Some(url) = standard_tarball_url(&settings.upstream, package, filename) else { return Ok(None) };
+    let auth = settings.rules.credentials(&settings.upstream, &url);
+    let answer = state.upstream.execute(&url, || with_auth(state.http.get(url.clone()), auth.as_ref())).await?;
+    let html = answer.headers().get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).is_some_and(|v| v.starts_with("text/html"));
+    Ok((answer.status().is_success() && !html).then_some((url, answer)))
 }
 
 fn tarball_url_allowed(upstream: &reqwest::Url, target: &reqwest::Url) -> bool {
@@ -2326,6 +2364,55 @@ mod tests {
         sqlx::query("DELETE FROM npm_package_cache").execute(&state.db).await.unwrap();
         assert_eq!(app.clone().oneshot(get()).await.unwrap().status(), StatusCode::OK);
         assert_eq!(connections.load(Ordering::SeqCst), 0, "a prepared-cache hit loaded the package document");
+    }
+
+    #[tokio::test]
+    async fn cold_tarball_skips_the_package_document_unless_it_is_needed() {
+        let upstream = reqwest::Url::parse("https://registry.npmjs.org/").unwrap();
+        let standard = |package: &str, file: &str| standard_tarball_url(&upstream, package, file).map(String::from);
+        assert_eq!(standard("@s/ui", "ui-1.0.0+b.1.tgz").as_deref(), Some("https://registry.npmjs.org/@s/ui/-/ui-1.0.0+b.1.tgz"));
+        for (package, file) in [("ui", "other-1.0.0.tgz"), ("ui", "0a1b2c"), ("ui", "ui-%2F..%2Fsecret.tgz"), ("ui%2e", "ui%2e-1.tgz"), ("http:/x", "x-1.tgz")] {
+            assert_eq!(standard(package, file), None, "{package} {file}");
+        }
+
+        let seen = Arc::new(StdMutex::new(Vec::<String>::new()));
+        let record = seen.clone();
+        let app = axum::Router::new().fallback(move |uri: axum::http::Uri| {
+            let record = record.clone();
+            async move {
+                record.lock().unwrap().push(uri.path().to_owned());
+                match uri.path() {
+                    "/pkg/-/pkg-1.0.0.tgz" => (StatusCode::OK, [(header::CONTENT_TYPE, "application/octet-stream")], "bytes"),
+                    "/pkg/-/pkg-3.0.0.tgz" => (StatusCode::OK, [(header::CONTENT_TYPE, "text/html")], "<html>"),
+                    "/pkg" => (StatusCode::OK, [(header::CONTENT_TYPE, "application/json")], "{}"),
+                    _ => (StatusCode::NOT_FOUND, [(header::CONTENT_TYPE, "text/plain")], ""),
+                }
+            }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = format!("http://{}/", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let (_dir, state) = crate::testing::app_state(true).await;
+        crate::testing::insert_repository(&state, "p", "npmjs", "npm", "proxy", &serde_json::json!({})).await;
+        let repo = find_named(&state, "npm", "npmjs").await.unwrap().unwrap();
+        let mut settings = parse_settings("{}", true).unwrap();
+        settings.upstream = reqwest::Url::parse(&origin).unwrap();
+        let aged = RepositorySettings { min_release_age: Some(Duration::from_secs(86_400)), ..settings.clone() };
+
+        // (settings, version, status, what the upstream was asked)
+        for (settings, version, status, asked) in [
+            (&aged, "1.0.0", StatusCode::NOT_FOUND, vec!["/pkg"]),
+            (&settings, "1.0.0", StatusCode::OK, vec!["/pkg/-/pkg-1.0.0.tgz"]),
+            (&settings, "2.0.0", StatusCode::NOT_FOUND, vec!["/pkg/-/pkg-2.0.0.tgz", "/pkg"]),
+            (&settings, "3.0.0", StatusCode::NOT_FOUND, vec!["/pkg/-/pkg-3.0.0.tgz", "/pkg"]),
+        ] {
+            let answer = serve_tarball(&state, &repo, settings, "pkg", &format!("pkg-{version}.tgz"), &Method::GET, MetadataVariant::Default).await;
+            assert_eq!(answer.status(), status, "{version}");
+            let body = http_body_util::BodyExt::collect(answer.into_body()).await.unwrap().to_bytes();
+            assert!(status != StatusCode::OK || body == "bytes");
+            assert_eq!(std::mem::take(&mut *seen.lock().unwrap()), asked, "{version}");
+            sqlx::query("DELETE FROM npm_package_cache").execute(&state.db).await.unwrap();
+        }
     }
 
     #[tokio::test]
