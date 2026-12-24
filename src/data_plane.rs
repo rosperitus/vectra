@@ -910,7 +910,8 @@ pub(crate) async fn prepared(
 impl PreparedDocument {
     fn from_body(body: Vec<u8>, fresh_for: Duration) -> Result<Self, StatusCode> {
         use std::io::Write;
-        let mut encoder = flate2::write::GzEncoder::new(Vec::with_capacity(body.len() / 8), flate2::Compression::default());
+        // Level 4: `next` (26 MB) takes 106 ms instead of 187 ms at the default 6, for 5% more bytes.
+        let mut encoder = flate2::write::GzEncoder::new(Vec::with_capacity(body.len() / 8), flate2::Compression::new(4));
         encoder.write_all(&body).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
         let gzip = encoder.finish().map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
         Ok(Self {

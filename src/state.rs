@@ -97,7 +97,11 @@ impl AppState {
 
         let storage = BlobStorage::new(&config.storage_path, db.clone(), config.s3.as_ref()).await?;
         let resolver = Arc::new(crate::net::PublicOnlyResolver::new(config.allow_private_upstreams));
+        // HTTP/2 would put every request to a registry on one connection; a pool of
+        // HTTP/1.1 connections, as npm itself uses, answers a cold cache faster
+        // (706 npm documents: 24.4 s -> 22.4 s, see docs/status.md).
         let http = reqwest::Client::builder()
+            .http1_only()
             .connect_timeout(Duration::from_secs(5))
             .timeout(Duration::from_secs(60))
             .redirect(reqwest::redirect::Policy::none())

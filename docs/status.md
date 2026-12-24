@@ -435,6 +435,17 @@ PyPI and Cargo behind one URL per format.
   10.7-11.5 s -> 10.0-10.2 s (one direct run from registry.npmjs.org: 9.8 s),
   package documents loaded 33 (84 MB decoded) -> 1 (2.5 MB), peak RSS
   199-219 MB -> 30 MB
+- Upstream over HTTP/1.1 and gzip level 4 (2026-12-24, release build, npm
+  11.8.0, `npm install --package-lock-only` of 13 packages such as next, jest,
+  eslint, webpack and @mui/material: 706 documents, no lock file, empty npm
+  cache, alternating runs through an outbound HTTP proxy). Empty Vectra:
+  24.4-25.5 s -> 21.9-23.1 s, with 17 upstream connections instead of one
+  HTTP/2 connection (direct from registry.npmjs.org: 19.4-19.8 s; warm Vectra:
+  6.1 s). HTTP/1.1 alone: mean time to upstream headers 139-146 ms ->
+  107-111 ms. Gzip level alone, Vectra restarted with a warm database:
+  7.0 s -> 6.1 s; `next` compresses in 106 ms instead of 187 ms, 5% larger.
+  Raising the limit of two concurrent preparations to six changed nothing.
+  PyPI, Cargo and Go proxies answered single requests over HTTP/1.1
 - Real `npm install left-pad` and `npm install @isaacs/string-locale-compare`
   succeed through the proxy; second requests are served from the cache
 - Real `npm publish` of a scoped package (`@vectra-test/hello`) to a hosted npm
