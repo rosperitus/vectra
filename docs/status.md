@@ -3,9 +3,8 @@
 Living document: what is implemented, what is verified, and what comes next.
 Update it whenever a milestone lands.
 
-- Last updated: 2026-12-19 (admin UI: config editor and client setup on the
-  repository page; version 0.3.0: proxy exclusion, upstream credentials, npm audit,
-  minimum release age, repositories file)
+- Last updated: 2026-12-25 (version 0.4.0: faster cold npm installs, broken downloads continued,
+  damaged cache files refetched, installs with a full disk or a silent upstream, npm checksums)
 - Branch: `main`
 - Recent commits: group repositories, repository detail page in the admin UI,
   and hosted npm publishing (`npm publish`)
