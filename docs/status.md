@@ -92,6 +92,7 @@ PyPI and Cargo behind one URL per format.
 - [x] Tarball streaming into the blob store, cached and reused afterwards
 - [x] Cold tarballs fetched at their standard URL, without the package document
   (loaded on a miss there, or for `min_release_age_days`)
+- [x] npm tarballs cached only if they match the published checksum
 - [x] Broken or silent upstream downloads continued with `Range` / `If-Range`
   (all formats; the upstream must send a strong `ETag` and support ranges)
 - [x] Absolute tarball URLs from `VECTRA_PUBLIC_URL`, or `X-Forwarded-Proto`,
@@ -269,11 +270,11 @@ PyPI and Cargo behind one URL per format.
   `VECTRA_STALE_ON_ERROR`; `VECTRA_PREPARED_CACHE_BYTES` for prepared npm metadata
 
 ### Verification performed
-- `cargo build`, `cargo check`, `cargo test` pass; 133 unit tests green,
+- `cargo build`, `cargo check`, `cargo test` pass; 134 unit tests green,
   on SQLite and on PostgreSQL (`VECTRA_TEST_POSTGRES_URL`), with blobs on the
   filesystem and in S3 (`VECTRA_TEST_S3_BUCKET`)
   (1 database connection settings, 1 S3 storage, 13 storage, GC, eviction and repair, 3 backup, 2 configuration, 7 upstream
-  resilience, 26 npm adapter, cold tarballs, broken downloads and documents, group resolution, proxy exclusion, upstream credentials, audit, release age and download redirects, 4 hosted npm publishing/group,
+  resilience, 27 npm adapter, cold tarballs and their checksums, broken downloads and documents, group resolution, proxy exclusion, upstream credentials, audit, release age and download redirects, 4 hosted npm publishing/group,
   9 PyPI adapter, 3 hosted PyPI, 7 Cargo adapter, 3 hosted Cargo, 4 Go adapter and group, 1 hosted Go,
   3 cache policy, 4 upstream network policy, 10 authentication, 13 repository,
   token and maintenance API, 1 observability, 10 admin UI) plus one gated npm CLI
@@ -437,6 +438,11 @@ PyPI and Cargo behind one URL per format.
   10.7-11.5 s -> 10.0-10.2 s (one direct run from registry.npmjs.org: 9.8 s),
   package documents loaded 33 (84 MB decoded) -> 1 (2.5 MB), peak RSS
   199-219 MB -> 30 MB
+- npm checksums and a silent upstream (2026-12-25, release build, npm 11.8.0,
+  459-package lock file, alternating runs): cold `npm ci` 4.8-5.4 s before,
+  5.2-5.7 s with the checksum lookup, 442 tarballs cached either way, none
+  refused. Install without a lock file on metadata expired 9 days ago with a
+  silent upstream: 65.8 s -> 6.0 s
 - Failure scenarios (2026-12-25, release build, npm 11.8.0, SQLite, local disk,
   `express` + `typescript` + `lodash`, outbound traffic through a scratch proxy
   that can refuse, fall silent or cut). Upstream refused or silent: `npm ci`

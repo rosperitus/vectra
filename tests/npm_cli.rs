@@ -212,10 +212,18 @@ async fn npm_install_through_proxy() {
     let pool = sqlx::AnyPool::connect(&database)
         .await
         .expect("open database");
-    let tarballs: i64 = sqlx::query_scalar("SELECT count(*) FROM npm_tarball_cache")
-        .fetch_one(&pool)
-        .await
-        .expect("count tarballs");
+    // A tarball enters the cache after its checksum was looked up, shortly after npm has it.
+    let mut tarballs: i64 = 0;
+    for _ in 0..100 {
+        tarballs = sqlx::query_scalar("SELECT count(*) FROM npm_tarball_cache")
+            .fetch_one(&pool)
+            .await
+            .expect("count tarballs");
+        if tarballs == 2 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
     let blobs: i64 = sqlx::query_scalar("SELECT count(*) FROM blobs")
         .fetch_one(&pool)
         .await

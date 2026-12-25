@@ -24,6 +24,9 @@ pub struct AppState {
     pub npm_prepare: Arc<tokio::sync::Semaphore>,
     /// Cache keys with a background revalidation in flight.
     refreshing: Arc<StdMutex<std::collections::HashSet<String>>>,
+    /// Formats whose upstream kept a request waiting for too long, and when.
+    // ponytail: per format, not per upstream host; split it if one slow registry makes another serve stale copies.
+    silent: Arc<StdMutex<HashMap<&'static str, std::time::Instant>>>,
 }
 
 /// Marks a background revalidation of one key as running; dropping it (also
@@ -51,6 +54,15 @@ impl AppState {
         let lock = Arc::new(AsyncMutex::new(()));
         locks.insert(key.to_owned(), Arc::downgrade(&lock));
         lock
+    }
+
+    /// Whether an upstream of `format` kept a request waiting in the last 30 s.
+    pub fn is_silent(&self, format: &str) -> bool {
+        self.silent.lock().unwrap_or_else(|e| e.into_inner()).get(format).is_some_and(|since| since.elapsed() < Duration::from_secs(30))
+    }
+
+    pub fn note_silent(&self, format: &'static str) {
+        self.silent.lock().unwrap_or_else(|e| e.into_inner()).insert(format, std::time::Instant::now());
     }
 
     /// `Some` for the first caller while no revalidation of `key` is running.
@@ -135,6 +147,7 @@ impl AppState {
             token_uses: Arc::new(StdMutex::new(std::collections::HashSet::new())),
             npm_prepare: Arc::new(tokio::sync::Semaphore::new(2)),
             refreshing: Arc::default(),
+            silent: Arc::default(),
         })
     }
 }

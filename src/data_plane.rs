@@ -1118,20 +1118,12 @@ async fn load_metadata(
             record_cache("npm", "metadata", CacheResult::Hit);
             return Ok((cached.metadata_json, Duration::from_secs_f64(cached.fresh_seconds)));
         }
-        if within_revalidate_window(cached.stale_seconds, &settings.cache) {
-            let key = format!("npm:metadata:{}:{}:{}", repo.id, variant.as_str(), package);
-            if let Some(guard) = state.start_refresh(&key) {
-                let (state, repo, settings, package) = (state.clone(), repo.clone(), settings.clone(), package.to_owned());
-                tokio::spawn(async move {
-                    let _guard = guard;
-                    if let Err(status) = revalidate_metadata(&state, &repo, &settings, &package, variant, search_all_variants).await {
-                        tracing::warn!(%status, package, "background npm metadata revalidation failed");
-                    }
-                });
-            }
-            record_cache("npm", "metadata", CacheResult::StaleRevalidating);
-            return Ok((cached.metadata_json, STALE_SERVE_FOR));
-        }
+        let key = format!("npm:metadata:{}:{}:{}", repo.id, variant.as_str(), package);
+        let refresh = {
+            let (state, repo, settings, package) = (state.clone(), repo.clone(), settings.clone(), package.to_owned());
+            async move { revalidate_metadata(&state, &repo, &settings, &package, variant, search_all_variants).await }
+        };
+        return answer_expired(state, ("npm", "metadata"), &key, cached.metadata_json, cached.stale_seconds, &settings.cache, refresh).await;
     }
     revalidate_metadata(state, repo, settings, package, variant, search_all_variants).await
 }
@@ -1332,6 +1324,50 @@ struct CachedIndex {
 /// most this often while its refresh runs.
 const STALE_SERVE_FOR: Duration = Duration::from_secs(5);
 
+/// How long a request waits for a slow upstream before it gets the stale copy
+/// (with `stale_on_error`) of a document too old for the revalidation window.
+const STALE_PATIENCE: Duration = if cfg!(test) { Duration::from_millis(100) } else { Duration::from_secs(3) };
+
+/// Answers with an expired document or what `refresh` makes of it: at once
+/// within the revalidation window; past it once the upstream has answered, or
+/// after [`STALE_PATIENCE`] while the refresh goes on in the background.
+async fn answer_expired(
+    state: &AppState, metric: (&'static str, &'static str), key: &str, document: String, stale_seconds: f64, policy: &CachePolicy,
+    refresh: impl std::future::Future<Output = Result<(String, Duration), StatusCode>> + Send + 'static,
+) -> Result<(String, Duration), StatusCode> {
+    let at_once = within_revalidate_window(stale_seconds, policy);
+    if !at_once && !policy.stale_on_error {
+        return refresh.await;
+    }
+    // One request finding the upstream silent is enough: an install asks for
+    // documents level by level and would wait on each level.
+    let at_once = at_once || state.is_silent(metric.0);
+    let answer = match state.start_refresh(key) {
+        Some(guard) => {
+            let key = key.to_owned();
+            let task = tokio::spawn(async move {
+                let _guard = guard;
+                let result = refresh.await;
+                if let Err(status) = &result {
+                    tracing::warn!(%status, key, "revalidation of an expired document failed");
+                }
+                result
+            });
+            if at_once { None } else { tokio::time::timeout(STALE_PATIENCE, task).await.ok().and_then(Result::ok) }
+        }
+        None if at_once => None,
+        // Waits for the running refresh; dropping this wait does not stop it.
+        None => tokio::time::timeout(STALE_PATIENCE, refresh).await.ok(),
+    };
+    answer.unwrap_or_else(|| {
+        if !at_once {
+            state.note_silent(metric.0);
+        }
+        record_cache(metric.0, metric.1, CacheResult::StaleRevalidating);
+        Ok((document, STALE_SERVE_FOR))
+    })
+}
+
 /// Whether a row `stale_seconds` past its TTL may be answered at once while it
 /// is revalidated in the background.
 fn within_revalidate_window(stale_seconds: f64, policy: &CachePolicy) -> bool {
@@ -1370,20 +1406,12 @@ pub(crate) async fn load_index_fresh(
             record_cache(cache.format, "index", CacheResult::Hit);
             return Ok((cached.document_json, Duration::from_secs_f64(cached.fresh_seconds)));
         }
-        if within_revalidate_window(cached.stale_seconds, &cache.policy) {
-            let lock_key = format!("{}:index:{}:{}", cache.format, cache.repository_id, cache.key);
-            if let Some(guard) = state.start_refresh(&lock_key) {
-                let (state, cache) = (state.clone(), cache.clone());
-                tokio::spawn(async move {
-                    let _guard = guard;
-                    if let Err(status) = revalidate_index(&state, &cache, accept_body).await {
-                        tracing::warn!(%status, format = cache.format, key = %cache.key, "background index revalidation failed");
-                    }
-                });
-            }
-            record_cache(cache.format, "index", CacheResult::StaleRevalidating);
-            return Ok((cached.document_json, STALE_SERVE_FOR));
-        }
+        let key = format!("{}:index:{}:{}", cache.format, cache.repository_id, cache.key);
+        let refresh = {
+            let (state, cache) = (state.clone(), cache.clone());
+            async move { revalidate_index(&state, &cache, accept_body).await }
+        };
+        return answer_expired(state, (cache.format, "index"), &key, cached.document_json, cached.stale_seconds, &cache.policy, refresh).await;
     }
     revalidate_index(state, cache, accept_body).await
 }
@@ -1706,6 +1734,7 @@ async fn serve_tarball(
     } else {
         None
     };
+    let mut checksum = None;
     let (target, upstream_response) = match direct {
         Some(found) => found,
         None => {
@@ -1720,8 +1749,8 @@ async fn serve_tarball(
                 Ok(value) => value,
                 Err(status) => return response(status, "unable to load package metadata"),
             };
-            let url = match find_tarball_url(&raw, filename) {
-                Ok(Some(url)) => url,
+            let url = match find_tarball(&raw, filename) {
+                Ok(Some((url, published))) => { checksum = published; url }
                 Ok(None) => return response(StatusCode::NOT_FOUND, "tarball not found in package metadata"),
                 Err(_) => return response(StatusCode::BAD_GATEWAY, "invalid package metadata"),
             };
@@ -1746,20 +1775,35 @@ async fn serve_tarball(
         record_cache("npm", "tarball", CacheResult::Miss);
         return cold_tarball_response(Body::from_stream(body), content_length, content_type.as_deref());
     }
-    let mut reader = StreamReader::new(body);
+    let hashes = Arc::new(StdMutex::new((sha2::Sha512::new(), sha1::Sha1::new())));
+    let hashing = hashes.clone();
+    let mut reader = StreamReader::new(body.inspect_ok(move |chunk| {
+        let mut hashes = hashing.lock().unwrap_or_else(|e| e.into_inner());
+        hashes.0.update(chunk);
+        hashes.1.update(chunk);
+    }));
+    let entry = CachedTarballEntry {
+        repository_id: repo.id.clone(), package: package.to_owned(), filename: filename.to_owned(),
+        upstream_url: target.to_string(), content_type: content_type.clone(), hashes,
+    };
+    let published = {
+        let (state, settings, package, filename) = (state.clone(), settings.clone(), package.to_owned(), filename.to_owned());
+        async move {
+            match checksum {
+                Some(checksum) => Some(checksum),
+                None => published_checksum(&state, &settings, &package, &filename).await,
+            }
+        }
+    };
     if *method == Method::HEAD {
-        let blob = match state.storage.put(reader, content_type.as_deref()).await {
+        let (blob, published) = tokio::join!(state.storage.put(reader, content_type.as_deref()), published);
+        let blob = match blob {
             Ok(v) => v,
             Err(StorageError::Io(_)) => return response(StatusCode::BAD_GATEWAY, "tarball stream failed"),
             Err(error) => { tracing::error!(%error, "failed to store npm tarball"); return response(StatusCode::INTERNAL_SERVER_ERROR, "tarball storage failed"); }
         };
-        if let Err(error) = sqlx::query("INSERT INTO npm_tarball_cache(repository_id, package_name, filename, digest, upstream_url, content_type) VALUES ($1, $2, $3, $4, $5, $6) ON CONFLICT(repository_id, package_name, filename) DO UPDATE SET digest=excluded.digest, upstream_url=excluded.upstream_url, content_type=excluded.content_type")
-            .bind(&repo.id).bind(package).bind(filename).bind(&blob.digest).bind(target.as_str()).bind(&content_type).execute(&state.db).await {
-            tracing::error!(%error, "failed to persist npm tarball cache entry");
-            return response(StatusCode::INTERNAL_SERVER_ERROR, "tarball cache metadata failed");
-        }
-        if let Err(error) = state.storage.add_reference(&blob.digest, "npm_tarball", &format!("{}:{}:{}", repo.id, package, filename)).await {
-            tracing::error!(%error, "failed to add npm tarball blob reference");
+        if let Err(status) = entry.save(state, &blob.digest, published).await {
+            return response(status, "tarball could not be cached");
         }
         record_cache("npm", "tarball", CacheResult::Miss);
         return blob_response_body(Body::empty(), blob.size, content_type.as_deref());
@@ -1769,32 +1813,16 @@ async fn serve_tarball(
     let (progress_tx, progress_rx) = tokio::sync::watch::channel(crate::storage::TeeProgress::default());
     let tee = crate::storage::Tee { file: file_tx, progress: progress_tx };
     let state_for_store = state.clone();
-    let repo_id = repo.id.clone();
-    let package_name = package.to_owned();
-    let filename_owned = filename.to_owned();
-    let target_url = target.to_string();
     let content_type_owned = content_type.clone();
     tokio::spawn(async move {
         // The lock is held while storing at upstream speed, not at the client's.
         let _guard = guard;
-        let result = state_for_store
-            .storage
-            .put_with_tee(&mut reader, content_type_owned.as_deref(), Some(tee))
-            .await;
+        let stored = state_for_store.storage.put_with_tee(&mut reader, content_type_owned.as_deref(), Some(tee));
+        let (result, published) = tokio::join!(stored, published);
         match result {
-            Ok(blob) => {
-                // Bytes were already forwarded to the client. If metadata
-                // persistence fails, log it but do not inject an error after a
-                // complete stream; the cache will just miss next time.
-                if let Err(error) = sqlx::query("INSERT INTO npm_tarball_cache(repository_id, package_name, filename, digest, upstream_url, content_type) VALUES ($1, $2, $3, $4, $5, $6) ON CONFLICT(repository_id, package_name, filename) DO UPDATE SET digest=excluded.digest, upstream_url=excluded.upstream_url, content_type=excluded.content_type")
-                    .bind(&repo_id).bind(&package_name).bind(&filename_owned).bind(&blob.digest).bind(&target_url).bind(&content_type_owned).execute(&state_for_store.db).await {
-                    tracing::error!(%error, "failed to persist npm tarball cache entry");
-                    return;
-                }
-                if let Err(error) = state_for_store.storage.add_reference(&blob.digest, "npm_tarball", &format!("{}:{}:{}", repo_id, package_name, filename_owned)).await {
-                    tracing::error!(%error, "failed to add npm tarball blob reference");
-                }
-            }
+            // The client has every byte already: a file that is not cached (`save`
+            // logs why) only costs the next request a miss.
+            Ok(blob) => { let _ = entry.save(&state_for_store, &blob.digest, published).await; }
             Err(error) => {
                 // A failure before the last byte ends the client's stream with
                 // an error; one after it (fsync, publish) only costs the cache.
@@ -1853,18 +1881,89 @@ fn tarball_url_allowed(upstream: &reqwest::Url, target: &reqwest::Url) -> bool {
         && target.password().is_none()
 }
 
-/// The upstream URL of `filename` in a package document. Deserializes only
-/// `versions.*.dist`, skipping everything else: a full DOM of a large package
-/// (`next`: 32 MB) costs several hundred MB on every cold tarball.
-fn find_tarball_url(raw: &str, filename: &str) -> Result<Option<String>, serde_json::Error> {
+/// A published checksum: 64 bytes of SHA-512 or 20 of SHA-1.
+type Checksum = Vec<u8>;
+
+/// The strongest checksum in a version's `dist`: `integrity`, else `shasum`.
+fn dist_checksum(dist: &Value) -> Option<Checksum> {
+    use base64::Engine;
+    let integrity = dist.get("integrity").and_then(Value::as_str).unwrap_or_default();
+    let of = |algorithm: &str, length: usize| {
+        integrity.split_whitespace()
+            .filter_map(|entry| entry.strip_prefix(algorithm)?.split('?').next())
+            .find_map(|value| base64::engine::general_purpose::STANDARD.decode(value).ok().filter(|sum| sum.len() == length))
+    };
+    of("sha512-", 64).or_else(|| of("sha1-", 20))
+        .or_else(|| hex::decode(dist.get("shasum")?.as_str()?).ok().filter(|sum| sum.len() == 20))
+}
+
+/// The checksum of `filename` from its version's own document (a few KB),
+/// `None` when the upstream does not offer one: the file is then cached unchecked.
+async fn published_checksum(state: &AppState, settings: &RepositorySettings, package: &str, filename: &str) -> Option<Checksum> {
+    const MAX_BYTES: usize = 4 * 1024 * 1024;
+    #[derive(Deserialize)]
+    struct Version { dist: Value }
+    // Only names that passed the checks there are asked for.
+    standard_tarball_url(&settings.upstream, package, filename)?;
+    let version = filename.strip_prefix(package.rsplit('/').next()?)?.strip_prefix('-')?.strip_suffix(".tgz")?;
+    let url = settings.upstream.join(&format!("{}/{version}", package.replace('/', "%2F"))).ok()?;
+    let auth = settings.rules.credentials(&settings.upstream, &url);
+    let answer = fetch_document(state, &url, || with_auth(state.http.get(url.clone()), auth.as_ref()), MAX_BYTES).await.ok()?;
+    let dist = serde_json::from_slice::<Version>(&answer.body.ok()?).ok()?.dist;
+    let same_file = tarball_filename(dist.get("tarball")?.as_str()?)? == filename;
+    same_file.then(|| dist_checksum(&dist)).flatten()
+}
+
+/// A downloaded tarball about to enter the cache.
+struct CachedTarballEntry {
+    repository_id: String,
+    package: String,
+    filename: String,
+    upstream_url: String,
+    content_type: Option<String>,
+    /// Fed while the file was stored.
+    hashes: Arc<StdMutex<(sha2::Sha512, sha1::Sha1)>>,
+}
+
+impl CachedTarballEntry {
+    /// Adds the stored blob to the cache unless its bytes are not the published
+    /// ones: it would fail npm's integrity check on every install. The blob then
+    /// stays unreferenced for GC and the next request fetches it again.
+    async fn save(&self, state: &AppState, digest: &str, published: Option<Checksum>) -> Result<(), StatusCode> {
+        let (sha512, sha1) = self.hashes.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let actual = match &published {
+            Some(sum) if sum.len() == 64 => sha512.finalize().to_vec(),
+            _ => sha1.finalize().to_vec(),
+        };
+        if published.is_some_and(|published| published != actual) {
+            tracing::error!(url = %self.upstream_url, "npm tarball does not match its published checksum; not cached");
+            return Err(StatusCode::BAD_GATEWAY);
+        }
+        if let Err(error) = sqlx::query("INSERT INTO npm_tarball_cache(repository_id, package_name, filename, digest, upstream_url, content_type) VALUES ($1, $2, $3, $4, $5, $6) ON CONFLICT(repository_id, package_name, filename) DO UPDATE SET digest=excluded.digest, upstream_url=excluded.upstream_url, content_type=excluded.content_type")
+            .bind(&self.repository_id).bind(&self.package).bind(&self.filename).bind(digest).bind(&self.upstream_url).bind(&self.content_type).execute(&state.db).await {
+            tracing::error!(%error, "failed to persist npm tarball cache entry");
+            return Err(StatusCode::INTERNAL_SERVER_ERROR);
+        }
+        if let Err(error) = state.storage.add_reference(digest, "npm_tarball", &format!("{}:{}:{}", self.repository_id, self.package, self.filename)).await {
+            tracing::error!(%error, "failed to add npm tarball blob reference");
+        }
+        Ok(())
+    }
+}
+
+/// The upstream URL and checksum of `filename` in a package document.
+/// Deserializes only `versions.*.dist`, skipping everything else: a full DOM of
+/// a large package (`next`: 32 MB) costs several hundred MB on every cold tarball.
+fn find_tarball(raw: &str, filename: &str) -> Result<Option<(String, Option<Checksum>)>, serde_json::Error> {
     #[derive(Deserialize)]
     struct Document { #[serde(default)] versions: HashMap<String, Version> }
     #[derive(Deserialize)]
     struct Version { #[serde(default)] dist: Option<Value> }
     let document: Document = serde_json::from_str(raw)?;
     Ok(document.versions.into_values().find_map(|version| {
-        let url = version.dist?.get("tarball")?.as_str()?.to_owned();
-        (tarball_filename(&url)? == filename).then_some(url)
+        let dist = version.dist?;
+        let url = dist.get("tarball")?.as_str()?.to_owned();
+        (tarball_filename(&url)? == filename).then(|| (url, dist_checksum(&dist)))
     }))
 }
 
@@ -2099,9 +2198,9 @@ mod tests {
         // The served URL and the upstream lookup agree on the file name.
         let upstream = before["versions"]["1.0.0"]["dist"]["tarball"].as_str().unwrap();
         assert_eq!(tarball_filename(upstream).as_deref(), Some("pkg-1.0.0.tgz"));
-        assert_eq!(find_tarball_url(raw, "pkg-1.0.0.tgz").unwrap().as_deref(), Some(upstream));
-        assert_eq!(find_tarball_url(raw, "missing.tgz").unwrap(), None);
-        assert!(find_tarball_url("not json", "pkg-1.0.0.tgz").is_err());
+        assert_eq!(find_tarball(raw, "pkg-1.0.0.tgz").unwrap().map(|(url, _)| url).as_deref(), Some(upstream));
+        assert_eq!(find_tarball(raw, "missing.tgz").unwrap(), None);
+        assert!(find_tarball("not json", "pkg-1.0.0.tgz").is_err());
     }
 
     #[test]
@@ -2562,6 +2661,55 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_tarball_enters_the_cache_only_with_its_published_checksum() {
+        use base64::Engine;
+        let b64 = |bytes: &[u8]| base64::engine::general_purpose::STANDARD.encode(bytes);
+        let (sha512, sha1) = (sha2::Sha512::digest(b"bytes").to_vec(), sha1::Sha1::digest(b"bytes").to_vec());
+        let both = serde_json::json!({"integrity": format!("sha1-{} sha512-{}?x", b64(&sha1), b64(&sha512)), "shasum": "00"});
+        assert_eq!(dist_checksum(&both), Some(sha512.clone()));
+        assert_eq!(dist_checksum(&serde_json::json!({"shasum": hex::encode(&sha1)})), Some(sha1.clone()));
+        assert_eq!(dist_checksum(&serde_json::json!({"integrity": "md5-AAAA"})), None);
+
+        // Every tarball is "bytes"; the version document says what was published.
+        let good = serde_json::json!({"integrity": format!("sha512-{}", b64(&sha512))});
+        let app = axum::Router::new().fallback(move |uri: axum::http::Uri| {
+            let good = good.clone();
+            async move {
+                let path = uri.path().trim_start_matches('/').to_owned();
+                if path.ends_with(".tgz") { return (StatusCode::OK, "bytes".to_owned()); }
+                let (package, version) = path.split_once('/').unwrap_or((&path, ""));
+                let mut dist = match package {
+                    "good" => good,
+                    "old" => serde_json::json!({"shasum": hex::encode(sha1::Sha1::digest(b"bytes"))}),
+                    "bad" => serde_json::json!({"shasum": "00".repeat(20)}),
+                    _ => return (StatusCode::NOT_FOUND, String::new()),
+                };
+                dist["tarball"] = format!("https://x/{package}/-/{package}-{version}.tgz").into();
+                (StatusCode::OK, serde_json::json!({"dist": dist}).to_string())
+            }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = format!("http://{}/", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let (_dir, state) = crate::testing::app_state(true).await;
+        crate::testing::insert_repository(&state, "p", "npmjs", "npm", "proxy", &serde_json::json!({})).await;
+        let repo = find_named(&state, "npm", "npmjs").await.unwrap().unwrap();
+        let mut settings = parse_settings("{}", true).unwrap();
+        settings.upstream = reqwest::Url::parse(&origin).unwrap();
+        for (package, cached) in [("good", 1), ("old", 1), ("unknown", 1), ("bad", 0)] {
+            let file = format!("{package}-1.0.0.tgz");
+            let get = serve_tarball(&state, &repo, &settings, package, &file, &Method::GET, MetadataVariant::Default).await;
+            assert_eq!(http_body_util::BodyExt::collect(get.into_body()).await.unwrap().to_bytes(), "bytes", "{package}");
+            // Waits for the store, which holds the lock.
+            let _ = state.cache_lock(&format!("npm:tarball:p:{package}:{file}")).lock().await;
+            let rows: i64 = sqlx::query_scalar("SELECT count(*) FROM npm_tarball_cache WHERE package_name = $1").bind(package).fetch_one(&state.db).await.unwrap();
+            assert_eq!(rows, cached, "{package}");
+        }
+        let head = serve_tarball(&state, &repo, &settings, "bad", "bad-1.0.0.tgz", &Method::HEAD, MetadataVariant::Default).await;
+        assert_eq!(head.status(), StatusCode::BAD_GATEWAY);
+    }
+
+    #[tokio::test]
     async fn cold_tarball_skips_the_package_document_unless_it_is_needed() {
         let upstream = reqwest::Url::parse("https://registry.npmjs.org/").unwrap();
         let standard = |package: &str, file: &str| standard_tarball_url(&upstream, package, file).map(String::from);
@@ -2605,7 +2753,9 @@ mod tests {
             assert_eq!(answer.status(), status, "{version}");
             let body = http_body_util::BodyExt::collect(answer.into_body()).await.unwrap().to_bytes();
             assert!(status != StatusCode::OK || body == "bytes");
-            assert_eq!(std::mem::take(&mut *seen.lock().unwrap()), asked, "{version}");
+            let mut seen = std::mem::take(&mut *seen.lock().unwrap());
+            seen.retain(|path| path != "/pkg/1.0.0"); // asked for the checksum, while the tarball downloads
+            assert_eq!(seen, asked, "{version}");
             sqlx::query("DELETE FROM npm_package_cache").execute(&state.db).await.unwrap();
         }
     }
@@ -2618,9 +2768,9 @@ mod tests {
         let (port, connections) = crate::testing::counting_upstream(Duration::from_millis(400));
         let (_dir, state) = crate::testing::app_state(true).await;
         let upstream = format!("https://127.0.0.1:{port}");
-        for (id, name, window) in [("p", "npmjs", 3600), ("strict", "strict", 0)] {
+        for (id, name, window, stale_on_error) in [("p", "npmjs", 3600, false), ("strict", "strict", 0, false), ("old", "old", 0, true)] {
             crate::testing::insert_repository(&state, id, name, "npm", "proxy", &serde_json::json!({
-                "upstream_url": upstream, "cache": {"stale_on_error": false, "stale_while_revalidate_seconds": window}
+                "upstream_url": upstream, "cache": {"stale_on_error": stale_on_error, "stale_while_revalidate_seconds": window}
             })).await;
             sqlx::query("INSERT INTO npm_package_cache(repository_id, package_name, variant, metadata_json, expires_at) VALUES ($1, 'pkg', 'default', $2, strftime('%Y-%m-%dT%H:%M:%fZ','now','-60 seconds'))")
                 .bind(id).bind(format!(r#"{{"name":"pkg","versions":{{"1.0.0":{{"dist":{{"tarball":"{upstream}/pkg/-/pkg-1.0.0.tgz"}}}}}}}}"#))
@@ -2638,6 +2788,15 @@ mod tests {
 
         // Window 0: the request waits for the (failing) upstream, as before.
         assert_eq!(app.clone().oneshot(get("strict")).await.unwrap().status(), StatusCode::BAD_GATEWAY);
+
+        // Past the window with stale_on_error: a silent upstream is waited for only briefly.
+        let started = Instant::now();
+        let responses = futures_util::future::join_all((0..5).map(|_| app.clone().oneshot(get("old")))).await;
+        assert!(responses.iter().all(|response| response.as_ref().unwrap().status() == StatusCode::OK));
+        assert!((STALE_PATIENCE..Duration::from_millis(350)).contains(&started.elapsed()), "{:?}", started.elapsed());
+        let started = Instant::now();
+        assert_eq!(app.clone().oneshot(get("old")).await.unwrap().status(), StatusCode::OK);
+        assert!(started.elapsed() < STALE_PATIENCE, "a silent upstream is not waited for again: {:?}", started.elapsed());
     }
 
     #[tokio::test]
