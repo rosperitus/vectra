@@ -18,6 +18,9 @@ pub struct TeeProgress {
     pub done: bool,
 }
 
+/// Free disk space below which downloads are passed through instead of cached.
+const DISK_RESERVE: u64 = 64 * 1024 * 1024;
+
 /// The follower's side of [`BlobStorage::put_with_tee`] is
 /// [`follow`]; this is the writer's.
 pub struct Tee {
@@ -240,10 +243,20 @@ impl BlobStorage {
                 if let Some(parent) = destination.parent() { fs::create_dir_all(parent).await?; }
                 match fs::hard_link(temp_path, &destination).await {
                     Ok(()) => {},
-                    Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {},
+                    Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                        // Damaged on disk: these are the right bytes, so put them in its place
+                        // (a new inode: readers of the old one are not disturbed).
+                        if hash_file(&destination).await? != (digest.to_owned(), size) {
+                            tracing::warn!(digest, "replacing a damaged object");
+                            fs::rename(temp_path, &destination).await?;
+                        }
+                    }
                     Err(error) => return Err(StorageError::Io(error)),
                 }
-                fs::remove_file(temp_path).await?;
+                match fs::remove_file(temp_path).await {
+                    Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error.into()),
+                    _ => {}
+                }
                 // Verify the final path even when another concurrent writer won the
                 // hard-link race; never register a pre-existing corrupt object.
                 let actual = hash_file(&destination).await?;
@@ -463,19 +476,42 @@ impl BlobStorage {
             }
             error => error,
         };
+        // A truncated object would be sent as a broken response on every request; as an
+        // error, a proxy fetches the file again and `publish` replaces it.
+        let right_size = |size: u64| match u64::try_from(metadata.size) == Ok(size) {
+            true => Ok(()),
+            false => Err(StorageError::Inconsistent(format!("object {} has {size} bytes, expected {}", metadata.digest, metadata.size))),
+        };
         let body = match &self.objects {
-            Objects::Local => BlobBody::File(fs::File::open(self.root.join(expected_key)).await.map_err(|error| missing(error.into()))?),
+            Objects::Local => {
+                let path = self.root.join(expected_key);
+                let opened = tokio::task::spawn_blocking(move || {
+                    let file = std::fs::File::open(path)?;
+                    let size = file.metadata()?.len();
+                    Ok::<_, io::Error>((file, size))
+                });
+                let (file, size) = opened.await.map_err(io::Error::other)?.map_err(|error| missing(error.into()))?;
+                right_size(size)?;
+                BlobBody::File(fs::File::from_std(file))
+            }
             Objects::S3 { store, prefix, redirect: Some(expires) } => {
                 // The catalog row is trusted here; the client finds a missing object itself.
                 BlobBody::Redirect(store.signed_url(reqwest::Method::GET, &object_path(prefix, &expected_key), *expires).await?.to_string())
             }
             Objects::S3 { store, prefix, redirect: None } => {
                 let result = store.get(&object_path(prefix, &expected_key)).await.map_err(|error| missing(error.into()))?;
+                right_size(result.meta.size)?;
                 BlobBody::Stream(result.into_stream().map_err(io::Error::other).boxed())
             }
         };
         self.accessed.lock().unwrap_or_else(|e| e.into_inner()).insert(metadata.digest.clone());
         Ok((metadata, body))
+    }
+
+    /// Whether the disk can take `size` more bytes and still leave
+    /// [`DISK_RESERVE`] for the database and small files. Unknown counts as yes.
+    pub fn has_room(&self, size: u64) -> bool {
+        rustix::fs::statvfs(&self.root).map_or(true, |disk| disk.f_bavail.saturating_mul(disk.f_frsize) >= size.saturating_add(DISK_RESERVE))
     }
 
     /// Records the blobs served since the last call as used now. Accesses are
@@ -553,6 +589,20 @@ impl BlobStorage {
         }
         report.cache_bytes = total;
         Ok(report)
+    }
+
+    /// Drops the proxy cache rows of `digest` with their references, unless
+    /// something that cannot be fetched again (a hosted package) owns it too.
+    async fn forget_cached(&self, digest: &str) -> Result<(), StorageError> {
+        let cached: Option<(String, i64)> = sqlx::query_as(&format!("SELECT b.digest, b.size FROM blobs b WHERE b.digest = $1 AND {}", evictable("b")))
+            .bind(digest).fetch_optional(&self.db).await?;
+        let Some(cached) = cached else { return Ok(()) };
+        self.drop_cache_rows(&[cached], &mut EvictionReport::default()).await?;
+        for (owner_type, _, _) in CACHE_REFERENCES {
+            sqlx::query("DELETE FROM blob_references WHERE digest = $1 AND owner_type = $2")
+                .bind(digest).bind(owner_type).execute(&self.db).await?;
+        }
+        Ok(())
     }
 
     async fn drop_cache_rows(&self, files: &[(String, i64)], report: &mut EvictionReport) -> Result<(), StorageError> {
@@ -788,8 +838,9 @@ impl BlobStorage {
     ///
     /// A blob whose catalog row no longer matches the filesystem is deleted,
     /// together with its object file, only when nothing references it.
-    /// Referenced breakage is reported in `unrepaired` because the bytes cannot
-    /// be restored and deleting them would break protocol caches. A wrong
+    /// Proxy cache rows do not count: they are dropped, and the file is fetched
+    /// again on its next request. Other referenced breakage is reported in
+    /// `unrepaired` because the bytes cannot be restored. A wrong
     /// `storage_key` is repointed when the expected object verifies. Orphan
     /// objects and `.tmp` leftovers are removed only after `grace`.
     pub async fn repair(&self, grace: Duration) -> Result<StorageRepairReport, StorageError> {
@@ -895,6 +946,10 @@ impl BlobStorage {
                 return;
             }
 
+        if let Err(error) = self.forget_cached(&row.digest).await {
+            report.failures.push(format!("failed to drop cache rows of {}: {error}", row.digest));
+            return;
+        }
         match blob_referenced(&self.db, &row.digest).await {
             Ok(true) => {
                 report.unrepaired.push(row.digest);
@@ -1452,6 +1507,36 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(kept, 1, "referenced blob must keep its catalog row");
+    }
+
+    #[tokio::test]
+    async fn damaged_cache_files_are_replaced_or_forgotten() {
+        let (_dir, storage) = test_storage().await;
+        add_repository(&storage, "r", "npm-proxy").await;
+        let bytes = &b"cached tarball"[..];
+        let blob = storage.put(bytes, None).await.unwrap();
+        let path = storage.root.join(storage_key_for(&blob.digest));
+        if !fs::try_exists(&path).await.unwrap() { return; } // blobs in S3
+        for table in ["cached", "again"] {
+            sqlx::query("INSERT INTO npm_tarball_cache(repository_id, package_name, filename, digest, upstream_url) VALUES ('r', 'p', $1, $2, 'u')")
+                .bind(table).bind(&blob.digest).execute(&storage.db).await.unwrap();
+        }
+        storage.add_reference(&blob.digest, "npm_tarball", "r:p:cached").await.unwrap();
+
+        // Truncated: not served, and storing the same bytes again heals it.
+        fs::write(&path, b"cach").await.unwrap();
+        assert!(matches!(storage.open(&blob.digest).await, Err(StorageError::Inconsistent(_))));
+        storage.put(bytes, None).await.unwrap();
+        assert_eq!(fs::read(&path).await.unwrap(), bytes);
+        assert_eq!(std::fs::read_dir(storage.root.join(".tmp")).unwrap().count(), 0);
+
+        // Same size, other bytes: only a scan can tell. The cache forgets the file.
+        fs::write(&path, b"cached tarbaLL").await.unwrap();
+        let report = storage.repair(Duration::from_secs(3600)).await.unwrap();
+        assert_eq!((report.pruned_catalog_rows, report.removed_objects, report.unrepaired.len()), (1, 1, 0), "{report:?}");
+        let rows: i64 = sqlx::query_scalar("SELECT count(*) FROM npm_tarball_cache").fetch_one(&storage.db).await.unwrap();
+        assert_eq!(rows, 0);
+        assert!(!path.exists());
     }
 
     #[tokio::test]

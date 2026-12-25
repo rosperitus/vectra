@@ -1197,7 +1197,7 @@ async fn revalidate_metadata(
         }
         request
     };
-    let response = match state.upstream.execute(&url, build).await {
+    let response = match fetch_document(state, &url, build, policy.metadata_max_bytes()).await {
         Ok(value) => value,
         Err(error) => {
             let status = if matches!(error, UpstreamError::CircuitOpen) {
@@ -1213,18 +1213,19 @@ async fn revalidate_metadata(
             return Err(status);
         }
     };
-    if response.status() == StatusCode::NOT_MODIFIED {
+    if response.status == StatusCode::NOT_MODIFIED {
         if let Some(value) = cached {
-            sqlx::query("UPDATE npm_package_cache SET expires_at = strftime('%Y-%m-%dT%H:%M:%fZ','now', $1), updated_at = strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE repository_id = $2 AND package_name = $3 AND variant = $4")
-                .bind(&expires).bind(&repo.id).bind(package).bind(&value.variant).execute(&state.db).await.map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+            let stored = sqlx::query("UPDATE npm_package_cache SET expires_at = strftime('%Y-%m-%dT%H:%M:%fZ','now', $1), updated_at = strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE repository_id = $2 AND package_name = $3 AND variant = $4")
+                .bind(&expires).bind(&repo.id).bind(package).bind(&value.variant).execute(&state.db).await;
+    warn_unstored(stored, package);
             record_cache("npm", "metadata", CacheResult::Revalidated);
             return Ok((value.metadata_json, fresh_for));
         }
         return Err(StatusCode::BAD_GATEWAY);
     }
-    if response.status() == StatusCode::NOT_FOUND { return Err(StatusCode::NOT_FOUND); }
-    if !response.status().is_success() {
-        if response.status().is_server_error() && policy.stale_on_error
+    if response.status == StatusCode::NOT_FOUND { return Err(StatusCode::NOT_FOUND); }
+    if !response.status.is_success() {
+        if response.status.is_server_error() && policy.stale_on_error
             && let Some(value) = cached
         {
             record_cache("npm", "metadata", CacheResult::Stale);
@@ -1232,16 +1233,54 @@ async fn revalidate_metadata(
         }
         return Err(StatusCode::BAD_GATEWAY);
     }
-    let etag = response.headers().get(header::ETAG).and_then(|v| v.to_str().ok()).map(str::to_owned);
-    let last_modified = response.headers().get(header::LAST_MODIFIED).and_then(|v| v.to_str().ok()).map(str::to_owned);
-    let body = read_capped(response, policy.metadata_max_bytes()).await?;
+    let etag = response.headers.get(header::ETAG).and_then(|v| v.to_str().ok()).map(str::to_owned);
+    let last_modified = response.headers.get(header::LAST_MODIFIED).and_then(|v| v.to_str().ok()).map(str::to_owned);
+    let body = response.body?;
     // Validate without a DOM (a Value tree is several times the document) and keep the upstream bytes.
     serde_json::from_slice::<serde::de::IgnoredAny>(&body).map_err(|_| StatusCode::BAD_GATEWAY)?;
     let raw = String::from_utf8(body).map_err(|_| StatusCode::BAD_GATEWAY)?;
-    sqlx::query("INSERT INTO npm_package_cache(repository_id, package_name, variant, metadata_json, etag, last_modified, expires_at) VALUES ($1, $2, $3, $4, $5, $6, strftime('%Y-%m-%dT%H:%M:%fZ','now', $7)) ON CONFLICT(repository_id, package_name, variant) DO UPDATE SET metadata_json=excluded.metadata_json, etag=excluded.etag, last_modified=excluded.last_modified, expires_at=excluded.expires_at, updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')")
-        .bind(&repo.id).bind(package).bind(variant.as_str()).bind(&raw).bind(etag).bind(last_modified).bind(&expires).execute(&state.db).await.map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let stored = sqlx::query("INSERT INTO npm_package_cache(repository_id, package_name, variant, metadata_json, etag, last_modified, expires_at) VALUES ($1, $2, $3, $4, $5, $6, strftime('%Y-%m-%dT%H:%M:%fZ','now', $7)) ON CONFLICT(repository_id, package_name, variant) DO UPDATE SET metadata_json=excluded.metadata_json, etag=excluded.etag, last_modified=excluded.last_modified, expires_at=excluded.expires_at, updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')")
+        .bind(&repo.id).bind(package).bind(variant.as_str()).bind(&raw).bind(etag).bind(last_modified).bind(&expires).execute(&state.db).await;
+    warn_unstored(stored, package);
     record_cache("npm", "metadata", CacheResult::Miss);
     Ok((raw, fresh_for))
+}
+
+/// An upstream answer with its body already read (empty unless successful).
+struct FetchedDocument {
+    status: StatusCode,
+    headers: HeaderMap,
+    /// `Err` when the body is over the limit.
+    body: Result<Vec<u8>, StatusCode>,
+}
+
+/// How often a document whose body breaks off is asked for in all.
+const DOCUMENT_ATTEMPTS: usize = 3;
+
+/// Requests an index document and reads it whole. One cut short is requested
+/// again (compressed bodies cannot be continued); if that does not help it
+/// fails like an unreachable upstream, so a stale copy can be served.
+async fn fetch_document(
+    state: &AppState, url: &reqwest::Url, build: impl Fn() -> reqwest::RequestBuilder, max: usize,
+) -> Result<FetchedDocument, UpstreamError> {
+    for attempt in 1..=DOCUMENT_ATTEMPTS {
+        let answer = state.upstream.execute(url, &build).await?;
+        let (status, headers) = (answer.status(), answer.headers().clone());
+        let body = if status.is_success() { read_capped(answer, max).await } else { Ok(Vec::new()) };
+        if body != Err(StatusCode::BAD_GATEWAY) {
+            return Ok(FetchedDocument { status, headers, body });
+        }
+        tracing::warn!(%url, attempt, "upstream document broke off");
+    }
+    Err(UpstreamError::Exhausted("the document broke off".to_owned()))
+}
+
+/// The client gets a fetched document even when it could not be cached (disk
+/// full, database locked).
+fn warn_unstored<T>(stored: Result<T, sqlx::Error>, key: &str) {
+    if let Err(error) = stored {
+        tracing::warn!(%error, key, "upstream document could not be cached");
+    }
 }
 
 /// Reads an upstream body, stopping once it exceeds `max` bytes. Bodies arrive
@@ -1250,7 +1289,9 @@ async fn revalidate_metadata(
 async fn read_capped(response: reqwest::Response, max: usize) -> Result<Vec<u8>, StatusCode> {
     let mut stream = response.bytes_stream();
     let mut body = Vec::new();
-    while let Some(chunk) = stream.try_next().await.map_err(|_| StatusCode::BAD_GATEWAY)? {
+    // Silence counts as a broken connection.
+    let next = async |stream: &mut _| tokio::time::timeout(DOWNLOAD_IDLE, TryStreamExt::try_next(stream)).await.map_err(|_| StatusCode::BAD_GATEWAY)?.map_err(|_| StatusCode::BAD_GATEWAY);
+    while let Some(chunk) = next(&mut stream).await? {
         if body.len() + chunk.len() > max {
             return Err(StatusCode::PAYLOAD_TOO_LARGE);
         }
@@ -1395,7 +1436,7 @@ async fn revalidate_index(
         }
         _ => Err(status),
     };
-    let upstream = match state.upstream.execute(url, build).await {
+    let upstream = match fetch_document(state, url, build, policy.metadata_max_bytes()).await {
         Ok(upstream) => upstream,
         Err(error) => {
             tracing::warn!(%error, format, key, "index upstream request failed");
@@ -1408,16 +1449,16 @@ async fn revalidate_index(
     };
     let expires = policy.expires_modifier();
     let fresh_for = Duration::from_secs(policy.metadata_ttl_seconds);
-    match upstream.status() {
+    match upstream.status {
         StatusCode::NOT_MODIFIED => {
             let Some(cached) = cached else { return Err(StatusCode::BAD_GATEWAY) };
-            sqlx::query(&format!(
+            let stored = sqlx::query(&format!(
                 "UPDATE {table} SET expires_at = strftime('%Y-%m-%dT%H:%M:%fZ','now', $1), \
                  updated_at = strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE repository_id = $2 AND {key_column} = $3"
             ))
             .bind(&expires).bind(repository_id).bind(key)
-            .execute(&state.db).await
-            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+            .execute(&state.db).await;
+            warn_unstored(stored, key);
             record_cache(format, "index", CacheResult::Revalidated);
             return Ok((cached.document_json, fresh_for));
         }
@@ -1426,15 +1467,15 @@ async fn revalidate_index(
         status if !status.is_success() => return Err(StatusCode::BAD_GATEWAY),
         _ => {}
     }
-    let header_value = |name| upstream.headers().get(name).and_then(|v| v.to_str().ok()).map(str::to_owned);
+    let header_value = |name| upstream.headers.get(name).and_then(|v| v.to_str().ok()).map(str::to_owned);
     let etag = header_value(header::ETAG);
     let last_modified = header_value(header::LAST_MODIFIED);
-    let body = read_capped(upstream, policy.metadata_max_bytes()).await?;
+    let body = upstream.body?;
     let document = accept_body(&body).ok_or_else(|| {
         tracing::warn!(format, key, "upstream index document has an unexpected format");
         StatusCode::BAD_GATEWAY
     })?;
-    sqlx::query(&format!(
+    let stored = sqlx::query(&format!(
         "INSERT INTO {table} (repository_id, {key_column}, document_json, etag, last_modified, expires_at) \
          VALUES ($1, $2, $3, $4, $5, strftime('%Y-%m-%dT%H:%M:%fZ','now', $6)) \
          ON CONFLICT(repository_id, {key_column}) DO UPDATE SET document_json = excluded.document_json, \
@@ -1442,8 +1483,8 @@ async fn revalidate_index(
          updated_at = strftime('%Y-%m-%dT%H:%M:%fZ','now')"
     ))
     .bind(repository_id).bind(key).bind(&document).bind(etag).bind(last_modified).bind(&expires)
-    .execute(&state.db).await
-    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    .execute(&state.db).await;
+    warn_unstored(stored, key);
     record_cache(format, "index", CacheResult::Miss);
     Ok((document, fresh_for))
 }
@@ -1527,7 +1568,7 @@ pub(crate) async fn fetch_to_blob(
 const MAX_RESUMES: u32 = 5;
 const RESUME_PROGRESS: u64 = 1024 * 1024;
 
-/// How long a download that can be continued may stay silent before it is.
+/// How long an upstream body may stay silent before it counts as broken.
 const DOWNLOAD_IDLE: Duration = if cfg!(test) { Duration::from_millis(200) } else { Duration::from_secs(15) };
 
 /// The body of a download, continued with a `Range` request when it breaks or
@@ -1699,7 +1740,13 @@ async fn serve_tarball(
     let content_type = upstream_response.headers().get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).map(str::to_owned);
     let content_length = upstream_response.headers().get(header::CONTENT_LENGTH).and_then(|v| v.to_str().ok()).and_then(|v| v.parse::<u64>().ok());
     let auth = settings.rules.credentials(&settings.upstream, &target);
-    let mut reader = StreamReader::new(resumable_body(state, target.clone(), auth, upstream_response).boxed());
+    let body = resumable_body(state, target.clone(), auth, upstream_response).boxed();
+    if *method == Method::GET && !state.storage.has_room(content_length.unwrap_or(0)) {
+        tracing::warn!(package, filename, "disk almost full: passing a tarball through without caching it");
+        record_cache("npm", "tarball", CacheResult::Miss);
+        return cold_tarball_response(Body::from_stream(body), content_length, content_type.as_deref());
+    }
+    let mut reader = StreamReader::new(body);
     if *method == Method::HEAD {
         let blob = match state.storage.put(reader, content_type.as_deref()).await {
             Ok(v) => v,
@@ -1760,11 +1807,14 @@ async fn serve_tarball(
         return response(StatusCode::INTERNAL_SERVER_ERROR, "tarball storage failed");
     };
     record_cache("npm", "tarball", CacheResult::Miss);
-    let body = Body::from_stream(crate::storage::follow(file, progress_rx));
+    cold_tarball_response(Body::from_stream(crate::storage::follow(file, progress_rx)), content_length, content_type.as_deref())
+}
+
+fn cold_tarball_response(body: Body, content_length: Option<u64>, content_type: Option<&str>) -> Response<Body> {
     let mut builder = Response::builder().status(StatusCode::OK)
         .header(header::CACHE_CONTROL, "public, max-age=31536000, immutable");
     if let Some(len) = content_length { builder = builder.header(header::CONTENT_LENGTH, len.to_string()); }
-    if let Some(value) = content_type.as_deref().and_then(|v| HeaderValue::from_str(v).ok()) {
+    if let Some(value) = content_type.and_then(|v| HeaderValue::from_str(v).ok()) {
         builder = builder.header(header::CONTENT_TYPE, value);
     }
     builder.body(body).unwrap_or_else(|_| response(StatusCode::INTERNAL_SERVER_ERROR, "response build failed"))
@@ -2473,6 +2523,42 @@ mod tests {
             let result = fetch_to_blob(&state, &base.join(path).unwrap(), None, Some(HeaderValue::from_static("Bearer t"))).await;
             assert_eq!(result.ok().map(|(blob, _)| blob.digest), whole.then(|| digest.clone()), "{path}");
         }
+    }
+
+    #[tokio::test]
+    async fn a_broken_document_is_asked_for_again_and_served_even_if_it_cannot_be_stored() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = format!("http://{}/", listener.local_addr().unwrap());
+        // `once` breaks off the first time, anything else every time.
+        let asked = Arc::new(AtomicUsize::new(0));
+        let counter = asked.clone();
+        tokio::spawn(async move {
+            loop {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut buffer = [0; 4096];
+                let read = socket.read(&mut buffer).await.unwrap();
+                let first = counter.fetch_add(1, Ordering::SeqCst) == 0;
+                let whole = String::from_utf8_lossy(&buffer[..read]).contains("/once") && !first;
+                let body = if whole { "{\"a\":1}" } else { "{\"a" };
+                socket.write_all(format!("HTTP/1.1 200 OK\r\ncontent-length: 7\r\nconnection: close\r\n\r\n{body}").as_bytes()).await.unwrap();
+            }
+        });
+        let (_dir, state) = crate::testing::app_state(true).await;
+        crate::testing::insert_repository(&state, "p", "npmjs", "npm", "proxy", &serde_json::json!({})).await;
+        let repo = find_named(&state, "npm", "npmjs").await.unwrap().unwrap();
+        let mut settings = parse_settings("{}", true).unwrap();
+        settings.upstream = reqwest::Url::parse(&origin).unwrap();
+        // SQLite trigger syntax: on PostgreSQL only the retry is tested.
+        let blocked = sqlx::query("CREATE TRIGGER full_disk BEFORE INSERT ON npm_package_cache BEGIN SELECT RAISE(ABORT, 'full'); END").execute(&state.db).await.is_ok();
+        let load = async |package: &str| load_metadata(&state, &repo, &settings, package, MetadataVariant::Default, false).await.map(|(raw, _)| raw);
+        assert_eq!(load("once").await.as_deref(), Ok("{\"a\":1}"));
+        assert_eq!(asked.swap(1, Ordering::SeqCst), 2);
+        let stored: i64 = sqlx::query_scalar("SELECT count(*) FROM npm_package_cache").fetch_one(&state.db).await.unwrap();
+        assert_eq!(stored == 0, blocked);
+        assert_eq!(load("never").await, Err(StatusCode::BAD_GATEWAY));
+        assert_eq!(asked.load(Ordering::SeqCst), 1 + DOCUMENT_ATTEMPTS);
     }
 
     #[tokio::test]

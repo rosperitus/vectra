@@ -2683,6 +2683,7 @@ dependencies = [
  "object_store",
  "prometheus",
  "reqwest",
+ "rustix",
  "serde",
  "serde_json",
  "sha1",

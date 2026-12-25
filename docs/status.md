@@ -269,11 +269,11 @@ PyPI and Cargo behind one URL per format.
   `VECTRA_STALE_ON_ERROR`; `VECTRA_PREPARED_CACHE_BYTES` for prepared npm metadata
 
 ### Verification performed
-- `cargo build`, `cargo check`, `cargo test` pass; 131 unit tests green,
+- `cargo build`, `cargo check`, `cargo test` pass; 133 unit tests green,
   on SQLite and on PostgreSQL (`VECTRA_TEST_POSTGRES_URL`), with blobs on the
   filesystem and in S3 (`VECTRA_TEST_S3_BUCKET`)
-  (1 database connection settings, 1 S3 storage, 12 storage, GC, eviction and repair, 3 backup, 2 configuration, 7 upstream
-  resilience, 25 npm adapter, cold tarballs, broken downloads, group resolution, proxy exclusion, upstream credentials, audit, release age and download redirects, 4 hosted npm publishing/group,
+  (1 database connection settings, 1 S3 storage, 13 storage, GC, eviction and repair, 3 backup, 2 configuration, 7 upstream
+  resilience, 26 npm adapter, cold tarballs, broken downloads and documents, group resolution, proxy exclusion, upstream credentials, audit, release age and download redirects, 4 hosted npm publishing/group,
   9 PyPI adapter, 3 hosted PyPI, 7 Cargo adapter, 3 hosted Cargo, 4 Go adapter and group, 1 hosted Go,
   3 cache policy, 4 upstream network policy, 10 authentication, 13 repository,
   token and maintenance API, 1 observability, 10 admin UI) plus one gated npm CLI
@@ -437,6 +437,18 @@ PyPI and Cargo behind one URL per format.
   10.7-11.5 s -> 10.0-10.2 s (one direct run from registry.npmjs.org: 9.8 s),
   package documents loaded 33 (84 MB decoded) -> 1 (2.5 MB), peak RSS
   199-219 MB -> 30 MB
+- Failure scenarios (2026-12-25, release build, npm 11.8.0, SQLite, local disk,
+  `express` + `typescript` + `lodash`, outbound traffic through a scratch proxy
+  that can refuse, fall silent or cut). Upstream refused or silent: `npm ci`
+  from the cache 0.6 s, install without a lock file on metadata expired an hour
+  ago 0.8-0.9 s, uncached files `503` after 0.4 s / 15 s. 20 s of silence during
+  a cold install: succeeded in 24 s. `kill -9` at three points of an install:
+  audit clean except one `.part` file, next install fine. Client gone
+  mid-download: file cached. SIGTERM with a stuck download: exit after 5 s.
+  Database header destroyed: start refused. Fixed here: a truncated or emptied
+  cache file broke every later request and a corrupt one survived repair (now
+  refetched); uncached metadata answered `500` while the database was locked,
+  and installs hung on a full disk (now 0.9 s with 0 bytes free, nothing cached)
 - Broken downloads (2026-12-24, release build, npm 11.8.0, cold `npm ci` of
   `next` + `react` + `react-dom`, outbound traffic through a scratch proxy that
   cuts every connection after 8-25 MB, three alternating runs): before, 3 of 3
@@ -729,7 +741,7 @@ PyPI and Cargo behind one URL per format.
 | Resilience | Retries, circuits and concurrency limits are per process and keyed by `host:port`; no cross-node coordination, health checks or request hedging |
 | npm | The unnamed `/npm/...` route needs exactly one npm proxy (zero or several yield 503); use `/npm/<repository>/...` for several proxies or a group. `npm audit` offers only the bulk endpoint; `min_release_age_days` exists for npm only |
 | Deletion | Repository deletion cascades metadata; blob bytes become collectable only after the grace period, and generic owner types other than `npm_tarball`, `pypi_file`, `cargo_crate` and `go_file` are never reference-pruned |
-| Integrity | Audit/repair cannot restore missing or corrupt bytes: referenced breakage is reported as unrepaired and left in place, and repair has to re-hash every catalogued object |
+| Integrity | Repair refetches proxy cache files but cannot restore hosted ones, which are reported as unrepaired; a cached file with the right size but wrong bytes is served until a repair finds it, and repair has to re-hash every catalogued object |
 | Backup | The collection hold lives in the running process, so a restart clears it; snapshots are never pruned automatically, and blob bytes are copied by the operator; snapshots are SQLite-only (PostgreSQL: `pg_dump`) |
 | S3 storage | Audit downloads every object; GC and audit keep the bucket listing in memory; no move of existing local blobs into a bucket; redirect mode needs clients that can reach the bucket (and, for npm with auth, a bucket host name other than Vectra's); go not checked with authentication |
 | PostgreSQL | One node per database: per-key locks, the collection hold, limiters and background workers are per process; no SQLite-to-PostgreSQL data migration; list ordering follows the database collation |
