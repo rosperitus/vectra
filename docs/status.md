@@ -92,6 +92,8 @@ PyPI and Cargo behind one URL per format.
 - [x] Tarball streaming into the blob store, cached and reused afterwards
 - [x] Cold tarballs fetched at their standard URL, without the package document
   (loaded on a miss there, or for `min_release_age_days`)
+- [x] Broken or silent upstream downloads continued with `Range` / `If-Range`
+  (all formats; the upstream must send a strong `ETag` and support ranges)
 - [x] Absolute tarball URLs from `VECTRA_PUBLIC_URL`, or `X-Forwarded-Proto`,
   `X-Forwarded-Host` and `Host`
 - [x] Path traversal rejection, configurable metadata byte cap, redirects disabled
@@ -267,11 +269,11 @@ PyPI and Cargo behind one URL per format.
   `VECTRA_STALE_ON_ERROR`; `VECTRA_PREPARED_CACHE_BYTES` for prepared npm metadata
 
 ### Verification performed
-- `cargo build`, `cargo check`, `cargo test` pass; 130 unit tests green,
+- `cargo build`, `cargo check`, `cargo test` pass; 131 unit tests green,
   on SQLite and on PostgreSQL (`VECTRA_TEST_POSTGRES_URL`), with blobs on the
   filesystem and in S3 (`VECTRA_TEST_S3_BUCKET`)
   (1 database connection settings, 1 S3 storage, 12 storage, GC, eviction and repair, 3 backup, 2 configuration, 7 upstream
-  resilience, 24 npm adapter, cold tarballs, group resolution, proxy exclusion, upstream credentials, audit, release age and download redirects, 4 hosted npm publishing/group,
+  resilience, 25 npm adapter, cold tarballs, broken downloads, group resolution, proxy exclusion, upstream credentials, audit, release age and download redirects, 4 hosted npm publishing/group,
   9 PyPI adapter, 3 hosted PyPI, 7 Cargo adapter, 3 hosted Cargo, 4 Go adapter and group, 1 hosted Go,
   3 cache policy, 4 upstream network policy, 10 authentication, 13 repository,
   token and maintenance API, 1 observability, 10 admin UI) plus one gated npm CLI
@@ -435,6 +437,13 @@ PyPI and Cargo behind one URL per format.
   10.7-11.5 s -> 10.0-10.2 s (one direct run from registry.npmjs.org: 9.8 s),
   package documents loaded 33 (84 MB decoded) -> 1 (2.5 MB), peak RSS
   199-219 MB -> 30 MB
+- Broken downloads (2026-12-24, release build, npm 11.8.0, cold `npm ci` of
+  `next` + `react` + `react-dom`, outbound traffic through a scratch proxy that
+  cuts every connection after 8-25 MB, three alternating runs): before, 3 of 3
+  failed (`ECONNRESET`); after, 3 of 3 succeeded in 12.6-13.4 s with 8-9 cuts
+  each, all continued. `Range` with `If-Range` answered `206` on
+  registry.npmjs.org, files.pythonhosted.org and proxy.golang.org;
+  static.crates.io answered `200`, so a broken crate download still fails
 - Upstream over HTTP/1.1 and gzip level 4 (2026-12-24, release build, npm
   11.8.0, `npm install --package-lock-only` of 13 packages such as next, jest,
   eslint, webpack and @mui/material: 706 documents, no lock file, empty npm

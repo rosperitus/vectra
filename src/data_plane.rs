@@ -6,7 +6,7 @@ use axum::{
     routing::any,
     Router,
 };
-use futures_util::TryStreamExt;
+use futures_util::{StreamExt, TryStreamExt};
 use serde::Deserialize;
 use serde_json::Value;
 use sqlx::FromRow;
@@ -1504,7 +1504,7 @@ pub(crate) async fn fetch_to_blob(
         _ => {}
     }
     let content_type = upstream.headers().get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).map(str::to_owned);
-    let reader = StreamReader::new(upstream.bytes_stream().map_err(io::Error::other));
+    let reader = StreamReader::new(resumable_body(state, url, auth, upstream).boxed());
     let blob = match state.storage.put(reader, content_type.as_deref()).await {
         Ok(blob) => blob,
         Err(StorageError::Io(_)) => return Err(response(StatusCode::BAD_GATEWAY, "upstream download was interrupted")),
@@ -1520,6 +1520,77 @@ pub(crate) async fn fetch_to_blob(
         return Err(response(StatusCode::BAD_GATEWAY, "upstream download does not match the published checksum"));
     }
     Ok((blob, content_type))
+}
+
+/// How often in a row a download is continued without getting [`RESUME_PROGRESS`]
+/// more bytes; a download that moves on starts counting (and waiting) anew.
+const MAX_RESUMES: u32 = 5;
+const RESUME_PROGRESS: u64 = 1024 * 1024;
+
+/// How long a download that can be continued may stay silent before it is.
+const DOWNLOAD_IDLE: Duration = if cfg!(test) { Duration::from_millis(200) } else { Duration::from_secs(15) };
+
+/// The body of a download, continued with a `Range` request when it breaks or
+/// goes silent: the client already has the first bytes, and npm does not retry
+/// a response cut short. Only for a body with a strong `ETag` (sent as
+/// `If-Range`, so parts of two different files are never joined) and a known
+/// length (absent when reqwest decoded the body, whose offsets then differ).
+fn resumable_body(
+    state: &AppState, url: reqwest::Url, auth: Option<HeaderValue>, answer: reqwest::Response,
+) -> impl futures_util::Stream<Item = io::Result<Bytes>> + Send + 'static {
+    let text = |name| answer.headers().get(name).and_then(|v| v.to_str().ok()).map(str::to_owned);
+    let length = text(header::CONTENT_LENGTH).and_then(|v| v.parse::<u64>().ok());
+    let source = text(header::ETAG).filter(|etag| etag.starts_with('"')).zip(length);
+    let context = Arc::new((state.clone(), url, auth, source));
+    futures_util::stream::try_unfold((answer.bytes_stream().boxed(), 0u64, 0u32, 0u64), move |(mut body, at, mut resumes, mut resumed_at)| {
+        let context = context.clone();
+        async move {
+            let (state, url, auth, source) = &*context;
+            let Some((etag, length)) = source else {
+                return Ok(body.try_next().await.map_err(io::Error::other)?.map(|chunk| (chunk, (body, at, resumes, resumed_at))));
+            };
+            loop {
+                let mut error = match tokio::time::timeout(DOWNLOAD_IDLE, body.try_next()).await {
+                    Ok(Ok(Some(chunk))) => {
+                        let at = at + chunk.len() as u64;
+                        return Ok(Some((chunk, (body, at, resumes, resumed_at))));
+                    }
+                    Ok(Ok(None)) => return Ok(None),
+                    Ok(Err(error)) => io::Error::other(error),
+                    Err(_) => io::Error::new(io::ErrorKind::TimedOut, "upstream stopped sending"),
+                };
+                if at >= *length {
+                    return Ok(None);
+                }
+                if at - resumed_at >= RESUME_PROGRESS {
+                    resumes = 0;
+                }
+                resumed_at = at;
+                body = loop {
+                    if resumes == MAX_RESUMES {
+                        return Err(error);
+                    }
+                    // 1, 2, 4, 8, 16 s by default: outlasts an open circuit (30 s).
+                    tokio::time::sleep(Duration::from_millis(state.config.upstream_retry_base_ms * 10) * (1 << resumes)).await;
+                    resumes += 1;
+                    tracing::warn!(%error, %url, at, "upstream download broke, continuing it");
+                    let request = || with_auth(state.http.get(url.clone()), auth.as_ref())
+                        .header(header::RANGE, format!("bytes={at}-"))
+                        .header(header::IF_RANGE, etag);
+                    match state.upstream.execute(url, request).await {
+                        Ok(rest) => {
+                            let range = rest.headers().get(header::CONTENT_RANGE).and_then(|v| v.to_str().ok());
+                            if rest.status() != StatusCode::PARTIAL_CONTENT || range != Some(&format!("bytes {at}-{}/{length}", length - 1)) {
+                                return Err(error); // the file changed, or the upstream has no ranges
+                            }
+                            break rest.bytes_stream().boxed();
+                        }
+                        Err(failure) => error = io::Error::other(failure.to_string()),
+                    }
+                };
+            }
+        }
+    })
 }
 
 fn with_auth(request: reqwest::RequestBuilder, auth: Option<&HeaderValue>) -> reqwest::RequestBuilder {
@@ -1627,8 +1698,8 @@ async fn serve_tarball(
     if !upstream_response.status().is_success() { return response(StatusCode::BAD_GATEWAY, "tarball upstream returned an error"); }
     let content_type = upstream_response.headers().get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).map(str::to_owned);
     let content_length = upstream_response.headers().get(header::CONTENT_LENGTH).and_then(|v| v.to_str().ok()).and_then(|v| v.parse::<u64>().ok());
-    let stream = upstream_response.bytes_stream().map_err(io::Error::other);
-    let mut reader = StreamReader::new(stream);
+    let auth = settings.rules.credentials(&settings.upstream, &target);
+    let mut reader = StreamReader::new(resumable_body(state, target.clone(), auth, upstream_response).boxed());
     if *method == Method::HEAD {
         let blob = match state.storage.put(reader, content_type.as_deref()).await {
             Ok(v) => v,
@@ -2365,6 +2436,43 @@ mod tests {
         sqlx::query("DELETE FROM npm_package_cache").execute(&state.db).await.unwrap();
         assert_eq!(app.clone().oneshot(get()).await.unwrap().status(), StatusCode::OK);
         assert_eq!(connections.load(Ordering::SeqCst), 0, "a prepared-cache hit loaded the package document");
+    }
+
+    #[tokio::test]
+    async fn a_broken_download_continues_where_it_stopped() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        // Sends half of the file, then breaks (or falls silent for /silent). A range
+        // request gets the rest, except where the file has changed or has no strong ETag.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = reqwest::Url::parse(&format!("http://{}/", listener.local_addr().unwrap())).unwrap();
+        tokio::spawn(async move {
+            loop {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                tokio::spawn(async move {
+                    let mut buffer = vec![0; 4096];
+                    let read = socket.read(&mut buffer).await.unwrap();
+                    let request = String::from_utf8_lossy(&buffer[..read]).to_lowercase();
+                    let etag = if request.contains("/weak") { "W/\"v1\"" } else { "\"v1\"" };
+                    let full = format!("HTTP/1.1 200 OK\r\netag: {etag}\r\ncontent-length: 10\r\nconnection: close\r\n\r\n01234");
+                    let answer = if !request.contains("range: bytes=5-") || request.contains("/changed") {
+                        full
+                    } else {
+                        assert!(request.contains("if-range: \"v1\"") && request.contains("authorization: bearer t"), "{request}");
+                        "HTTP/1.1 206 Partial Content\r\ncontent-range: bytes 5-9/10\r\ncontent-length: 5\r\nconnection: close\r\n\r\n56789".to_owned()
+                    };
+                    socket.write_all(answer.as_bytes()).await.unwrap();
+                    if request.contains("/silent") {
+                        std::future::pending::<()>().await;
+                    }
+                });
+            }
+        });
+        let (_dir, state) = crate::testing::app_state(true).await;
+        let digest = hex::encode(sha2::Sha256::digest(b"0123456789"));
+        for (path, whole) in [("cut", true), ("silent", true), ("changed", false), ("weak", false)] {
+            let result = fetch_to_blob(&state, &base.join(path).unwrap(), None, Some(HeaderValue::from_static("Bearer t"))).await;
+            assert_eq!(result.ok().map(|(blob, _)| blob.digest), whole.then(|| digest.clone()), "{path}");
+        }
     }
 
     #[tokio::test]
