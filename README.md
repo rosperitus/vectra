@@ -573,6 +573,32 @@ endpoint (which sends the whole dependency tree) answers `404`, as does a
 repository with no proxy behind it. The request may be up to 16 MiB after gzip
 decoding.
 
+### Warming the cache from a lock file
+
+A `HEAD` request for a tarball that is not cached makes Vectra download, check
+and store it without sending it to the client. Run this where the lock file
+changes (a merge to the main branch, a nightly job), so CI runs find every
+tarball cached. It needs `jq` 1.6+ and `curl` 7.66+; files already cached cost
+next to nothing.
+
+```bash
+REGISTRY=http://127.0.0.1:8080/npm/npmjs   # the repository or group CI installs from
+TOKEN=vct_...                              # any value when authentication is off
+
+jq -r --arg registry "$REGISTRY" '
+  .packages | to_entries[] | select(.value.resolved // "" | test("^https?://.*[.]tgz$"))
+  | select((.value.os // ["linux"] | index("linux")) and (.value.cpu // ["x64"] | index("x64")))
+  | (.value.name // (.key | sub(".*node_modules/"; ""))) as $name
+  | "url = \"\($registry)/\($name)/-/\(.value.resolved | sub(".*/"; ""))\"\noutput = \"/dev/null\""
+' package-lock.json |
+  curl --config - --header "Authorization: Bearer $TOKEN" \
+    --head --fail --silent --show-error --parallel --parallel-max 16
+```
+
+Change `linux` and `x64` for other runners. A tarball that could not be fetched
+prints an error and the rest are still fetched. Lock files of version 2 and 3
+(npm 7 and later) are supported.
+
 ### Minimum release age
 
 Most malicious npm releases are found and pulled within days. An npm proxy can

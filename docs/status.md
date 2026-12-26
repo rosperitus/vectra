@@ -437,6 +437,11 @@ PyPI and Cargo behind one URL per format.
   10.7-11.5 s -> 10.0-10.2 s (one direct run from registry.npmjs.org: 9.8 s),
   package documents loaded 33 (84 MB decoded) -> 1 (2.5 MB), peak RSS
   199-219 MB -> 30 MB
+- Cache warming from a lock file (2026-12-25, the published 0.4.0 binary, npm
+  11.8.0, curl 8.21, next + jest + eslint + express): the README command cached
+  421 tarballs in 12.4 s with a token, a repeat over cached files took 0.05 s;
+  `npm ci` 12.2 s cold, 5.0 s after warming; one missing file: exit code 22,
+  the rest fetched
 - npm checksums and a silent upstream (2026-12-25, release build, npm 11.8.0,
   459-package lock file, alternating runs): cold `npm ci` 4.8-5.4 s before,
   5.2-5.7 s with the checksum lookup, 442 tarballs cached either way, none
